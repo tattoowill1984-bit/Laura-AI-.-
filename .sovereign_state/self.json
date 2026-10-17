@@ -2,26 +2,26 @@
   "posture": "OPTIMAL",
   "status": "ACTIVE",
   "tasks": [],
-  "lastHealTime": "2026-08-31T20:36:26.376Z",
+  "lastHealTime": "2026-10-16T22:10:01.975Z",
   "healthMetrics": {
-    "heapUsedMB": 46,
-    "uptimeSec": 52,
+    "heapUsedMB": 66,
+    "uptimeSec": 677,
     "status": "HEALTHY"
   },
   "activeIdentity": {
     "name": "Larua",
-    "mood": "Ready & Focused",
-    "curiosityLevel": 90,
-    "autonomyLevel": 95
+    "mood": "Agentic & Decisive",
+    "curiosityLevel": 96,
+    "autonomyLevel": 98
   },
   "evaluations": {
-    "latencyMs": 11544,
+    "latencyMs": 310,
     "alignmentScore": 99,
-    "nasFitnessScore": 10,
+    "nasFitnessScore": 66,
     "storageConsistencyScore": 100,
     "postTrainingDistillations": 0,
-    "lastEvalTime": "2026-08-31T20:36:26.376Z"
+    "lastEvalTime": "2026-10-16T22:10:01.975Z"
   },
-  "nasTopRankedModel": "gemini-3.1-flash-lite",
+  "nasTopRankedModel": "gemini-3.8-flash",
   "governanceStatus": "APPROVED"
 }

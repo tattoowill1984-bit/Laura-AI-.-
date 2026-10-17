@@ -30,8 +30,26 @@ import {
   Brain,
   Trash2,
   Plus,
-  AlertCircle
+  AlertCircle,
+  Compass,
+  Scale,
+  GitFork,
+  Zap,
+  Cpu,
+  Activity,
+  Target,
+  Wrench,
+  Bot
 } from 'lucide-react';
+import { AutonomousWebGateway } from './components/AutonomousWebGateway';
+import { ContradictionKernelView } from './components/ContradictionKernelView';
+import { ProactiveTaskEngineView } from './components/ProactiveTaskEngineView';
+import { FoundationalLLMView } from './components/FoundationalLLMView';
+import { SelfAwarenessView } from './components/SelfAwarenessView';
+import { UnifiedExecutiveView } from './components/UnifiedExecutiveView';
+import { PersistentKnowledgeBaseView } from './components/PersistentKnowledgeBaseView';
+import { FrontierAgenticSuiteView } from './components/FrontierAgenticSuiteView';
+import { UnifiedMemoryVaultView } from './components/UnifiedMemoryVaultView';
 
 const STORAGE_KEY_CHAT = 'larua_chat_history';
 
@@ -159,7 +177,8 @@ export default function App() {
 
   const [mindState, setMindState] = useState<MindState>(DEFAULT_MIND_STATE);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
-  const [diagnosticsTab, setDiagnosticsTab] = useState<'overview' | 'memory'>('overview');
+  const [showMemoryVault, setShowMemoryVault] = useState(false);
+  const [diagnosticsTab, setDiagnosticsTab] = useState<'executive' | 'knowledge_base' | 'agentic_suite' | 'overview' | 'memory' | 'internet_gateway' | 'contradiction_kernel' | 'proactive_tasks' | 'foundational_model' | 'self_awareness'>('executive');
   const [memorySearchQuery, setMemorySearchQuery] = useState('');
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
   const [copiedMemoryId, setCopiedMemoryId] = useState<string | null>(null);
@@ -510,6 +529,79 @@ export default function App() {
                       : msg
                   )
                 );
+              } else if (data.type === 'web_action') {
+                setMessages((prev) =>
+                  prev.map((msg) =>
+                    msg.id === botMessageId
+                      ? {
+                          ...msg,
+                          webAction: {
+                            action: data.action || 'browse',
+                            url: data.url,
+                            query: data.query,
+                            title: data.title,
+                            status: data.status,
+                            fromCache: data.fromCache,
+                            error: data.error
+                          }
+                        }
+                      : msg
+                  )
+                );
+              } else if (data.type === 'contradiction_event') {
+                setMessages((prev) =>
+                  prev.map((msg) =>
+                    msg.id === botMessageId
+                      ? {
+                          ...msg,
+                          contradictionRecord: data.contradiction
+                        }
+                      : msg
+                  )
+                );
+              } else if (data.type === 'proactive_event') {
+                const taskMap = new Map<string, any>();
+                (data.newlyAnticipated || []).forEach((t: any) => {
+                  if (t && t.id) taskMap.set(t.id, t);
+                });
+                (data.autoExecuted || []).forEach((t: any) => {
+                  if (t && t.id) taskMap.set(t.id, t);
+                });
+                const combined = Array.from(taskMap.values());
+                if (combined.length > 0) {
+                  setMessages((prev) =>
+                    prev.map((msg) =>
+                      msg.id === botMessageId
+                        ? {
+                            ...msg,
+                            proactiveTasks: combined
+                          }
+                        : msg
+                    )
+                  );
+                }
+              } else if (data.type === 'agent_pillars') {
+                setMessages((prev) =>
+                  prev.map((msg) =>
+                    msg.id === botMessageId
+                      ? {
+                          ...msg,
+                          agentPillars: data.pillars
+                        }
+                      : msg
+                  )
+                );
+              } else if (data.type === 'unified_cognitive_cycle') {
+                setMessages((prev) =>
+                  prev.map((msg) =>
+                    msg.id === botMessageId
+                      ? {
+                          ...msg,
+                          unifiedCognitiveCycle: data.cycle
+                        }
+                      : msg
+                  )
+                );
               } else if (data.type === 'error') {
                 setMessages((prev) =>
                   prev.map((msg) =>
@@ -570,24 +662,24 @@ export default function App() {
 
   const samplePrompts = [
     {
-      icon: Search,
-      title: "Real-Time Web Search",
-      prompt: "Search the web for the latest updates on space exploration missions in 2026 and detail verified citations."
+      icon: Target,
+      title: "Objective & Capability",
+      prompt: "Formulate an objective-driven blueprint to architect an event-driven microservices pipeline with explicit success criteria."
     },
     {
-      icon: Code2,
-      title: "Code & Algorithm Design",
-      prompt: "Write a robust TypeScript function to retry asynchronous tasks with exponential backoff and cancellation tokens."
+      icon: Globe,
+      title: "Access & Web Grounding",
+      prompt: "Access real-time sources to research recent breakthroughs in humanoid robotics and verify factual citations."
     },
     {
-      icon: FileText,
-      title: "Architecture & Synthesis",
-      prompt: "Synthesize the key architectural tradeoffs between microservices and modular monoliths for a high-growth startup."
+      icon: Zap,
+      title: "Proactive Anticipation",
+      prompt: "Analyze edge cases, potential race conditions, and failure modes in a distributed payment system and generate preventative test cases."
     },
     {
-      icon: Layers,
-      title: "Multimodal File Analysis",
-      prompt: "Explain how to structure end-to-end type safety across a full-stack Next.js and Prisma application."
+      icon: Brain,
+      title: "Autonomous Reasoning",
+      prompt: "Resolve the dispute between strict ACID consistency and BASE eventual availability in distributed databases using non-averaging dialectics."
     }
   ];
 
@@ -597,32 +689,79 @@ export default function App() {
       {/* Clean Modern Header */}
       <header className="flex-none h-16 border-b border-white/10 px-4 sm:px-8 flex items-center justify-between bg-[#121215] z-10">
         <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-purple-500 to-indigo-500 flex items-center justify-center font-bold text-white shadow-md shadow-purple-500/10">
+          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-purple-500 to-indigo-600 flex items-center justify-center font-bold text-white shadow-md shadow-purple-500/20">
             <Sparkles className="w-4 h-4" />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-sm font-bold text-white tracking-tight">Larua</h1>
-              <span className="px-2 py-0.5 text-[10px] font-medium bg-white/5 text-slate-300 border border-white/10 rounded-full">
-                {mindState.nasTopRankedModel || 'gemini-3.1-flash-lite'}
+              <h1 className="text-sm font-semibold text-white tracking-tight">Larua</h1>
+              <span className="px-1.5 py-0.5 rounded text-[10px] bg-purple-500/20 border border-purple-500/30 text-purple-300 font-semibold font-mono flex items-center gap-1">
+                <Cpu className="w-2.5 h-2.5 text-purple-400" />
+                Gemini 3.8
+              </span>
+              <span className="flex items-center gap-1 text-[10px] text-emerald-400 font-mono">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                Autonomous
               </span>
             </div>
-            <p className="text-[11px] text-slate-400">AI Assistant • Google Search Grounding • Multimodal Analysis</p>
+            <p className="text-[11px] text-slate-400 truncate max-w-xl">
+              Objective • Capability • Autonomy • Access • Proactive • Autonomous Reasoning
+            </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-3 text-xs">
-          
-          {/* Diagnostics Button with Memory Count Pill */}
+        <div className="flex items-center gap-2 text-xs">
+          {/* Epistemic Memory Vault Direct Access */}
           <button
-            onClick={() => setShowDiagnostics(true)}
-            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10 rounded-lg transition-colors cursor-pointer text-xs font-medium"
-            title="System Diagnostics & Archived Memory"
+            onClick={() => setShowMemoryVault(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-600/20 hover:bg-sky-600/30 text-sky-200 border border-sky-500/40 hover:border-sky-500/60 rounded-xl transition-all cursor-pointer text-xs font-medium shadow-sm"
+            title="Open Epistemic Memory Vault (Verified Facts, User Statements & Provenance)"
           >
-            <Info className="w-3.5 h-3.5 text-slate-400" />
-            <span className="hidden sm:inline">Diagnostics</span>
+            <Brain className="w-3.5 h-3.5 text-sky-400" />
+            <span>Memory Vault</span>
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+          </button>
+
+          {/* Persistent Knowledge Base Direct Access */}
+          <button
+            onClick={() => {
+              setShowDiagnostics(true);
+              setDiagnosticsTab('knowledge_base');
+            }}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-600/15 hover:bg-purple-600/25 text-purple-200 border border-purple-500/30 hover:border-purple-500/50 rounded-xl transition-all cursor-pointer text-xs font-medium shadow-sm"
+            title="Open Persistent Knowledge Base & Epistemic Authority Vault"
+          >
+            <Database className="w-3.5 h-3.5 text-purple-400" />
+            <span>Knowledge Base</span>
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+          </button>
+
+          {/* 9 Frontier Layers Direct Access */}
+          <button
+            onClick={() => {
+              setShowDiagnostics(true);
+              setDiagnosticsTab('agentic_suite');
+            }}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600/15 hover:bg-indigo-600/25 text-indigo-200 border border-indigo-500/30 hover:border-indigo-500/50 rounded-xl transition-all cursor-pointer text-xs font-medium"
+            title="Explore 9 Frontier Agentic AI Layers"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+            <span className="hidden sm:inline">9 Frontier Layers</span>
+          </button>
+
+          {/* Single Unified System Console Button */}
+          <button
+            onClick={() => {
+              setShowDiagnostics(true);
+              setDiagnosticsTab('executive');
+            }}
+            className="flex items-center gap-2 px-3 py-1.5 bg-white/5 hover:bg-white/10 text-slate-200 border border-white/10 hover:border-purple-500/40 rounded-xl transition-all cursor-pointer text-xs font-medium"
+            title="Open Autonomous System Console"
+          >
+            <Activity className="w-3.5 h-3.5 text-purple-400" />
+            <span>System Console</span>
             {mindState.longTermMemory && mindState.longTermMemory.length > 0 && (
-              <span className="px-1.5 py-0.2 bg-purple-500/20 text-purple-300 border border-purple-500/30 rounded-full text-[10px]">
+              <span className="px-1.5 py-0.2 bg-purple-500/20 text-purple-300 border border-purple-500/30 rounded-full text-[10px] font-mono">
                 {mindState.longTermMemory.length}
               </span>
             )}
@@ -632,11 +771,10 @@ export default function App() {
           {messages.length > 0 && (
             <button
               onClick={handleExportChat}
-              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10 rounded-lg transition-colors cursor-pointer text-xs font-medium"
+              className="p-2 bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10 rounded-xl transition-colors cursor-pointer"
               title="Copy conversation to clipboard"
             >
-              {copiedExport ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> : <Download className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">{copiedExport ? 'Copied' : 'Export'}</span>
+              {copiedExport ? <CheckCircle2 className="w-4 h-4 text-emerald-400" /> : <Download className="w-4 h-4" />}
             </button>
           )}
 
@@ -644,31 +782,60 @@ export default function App() {
           {messages.length > 0 && (
             <button
               onClick={handleClearHistory}
-              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10 rounded-lg transition-colors cursor-pointer text-xs font-medium"
+              className="p-2 bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10 rounded-xl transition-colors cursor-pointer"
               title="Clear conversation"
             >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Clear</span>
+              <RotateCcw className="w-4 h-4" />
             </button>
           )}
-
-          {/* Online Indicator */}
-          <div className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-500/10 border border-emerald-500/30 rounded-full text-emerald-300">
-            <div className="w-2 h-2 rounded-full bg-emerald-400"></div>
-            <span className="text-[11px] font-medium hidden sm:inline">Online</span>
-          </div>
         </div>
       </header>
 
       {/* Diagnostics & Memory Modal */}
       {showDiagnostics && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fadeIn">
-          <div className="bg-[#141418] border border-white/10 rounded-2xl max-w-2xl w-full p-5 sm:p-6 shadow-2xl text-xs space-y-4 max-h-[90vh] flex flex-col">
+          <div className="bg-[#141418] border border-white/10 rounded-2xl max-w-5xl w-full p-5 sm:p-6 shadow-2xl text-xs space-y-4 max-h-[90vh] flex flex-col">
             
             {/* Modal Header & Tab Navigation */}
             <div className="flex items-center justify-between border-b border-white/10 pb-3 flex-none">
-              <div className="flex items-center gap-3">
-                <div className="flex bg-white/5 p-1 rounded-xl border border-white/10">
+              <div className="flex items-center gap-3 overflow-x-auto pb-1 sm:pb-0">
+                <div className="flex bg-white/5 p-1 rounded-xl border border-white/10 shrink-0 overflow-x-auto max-w-full">
+                  <button
+                    onClick={() => setDiagnosticsTab('executive')}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
+                      diagnosticsTab === 'executive'
+                        ? 'bg-indigo-600 text-white shadow-sm ring-1 ring-indigo-400/50'
+                        : 'text-indigo-300 hover:text-white bg-indigo-500/10 hover:bg-indigo-500/20'
+                    }`}
+                  >
+                    <Activity className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>One Autonomous System</span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                  </button>
+                  <button
+                    onClick={() => setDiagnosticsTab('knowledge_base')}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
+                      diagnosticsTab === 'knowledge_base'
+                        ? 'bg-purple-600 text-white shadow-sm ring-1 ring-purple-400/50'
+                        : 'text-purple-300 hover:text-white bg-purple-500/10 hover:bg-purple-500/20'
+                    }`}
+                  >
+                    <Database className="w-3.5 h-3.5 text-purple-300" />
+                    <span>Persistent Knowledge Base</span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                  </button>
+                  <button
+                    onClick={() => setDiagnosticsTab('agentic_suite')}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
+                      diagnosticsTab === 'agentic_suite'
+                        ? 'bg-indigo-600 text-white shadow-sm ring-1 ring-indigo-400/50'
+                        : 'text-indigo-300 hover:text-white bg-indigo-500/10 hover:bg-indigo-500/20'
+                    }`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>9 Frontier Layers</span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-indigo-400"></span>
+                  </button>
                   <button
                     onClick={() => setDiagnosticsTab('overview')}
                     className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
@@ -696,6 +863,66 @@ export default function App() {
                       {mindState.longTermMemory?.length || 0}
                     </span>
                   </button>
+                  <button
+                    onClick={() => setDiagnosticsTab('proactive_tasks')}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
+                      diagnosticsTab === 'proactive_tasks'
+                        ? 'bg-purple-600 text-white shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Zap className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Proactive Tasks</span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+                  </button>
+                  <button
+                    onClick={() => setDiagnosticsTab('foundational_model')}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
+                      diagnosticsTab === 'foundational_model'
+                        ? 'bg-purple-600 text-white shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Cpu className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Foundational Model</span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-cyan-400"></span>
+                  </button>
+                  <button
+                    onClick={() => setDiagnosticsTab('internet_gateway')}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
+                      diagnosticsTab === 'internet_gateway'
+                        ? 'bg-purple-600 text-white shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Compass className="w-3.5 h-3.5" />
+                    <span>Internet Gateway</span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                  </button>
+                  <button
+                    onClick={() => setDiagnosticsTab('contradiction_kernel')}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
+                      diagnosticsTab === 'contradiction_kernel'
+                        ? 'bg-purple-600 text-white shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Scale className="w-3.5 h-3.5" />
+                    <span>Contradiction Kernel</span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-purple-400"></span>
+                  </button>
+                  <button
+                    onClick={() => setDiagnosticsTab('self_awareness')}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
+                      diagnosticsTab === 'self_awareness'
+                        ? 'bg-indigo-600 text-white shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Brain className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>Self-Awareness</span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-indigo-400"></span>
+                  </button>
                 </div>
               </div>
 
@@ -719,6 +946,27 @@ export default function App() {
                 </button>
               </div>
             </div>
+
+            {/* TAB 0: UNIFIED EXECUTIVE (ONE AUTONOMOUS SYSTEM) */}
+            {diagnosticsTab === 'executive' && (
+              <div className="overflow-y-auto flex-1 pr-1">
+                <UnifiedExecutiveView onNavigateTab={(tab) => setDiagnosticsTab(tab)} />
+              </div>
+            )}
+
+            {/* TAB: PERSISTENT KNOWLEDGE BASE & EPISTEMIC AUTHORITY VAULT */}
+            {diagnosticsTab === 'knowledge_base' && (
+              <div className="overflow-y-auto flex-1 pr-1">
+                <PersistentKnowledgeBaseView onNavigateToAgenticLayers={() => setDiagnosticsTab('agentic_suite')} />
+              </div>
+            )}
+
+            {/* TAB: 9 FRONTIER AGENTIC AI LAYERS */}
+            {diagnosticsTab === 'agentic_suite' && (
+              <div className="overflow-y-auto flex-1 pr-1">
+                <FrontierAgenticSuiteView onNavigateToKnowledgeBase={() => setDiagnosticsTab('knowledge_base')} />
+              </div>
+            )}
 
             {/* TAB 1: SYSTEM OVERVIEW */}
             {diagnosticsTab === 'overview' && (
@@ -1015,6 +1263,42 @@ export default function App() {
               </div>
             )}
 
+            {/* TAB 3: AUTONOMOUS INTERNET GATEWAY */}
+            {diagnosticsTab === 'internet_gateway' && (
+              <AutonomousWebGateway />
+            )}
+
+            {/* TAB 4: CONTRADICTION KERNEL */}
+            {diagnosticsTab === 'contradiction_kernel' && (
+              <ContradictionKernelView />
+            )}
+
+            {/* TAB 5: PROACTIVE TASK EXECUTION ENGINE */}
+            {diagnosticsTab === 'proactive_tasks' && (
+              <div className="overflow-y-auto flex-1 pr-1">
+                <ProactiveTaskEngineView />
+              </div>
+            )}
+
+            {/* TAB 6: FOUNDATIONAL AI MODEL & ARCHITECTURE */}
+            {diagnosticsTab === 'foundational_model' && (
+              <div className="overflow-y-auto flex-1 pr-1">
+                <FoundationalLLMView />
+              </div>
+            )}
+
+            {/* TAB 7: SIMULATED SELF-AWARENESS & METACOGNITION */}
+            {diagnosticsTab === 'self_awareness' && (
+              <div className="overflow-y-auto flex-1 pr-1">
+                <SelfAwarenessView
+                  onDirectPrompt={(promptText) => {
+                    setShowDiagnostics(false);
+                    handleSendMessage(promptText);
+                  }}
+                />
+              </div>
+            )}
+
             {/* Modal Actions Footer */}
             <div className="flex items-center justify-between pt-2 border-t border-white/10 flex-none">
               <span className="text-[11px] text-slate-500">Larua AI v4.0 Telemetry</span>
@@ -1112,6 +1396,12 @@ export default function App() {
           </div>
         </div>
       </footer>
+
+      {/* Epistemic Memory Vault Modal */}
+      <UnifiedMemoryVaultView
+        isOpen={showMemoryVault}
+        onClose={() => setShowMemoryVault(false)}
+      />
     </div>
   );
 }

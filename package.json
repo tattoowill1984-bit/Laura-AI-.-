@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "test": "NODE_ENV=test tsx --test tests/security_patches.test.ts tests/bridge_control.test.ts tests/memory_engine.test.ts tests/autonomy_expansion.test.ts",
     "start": "node dist/server.cjs"
   },
   "dependencies": {

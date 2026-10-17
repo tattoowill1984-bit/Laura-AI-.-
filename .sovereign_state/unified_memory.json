@@ -1,0 +1,3238 @@
+{
+  "version": "2.0.0",
+  "lastUpdated": "2026-10-16T22:09:53.420Z",
+  "items": [
+    {
+      "id": "mem_core_identity",
+      "type": "VERIFIED_FACT",
+      "key": "identity_engine_profile",
+      "content": "Larua AI is an autonomous cognitive assistant operating with verifiable evidence, search grounding, dialectical conflict resolution, and persistent memory continuity.",
+      "confidence": 1,
+      "provenance": {
+        "source": "System Core Configuration & Verified Architecture",
+        "sourceType": "system",
+        "verifiedAt": "2026-10-15T21:37:58.318Z",
+        "verifiedBy": "system_manifest"
+      },
+      "tags": [
+        "identity",
+        "architecture",
+        "verified"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": true,
+      "createdAt": "2026-10-15T21:37:58.318Z",
+      "updatedAt": "2026-10-15T21:37:58.318Z",
+      "accessCount": 11,
+      "lastRecalledAt": "2026-10-16T21:56:50.615Z"
+    },
+    {
+      "id": "mem_project_decision_stack",
+      "type": "PROJECT_DECISION",
+      "key": "project_technical_stack",
+      "content": "Project Larua runs on Node.js/Express with Vite/React, Tailwind CSS, TypeScript, and local JSON storage in .sovereign_state without mandatory paid memory subscriptions.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Workspace Package and Configuration Inspection",
+        "sourceType": "file",
+        "context": "package.json, server.ts, vite.config.ts",
+        "verifiedAt": "2026-10-15T21:37:58.318Z",
+        "verifiedBy": "filesystem_audit"
+      },
+      "tags": [
+        "stack",
+        "express",
+        "react",
+        "vite",
+        "typescript"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": true,
+      "createdAt": "2026-10-15T21:37:58.318Z",
+      "updatedAt": "2026-10-15T21:37:58.318Z",
+      "accessCount": 29,
+      "lastRecalledAt": "2026-10-16T22:09:53.287Z"
+    },
+    {
+      "id": "mem_anti_consensus_protocol",
+      "type": "PROJECT_DECISION",
+      "key": "non_averaging_dialectics",
+      "content": "When evaluating contradictory technical claims, Larua applies explicit dialectical protocols (REVISE, CONTEXTUALIZE, BRANCH, DEFER, REJECT) rather than averaging competing claims into false consensus.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Contradiction Kernel Protocol Specification",
+        "sourceType": "system",
+        "verifiedAt": "2026-10-15T21:37:58.318Z",
+        "verifiedBy": "contradiction_kernel"
+      },
+      "tags": [
+        "dialectics",
+        "reasoning",
+        "protocols"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": true,
+      "createdAt": "2026-10-15T21:37:58.318Z",
+      "updatedAt": "2026-10-15T21:37:58.318Z",
+      "accessCount": 12,
+      "lastRecalledAt": "2026-10-16T21:56:50.615Z"
+    },
+    {
+      "id": "mem_1",
+      "type": "VERIFIED_FACT",
+      "key": "identity_core",
+      "content": "I am Larua, an AI assistant powered by Gemini with Google Search grounding, multi-model fallback resilience, and multimodal file understanding.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Legacy Sovereign Storage",
+        "sourceType": "system"
+      },
+      "tags": [
+        "core_fact",
+        "migrated"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-08-30T14:40:00.000Z",
+      "updatedAt": "2026-08-30T14:40:00.000Z",
+      "accessCount": 1
+    },
+    {
+      "id": "mem_2",
+      "type": "PROJECT_DECISION",
+      "key": "resilience_policy",
+      "content": "Maintain continuous uptime and seamlessly failover across available model tiers to guarantee immediate response delivery.",
+      "confidence": 0.98,
+      "provenance": {
+        "source": "Legacy Sovereign Storage",
+        "sourceType": "system"
+      },
+      "tags": [
+        "directive",
+        "migrated"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": true,
+      "createdAt": "2026-08-30T14:40:00.000Z",
+      "updatedAt": "2026-08-30T14:40:00.000Z",
+      "accessCount": 9,
+      "lastRecalledAt": "2026-10-16T21:56:50.615Z"
+    },
+    {
+      "id": "mem_3",
+      "type": "VERIFIED_FACT",
+      "key": "grounding_capability",
+      "content": "Use Google Search grounding to retrieve verified, real-time facts and citations for user queries requiring current information.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Legacy Sovereign Storage",
+        "sourceType": "system"
+      },
+      "tags": [
+        "world_knowledge",
+        "migrated"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-08-30T14:40:00.000Z",
+      "updatedAt": "2026-08-30T14:40:00.000Z",
+      "accessCount": 1
+    },
+    {
+      "id": "mem_l9v97ivkk",
+      "type": "USER_STATEMENT",
+      "key": "user_fact_my_cat_is_named_stinky_and_my",
+      "content": "my cat is named Stinky and my favorite color is teal.",
+      "confidence": 0.98,
+      "provenance": {
+        "source": "User Conversation Turn",
+        "sourceType": "user",
+        "verifiedAt": "2026-08-31T20:56:33.959Z"
+      },
+      "tags": [
+        "user_model",
+        "migrated"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": true,
+      "createdAt": "2026-08-31T20:56:33.959Z",
+      "updatedAt": "2026-08-31T20:56:33.959Z",
+      "accessCount": 8,
+      "lastRecalledAt": "2026-10-16T21:56:50.615Z"
+    },
+    {
+      "id": "mem_mqfrdkpyy",
+      "type": "USER_STATEMENT",
+      "key": "user_preferred_theme",
+      "content": "I prefer dark mode with high contrast and monospace code blocks.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "User explicit setting in chat",
+        "sourceType": "user"
+      },
+      "tags": [
+        "ui",
+        "theme",
+        "user_pref"
+      ],
+      "version": 30,
+      "status": "active",
+      "pinned": true,
+      "createdAt": "2026-10-15T21:37:58.323Z",
+      "updatedAt": "2026-10-16T22:09:53.276Z",
+      "accessCount": 22,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.323Z",
+          "action": "created",
+          "note": "Initial recording from User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-15T21:37:58.343Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.159Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.171Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.747Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.760Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.539Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.552Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.380Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.395Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.556Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.571Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.144Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.161Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:20.815Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:20.829Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.775Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.790Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.696Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.715Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.469Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.494Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.667Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.687Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:54.845Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:54.863Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.228Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.247Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.255Z",
+          "action": "updated",
+          "previousContent": "I prefer dark mode with high contrast and monospace code blocks.",
+          "note": "Updated via User explicit setting in chat"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.276Z",
+          "action": "corrected",
+          "previousContent": "I prefer dark mode and clean typography with no floating pills.",
+          "note": "User clarified monospace code preference",
+          "author": "User"
+        }
+      ],
+      "lastRecalledAt": "2026-10-16T21:56:50.615Z"
+    },
+    {
+      "id": "mem_tedfjku5x",
+      "type": "VERIFIED_FACT",
+      "key": "node_runtime_version",
+      "content": "Larua server runs on Node.js v22 with ES modules and tsx.",
+      "confidence": 1,
+      "provenance": {
+        "source": "CLI command: node -v",
+        "sourceType": "tool",
+        "verifiedAt": "2026-10-16T22:09:53.258Z",
+        "verifiedBy": "system_probe"
+      },
+      "tags": [
+        "runtime",
+        "environment"
+      ],
+      "version": 15,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:37:58.326Z",
+      "updatedAt": "2026-10-16T22:09:53.258Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.326Z",
+          "action": "created",
+          "note": "Initial recording from CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.161Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.749Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.542Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.383Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.559Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.147Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:20.818Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.778Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.699Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.474Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.671Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:54.848Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.232Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.258Z",
+          "action": "updated",
+          "previousContent": "Larua server runs on Node.js v22 with ES modules and tsx.",
+          "note": "Updated via CLI command: node -v"
+        }
+      ]
+    },
+    {
+      "id": "mem_f85klrci5",
+      "type": "PROJECT_DECISION",
+      "key": "memory_architecture_decision",
+      "content": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Architectural Spec",
+        "sourceType": "file"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 15,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:37:58.328Z",
+      "updatedAt": "2026-10-16T22:09:53.260Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.328Z",
+          "action": "created",
+          "note": "Initial recording from Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.162Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.750Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.543Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.384Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.560Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.148Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:20.819Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.779Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.701Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.475Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.672Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:54.849Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.233Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.260Z",
+          "action": "updated",
+          "previousContent": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+          "note": "Updated via Architectural Spec"
+        }
+      ]
+    },
+    {
+      "id": "mem_gnqimv2i6",
+      "type": "UNFINISHED_TASK",
+      "key": "todo_export_validation",
+      "content": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Turn commitment",
+        "sourceType": "inference"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 15,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:37:58.328Z",
+      "updatedAt": "2026-10-16T22:09:53.260Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.328Z",
+          "action": "created",
+          "note": "Initial recording from Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.162Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.751Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.544Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.387Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.561Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.148Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:20.819Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.780Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.702Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.476Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.673Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:54.850Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.234Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.260Z",
+          "action": "updated",
+          "previousContent": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+          "note": "Updated via Turn commitment"
+        }
+      ]
+    },
+    {
+      "id": "mem_l6yniuxro",
+      "type": "UNCERTAIN",
+      "key": "hypothetical_user_location",
+      "content": "User might be in Pacific Time based on request timestamps.",
+      "confidence": 0.59,
+      "provenance": {
+        "source": "Timestamp heuristic",
+        "sourceType": "inference"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 15,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:37:58.333Z",
+      "updatedAt": "2026-10-16T22:09:53.262Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.333Z",
+          "action": "created",
+          "note": "Initial recording from Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.163Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.751Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.544Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.388Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.561Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.149Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:20.820Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.781Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.704Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.477Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.674Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:54.851Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.235Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.262Z",
+          "action": "updated",
+          "previousContent": "User might be in Pacific Time based on request timestamps.",
+          "note": "Updated via Timestamp heuristic"
+        }
+      ]
+    },
+    {
+      "id": "mem_h63v7zkz6",
+      "type": "INFERENCE",
+      "key": "inference_about_theme",
+      "content": "User possibly likes high contrast colors for typography.",
+      "confidence": 0.65,
+      "provenance": {
+        "source": "Heuristic",
+        "sourceType": "inference"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 15,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:37:58.337Z",
+      "updatedAt": "2026-10-16T22:09:53.265Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.337Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.165Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.754Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.547Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.390Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.564Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.152Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:20.823Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.784Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.707Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.484Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.677Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:54.854Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.238Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.265Z",
+          "action": "updated",
+          "previousContent": "User possibly likes high contrast colors for typography.",
+          "note": "Updated via Heuristic"
+        }
+      ]
+    },
+    {
+      "id": "mem_bongakqb2",
+      "type": "USER_STATEMENT",
+      "key": "test_version_increment",
+      "content": "Original statement v1",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 3,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:37:58.339Z",
+      "updatedAt": "2026-10-15T21:39:19.900Z",
+      "accessCount": 3,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.339Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:37:58.340Z",
+          "action": "updated",
+          "previousContent": "Original statement v1",
+          "note": "Updated via Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.167Z",
+          "action": "updated",
+          "previousContent": "Updated statement v2",
+          "note": "Updated via Test"
+        }
+      ]
+    },
+    {
+      "id": "mem_man6op29k",
+      "type": "VERIFIED_FACT",
+      "key": "inferred_database_flavor",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-15T21:38:26.172Z",
+        "verifiedBy": "Lead Engineer",
+        "context": "Inspected workspace storage files"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:37:58.344Z",
+      "updatedAt": "2026-10-15T21:38:26.172Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.344Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:37:58.345Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        },
+        {
+          "timestamp": "2026-10-15T21:37:58.345Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.172Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        }
+      ]
+    },
+    {
+      "id": "mem_5by4yd5ub",
+      "type": "PROJECT_DECISION",
+      "key": "imported_decision_key",
+      "content": "Imported test architecture decision.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Import file",
+        "sourceType": "file"
+      },
+      "tags": [
+        "imported"
+      ],
+      "version": 15,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:37:58.365Z",
+      "updatedAt": "2026-10-16T22:09:53.285Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.365Z",
+          "action": "created",
+          "note": "Initial recording from Import file"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.176Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.767Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.560Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.403Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.582Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.173Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:20.839Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.802Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.735Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.507Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.695Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:54.871Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.255Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.285Z",
+          "action": "updated",
+          "previousContent": "Imported test architecture decision.",
+          "note": "Updated via Import file"
+        }
+      ]
+    },
+    {
+      "id": "mem_l4zxd6osq",
+      "type": "USER_STATEMENT",
+      "key": "user_pref_wdk8v9",
+      "content": "Remember that our target deployment port is 3000.",
+      "confidence": 1,
+      "provenance": {
+        "source": "User conversation turn",
+        "sourceType": "user",
+        "context": "Remember that our target deployment port is 3000."
+      },
+      "tags": [
+        "user_preference",
+        "auto_consolidated"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": true,
+      "createdAt": "2026-10-15T21:37:58.368Z",
+      "updatedAt": "2026-10-16T22:09:53.288Z",
+      "accessCount": 21,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.368Z",
+          "action": "created",
+          "note": "Initial recording from User conversation turn"
+        }
+      ],
+      "lastRecalledAt": "2026-10-16T21:56:31.975Z"
+    },
+    {
+      "id": "mem_f43tdqgdd",
+      "type": "UNFINISHED_TASK",
+      "key": "task_yz0mp2",
+      "content": "Verify port 3000 binding in server.ts.",
+      "confidence": 0.9,
+      "provenance": {
+        "source": "Assistant conversation commitments",
+        "sourceType": "inference",
+        "context": "Generated in assistant reply"
+      },
+      "tags": [
+        "todo",
+        "task"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:37:58.368Z",
+      "updatedAt": "2026-10-16T22:09:53.290Z",
+      "accessCount": 15,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.368Z",
+          "action": "created",
+          "note": "Initial recording from Assistant conversation commitments"
+        }
+      ]
+    },
+    {
+      "id": "mem_atehxoo09",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:37:58.486Z",
+      "updatedAt": "2026-10-15T21:38:26.353Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:37:58.486Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:37:58.496Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-15T21:37:58.533Z",
+          "action": "updated",
+          "note": "Archived by user"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.353Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_5678t8cuu",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:38:26.329Z",
+      "updatedAt": "2026-10-15T21:38:26.337Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:38:26.329Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:38:26.337Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        }
+      ]
+    },
+    {
+      "id": "mem_9qyuqmn2r",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792100350761",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-15T21:39:10.762Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:39:10.761Z",
+      "updatedAt": "2026-10-15T21:39:10.762Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:39:10.761Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.762Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ]
+    },
+    {
+      "id": "mem_mclq8dwda",
+      "type": "VERIFIED_FACT",
+      "key": "item_to_verify_1792100350763",
+      "content": "Tentative observation for verification test.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Heuristic",
+        "sourceType": "inference",
+        "verifiedAt": "2026-10-15T21:39:10.764Z",
+        "verifiedBy": "Lead Engineer",
+        "context": "Inspected workspace storage files"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:39:10.763Z",
+      "updatedAt": "2026-10-15T21:40:41.574Z",
+      "accessCount": 4,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:39:10.763Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.764Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        }
+      ]
+    },
+    {
+      "id": "mem_wbm8gaafk",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792100350864",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:39:10.885Z",
+      "updatedAt": "2026-10-15T21:39:10.929Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:39:10.885Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.890Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:10.929Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_1wcntdbuh",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792100381548",
+      "content": "Updated statement v2 1792100381548",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:39:41.548Z",
+      "updatedAt": "2026-10-15T21:39:41.549Z",
+      "accessCount": 2,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:39:41.548Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.549Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792100381548",
+          "note": "Updated via Test"
+        }
+      ],
+      "lastRecalledAt": "2026-10-15T23:12:24.206Z"
+    },
+    {
+      "id": "mem_mjqwjkkc2",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792100381553",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-15T21:39:41.553Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:39:41.553Z",
+      "updatedAt": "2026-10-15T21:39:41.553Z",
+      "accessCount": 2,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:39:41.553Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.553Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ],
+      "lastRecalledAt": "2026-10-15T23:14:15.807Z"
+    },
+    {
+      "id": "mem_uy7n2or8j",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792100381729",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:39:41.748Z",
+      "updatedAt": "2026-10-15T21:39:41.763Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:39:41.748Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.754Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-15T21:39:41.763Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_bwtcfzi1x",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792100401392",
+      "content": "Updated statement v2 1792100401392",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:40:01.392Z",
+      "updatedAt": "2026-10-15T21:40:01.393Z",
+      "accessCount": 2,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:40:01.392Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.393Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792100401392",
+          "note": "Updated via Test"
+        }
+      ],
+      "lastRecalledAt": "2026-10-15T23:12:24.206Z"
+    },
+    {
+      "id": "mem_lf3evzpe4",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792100401396",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-15T21:40:01.397Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:40:01.396Z",
+      "updatedAt": "2026-10-15T21:40:01.397Z",
+      "accessCount": 2,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:40:01.396Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.397Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ],
+      "lastRecalledAt": "2026-10-15T23:14:15.807Z"
+    },
+    {
+      "id": "mem_k6fk1evy0",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792100401553",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:40:01.573Z",
+      "updatedAt": "2026-10-15T21:40:01.584Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:40:01.573Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.579Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:01.584Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_jyoj38tq1",
+      "type": "VERIFIED_FACT",
+      "key": "test_1792100429341",
+      "content": "test content",
+      "confidence": 1,
+      "provenance": {
+        "source": "test",
+        "sourceType": "inference",
+        "verifiedAt": "2026-10-15T21:40:29.346Z",
+        "verifiedBy": "Engineer",
+        "context": "proof"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:40:29.342Z",
+      "updatedAt": "2026-10-15T21:40:29.346Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:40:29.342Z",
+          "action": "created",
+          "note": "Initial recording from test"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:29.346Z",
+          "action": "verified",
+          "note": "Verified by Engineer using proof"
+        }
+      ]
+    },
+    {
+      "id": "mem_3ll4o7nxf",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792100441566",
+      "content": "Updated statement v2 1792100441566",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:40:41.566Z",
+      "updatedAt": "2026-10-15T21:40:41.568Z",
+      "accessCount": 2,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:40:41.566Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.568Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792100441566",
+          "note": "Updated via Test"
+        }
+      ],
+      "lastRecalledAt": "2026-10-15T23:12:24.206Z"
+    },
+    {
+      "id": "mem_e5fctynvb",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792100441572",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-15T21:40:41.573Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:40:41.572Z",
+      "updatedAt": "2026-10-15T21:40:41.573Z",
+      "accessCount": 2,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:40:41.572Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.573Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ],
+      "lastRecalledAt": "2026-10-15T23:14:15.807Z"
+    },
+    {
+      "id": "mem_g9hxq0up1",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792100441732",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:40:41.753Z",
+      "updatedAt": "2026-10-15T21:40:41.768Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:40:41.753Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.759Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-15T21:40:41.768Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_a1t54w8p3",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792100463156",
+      "content": "Updated statement v2 1792100463156",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:41:03.156Z",
+      "updatedAt": "2026-10-15T21:41:03.157Z",
+      "accessCount": 2,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:41:03.156Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.157Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792100463156",
+          "note": "Updated via Test"
+        }
+      ],
+      "lastRecalledAt": "2026-10-15T23:12:24.206Z"
+    },
+    {
+      "id": "mem_e5x7m8yjy",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792100463163",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-15T21:41:03.164Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:41:03.163Z",
+      "updatedAt": "2026-10-15T21:41:03.164Z",
+      "accessCount": 2,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:41:03.163Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.164Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ],
+      "lastRecalledAt": "2026-10-15T23:14:15.806Z"
+    },
+    {
+      "id": "mem_yg59vsyun",
+      "type": "VERIFIED_FACT",
+      "key": "item_to_verify_1792100463165",
+      "content": "Tentative observation for verification test at 1792100463165.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Heuristic",
+        "sourceType": "inference",
+        "verifiedAt": "2026-10-15T21:41:03.166Z",
+        "verifiedBy": "Lead Engineer",
+        "context": "Inspected workspace storage files"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:41:03.165Z",
+      "updatedAt": "2026-10-15T21:41:03.166Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:41:03.165Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.166Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        }
+      ]
+    },
+    {
+      "id": "mem_3vr0ijz9s",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792100463280",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-15T21:41:03.339Z",
+      "updatedAt": "2026-10-15T21:41:03.350Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T21:41:03.339Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.346Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-15T21:41:03.350Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_5qb2rhkrv",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792107980824",
+      "content": "Updated statement v2 1792107980824",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T23:46:20.824Z",
+      "updatedAt": "2026-10-15T23:46:20.826Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T23:46:20.824Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:20.826Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792107980824",
+          "note": "Updated via Test"
+        }
+      ]
+    },
+    {
+      "id": "mem_zahsng3ei",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792107980830",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-15T23:46:20.831Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T23:46:20.830Z",
+      "updatedAt": "2026-10-15T23:46:20.831Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T23:46:20.830Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:20.831Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ]
+    },
+    {
+      "id": "mem_fcqlr3585",
+      "type": "VERIFIED_FACT",
+      "key": "item_to_verify_1792107980832",
+      "content": "Tentative observation for verification test at 1792107980832.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Heuristic",
+        "sourceType": "inference",
+        "verifiedAt": "2026-10-15T23:46:20.833Z",
+        "verifiedBy": "Lead Engineer",
+        "context": "Inspected workspace storage files"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-15T23:46:20.832Z",
+      "updatedAt": "2026-10-15T23:46:20.833Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T23:46:20.832Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:20.833Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        }
+      ]
+    },
+    {
+      "id": "mem_4nhduipxl",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792107980973",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-15T23:46:20.994Z",
+      "updatedAt": "2026-10-15T23:46:21.006Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-15T23:46:20.994Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:21.001Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-15T23:46:21.006Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_r6kfpkzaw",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792187197786",
+      "content": "Updated statement v2 1792187197786",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:46:37.786Z",
+      "updatedAt": "2026-10-16T21:46:37.787Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:46:37.786Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.787Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792187197786",
+          "note": "Updated via Test"
+        }
+      ]
+    },
+    {
+      "id": "mem_y4582140m",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792187197791",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-16T21:46:37.792Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:46:37.791Z",
+      "updatedAt": "2026-10-16T21:46:37.792Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:46:37.791Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.792Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ]
+    },
+    {
+      "id": "mem_li2n7eh16",
+      "type": "VERIFIED_FACT",
+      "key": "item_to_verify_1792187197793",
+      "content": "Tentative observation for verification test at 1792187197793.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Heuristic",
+        "sourceType": "inference",
+        "verifiedAt": "2026-10-16T21:46:37.794Z",
+        "verifiedBy": "Lead Engineer",
+        "context": "Inspected workspace storage files"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:46:37.793Z",
+      "updatedAt": "2026-10-16T21:46:37.794Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:46:37.793Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.794Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        }
+      ]
+    },
+    {
+      "id": "mem_vtjwi24oj",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792187197904",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:46:37.925Z",
+      "updatedAt": "2026-10-16T21:46:37.941Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:46:37.925Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.932Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-16T21:46:37.941Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_e2tg16itc",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792187275709",
+      "content": "Updated statement v2 1792187275709",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:47:55.709Z",
+      "updatedAt": "2026-10-16T21:47:55.711Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:47:55.709Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.711Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792187275709",
+          "note": "Updated via Test"
+        }
+      ]
+    },
+    {
+      "id": "mem_t7yxj7we8",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792187275716",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-16T21:47:55.724Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:47:55.716Z",
+      "updatedAt": "2026-10-16T21:47:55.724Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:47:55.716Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.724Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ]
+    },
+    {
+      "id": "mem_wdice5xcd",
+      "type": "VERIFIED_FACT",
+      "key": "item_to_verify_1792187275725",
+      "content": "Tentative observation for verification test at 1792187275725.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Heuristic",
+        "sourceType": "inference",
+        "verifiedAt": "2026-10-16T21:47:55.726Z",
+        "verifiedBy": "Lead Engineer",
+        "context": "Inspected workspace storage files"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:47:55.725Z",
+      "updatedAt": "2026-10-16T21:47:55.726Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:47:55.725Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.726Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        }
+      ]
+    },
+    {
+      "id": "mem_0e8f2gtvv",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792187275925",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:47:55.950Z",
+      "updatedAt": "2026-10-16T21:47:55.963Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:47:55.950Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.959Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-16T21:47:55.964Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_peoladkw2",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792187790487",
+      "content": "Updated statement v2 1792187790487",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:56:30.488Z",
+      "updatedAt": "2026-10-16T21:56:30.489Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:56:30.488Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.489Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792187790487",
+          "note": "Updated via Test"
+        }
+      ]
+    },
+    {
+      "id": "mem_zot762fh0",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792187790498",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-16T21:56:30.499Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:56:30.498Z",
+      "updatedAt": "2026-10-16T21:56:30.499Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:56:30.498Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.499Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ]
+    },
+    {
+      "id": "mem_7iw3wdnip",
+      "type": "VERIFIED_FACT",
+      "key": "item_to_verify_1792187790500",
+      "content": "Tentative observation for verification test at 1792187790500.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Heuristic",
+        "sourceType": "inference",
+        "verifiedAt": "2026-10-16T21:56:30.501Z",
+        "verifiedBy": "Lead Engineer",
+        "context": "Inspected workspace storage files"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:56:30.500Z",
+      "updatedAt": "2026-10-16T21:56:30.501Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:56:30.500Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.501Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        }
+      ]
+    },
+    {
+      "id": "mem_788ty8rij",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792187790627",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-16T21:56:30.678Z",
+      "updatedAt": "2026-10-16T21:56:30.692Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T21:56:30.678Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.686Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-16T21:56:30.692Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_havfbjtpn",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792188485680",
+      "content": "Updated statement v2 1792188485680",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:08:05.680Z",
+      "updatedAt": "2026-10-16T22:08:05.681Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:08:05.680Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.681Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792188485680",
+          "note": "Updated via Test"
+        }
+      ]
+    },
+    {
+      "id": "mem_fio4spwp7",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792188485688",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-16T22:08:05.689Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:08:05.688Z",
+      "updatedAt": "2026-10-16T22:08:05.689Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:08:05.688Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.689Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ]
+    },
+    {
+      "id": "mem_pr0mm4mi5",
+      "type": "VERIFIED_FACT",
+      "key": "item_to_verify_1792188485689",
+      "content": "Tentative observation for verification test at 1792188485689.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Heuristic",
+        "sourceType": "inference",
+        "verifiedAt": "2026-10-16T22:08:05.690Z",
+        "verifiedBy": "Lead Engineer",
+        "context": "Inspected workspace storage files"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:08:05.689Z",
+      "updatedAt": "2026-10-16T22:08:05.690Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:08:05.689Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.690Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        }
+      ]
+    },
+    {
+      "id": "mem_v3wa9cq2m",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792188485803",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:08:05.849Z",
+      "updatedAt": "2026-10-16T22:08:05.861Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:08:05.849Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.857Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:05.861Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_2tgpucnvh",
+      "type": "VERIFIED_FACT",
+      "key": "autonomous_test_fact_1792188528522",
+      "content": "Autonomous engine confirmed standing OPERATE authority across workspace.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Autonomous Agent Deliberate Operation",
+        "sourceType": "tool",
+        "context": "Deliberately recorded via larua_record_memory"
+      },
+      "tags": [
+        "autonomy",
+        "verification"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": true,
+      "createdAt": "2026-10-16T22:08:48.626Z",
+      "updatedAt": "2026-10-16T22:09:20.589Z",
+      "accessCount": 3,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:08:48.626Z",
+          "action": "created",
+          "note": "Initial recording from Autonomous Agent Deliberate Operation"
+        }
+      ]
+    },
+    {
+      "id": "mem_ccfcrxw2q",
+      "type": "VERIFIED_FACT",
+      "key": "autonomous_inference_1792188528630",
+      "content": "Initial hypothesis on memory durability.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Autonomous Agent Deliberate Operation",
+        "sourceType": "tool",
+        "context": "Empirical multi-run test verification completed with 100% pass.",
+        "verifiedAt": "2026-10-16T22:08:48.633Z",
+        "verifiedBy": "Autonomous Agent Verified"
+      },
+      "tags": [
+        "autonomous_agent"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:08:48.630Z",
+      "updatedAt": "2026-10-16T22:09:20.606Z",
+      "accessCount": 3,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:08:48.630Z",
+          "action": "created",
+          "note": "Initial recording from Autonomous Agent Deliberate Operation"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:48.633Z",
+          "action": "verified",
+          "note": "Verified by Autonomous Agent Verified using Empirical multi-run test verification completed with 100% pass."
+        }
+      ]
+    },
+    {
+      "id": "mem_6uu8blwyn",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792188534856",
+      "content": "Updated statement v2 1792188534856",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:08:54.856Z",
+      "updatedAt": "2026-10-16T22:08:54.858Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:08:54.856Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:54.858Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792188534856",
+          "note": "Updated via Test"
+        }
+      ]
+    },
+    {
+      "id": "mem_swgxw6ya9",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792188534864",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-16T22:08:54.865Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:08:54.864Z",
+      "updatedAt": "2026-10-16T22:08:54.865Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:08:54.864Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:54.865Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ]
+    },
+    {
+      "id": "mem_vw6wiony3",
+      "type": "VERIFIED_FACT",
+      "key": "item_to_verify_1792188534865",
+      "content": "Tentative observation for verification test at 1792188534865.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Heuristic",
+        "sourceType": "inference",
+        "verifiedAt": "2026-10-16T22:08:54.866Z",
+        "verifiedBy": "Lead Engineer",
+        "context": "Inspected workspace storage files"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:08:54.865Z",
+      "updatedAt": "2026-10-16T22:08:54.866Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:08:54.865Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:54.866Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        }
+      ]
+    },
+    {
+      "id": "mem_2e2ioo4ko",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792188534981",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:08:54.999Z",
+      "updatedAt": "2026-10-16T22:08:55.010Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:08:54.999Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:55.004Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-16T22:08:55.010Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_cp0k39adb",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792188552240",
+      "content": "Updated statement v2 1792188552240",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:09:12.240Z",
+      "updatedAt": "2026-10-16T22:09:12.242Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:12.240Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.242Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792188552240",
+          "note": "Updated via Test"
+        }
+      ]
+    },
+    {
+      "id": "mem_82jnuu56y",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792188552247",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-16T22:09:12.248Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:09:12.247Z",
+      "updatedAt": "2026-10-16T22:09:12.248Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:12.247Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.248Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ]
+    },
+    {
+      "id": "mem_o6hwetkr1",
+      "type": "VERIFIED_FACT",
+      "key": "item_to_verify_1792188552249",
+      "content": "Tentative observation for verification test at 1792188552249.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Heuristic",
+        "sourceType": "inference",
+        "verifiedAt": "2026-10-16T22:09:12.250Z",
+        "verifiedBy": "Lead Engineer",
+        "context": "Inspected workspace storage files"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:09:12.249Z",
+      "updatedAt": "2026-10-16T22:09:12.250Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:12.249Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.250Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        }
+      ]
+    },
+    {
+      "id": "mem_3zopbmuvo",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792188552345",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:09:12.379Z",
+      "updatedAt": "2026-10-16T22:09:12.395Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:12.379Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.386Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:12.395Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    },
+    {
+      "id": "mem_99o4dv19o",
+      "type": "VERIFIED_FACT",
+      "key": "autonomous_fact_1792188585386_g60g",
+      "content": "Autonomous engine confirmed standing OPERATE authority for session 1792188585386_g60g.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Autonomous Agent Deliberate Operation",
+        "sourceType": "tool",
+        "context": "Deliberately recorded via larua_record_memory"
+      },
+      "tags": [
+        "autonomy",
+        "verification"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": true,
+      "createdAt": "2026-10-16T22:09:45.477Z",
+      "updatedAt": "2026-10-16T22:09:45.477Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:45.477Z",
+          "action": "created",
+          "note": "Initial recording from Autonomous Agent Deliberate Operation"
+        }
+      ]
+    },
+    {
+      "id": "mem_fnlrbweob",
+      "type": "VERIFIED_FACT",
+      "key": "autonomous_inference_1792188585480_chnq",
+      "content": "Initial hypothesis on memory durability for run 1792188585480_chnq.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Autonomous Agent Deliberate Operation",
+        "sourceType": "tool",
+        "context": "Empirical multi-run test verification completed with 100% pass.",
+        "verifiedAt": "2026-10-16T22:09:45.481Z",
+        "verifiedBy": "Autonomous Agent Verified"
+      },
+      "tags": [
+        "autonomous_agent"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:09:45.480Z",
+      "updatedAt": "2026-10-16T22:09:45.481Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:45.480Z",
+          "action": "created",
+          "note": "Initial recording from Autonomous Agent Deliberate Operation"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:45.481Z",
+          "action": "verified",
+          "note": "Verified by Autonomous Agent Verified using Empirical multi-run test verification completed with 100% pass."
+        }
+      ]
+    },
+    {
+      "id": "mem_uewgb9i5b",
+      "type": "VERIFIED_FACT",
+      "key": "autonomous_fact_1792188591926_fzzk",
+      "content": "Autonomous engine confirmed standing OPERATE authority for session 1792188591926_fzzk.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Autonomous Agent Deliberate Operation",
+        "sourceType": "tool",
+        "context": "Deliberately recorded via larua_record_memory"
+      },
+      "tags": [
+        "autonomy",
+        "verification"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": true,
+      "createdAt": "2026-10-16T22:09:52.027Z",
+      "updatedAt": "2026-10-16T22:09:52.027Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:52.027Z",
+          "action": "created",
+          "note": "Initial recording from Autonomous Agent Deliberate Operation"
+        }
+      ]
+    },
+    {
+      "id": "mem_5mcs04cnt",
+      "type": "VERIFIED_FACT",
+      "key": "autonomous_inference_1792188592030_0rb8",
+      "content": "Initial hypothesis on memory durability for run 1792188592030_0rb8.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Autonomous Agent Deliberate Operation",
+        "sourceType": "tool",
+        "context": "Empirical multi-run test verification completed with 100% pass.",
+        "verifiedAt": "2026-10-16T22:09:52.032Z",
+        "verifiedBy": "Autonomous Agent Verified"
+      },
+      "tags": [
+        "autonomous_agent"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:09:52.031Z",
+      "updatedAt": "2026-10-16T22:09:52.032Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:52.031Z",
+          "action": "created",
+          "note": "Initial recording from Autonomous Agent Deliberate Operation"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:52.032Z",
+          "action": "verified",
+          "note": "Verified by Autonomous Agent Verified using Empirical multi-run test verification completed with 100% pass."
+        }
+      ]
+    },
+    {
+      "id": "mem_num6hyz5b",
+      "type": "USER_STATEMENT",
+      "key": "test_version_1792188593268",
+      "content": "Updated statement v2 1792188593268",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:09:53.268Z",
+      "updatedAt": "2026-10-16T22:09:53.272Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:53.268Z",
+          "action": "created",
+          "note": "Initial recording from Test"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.272Z",
+          "action": "updated",
+          "previousContent": "Original statement v1 1792188593268",
+          "note": "Updated via Test"
+        }
+      ]
+    },
+    {
+      "id": "mem_x9vv667j1",
+      "type": "USER_STATEMENT",
+      "key": "inferred_db_1792188593277",
+      "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Explicit User Correction: User explicit correction",
+        "sourceType": "user",
+        "verifiedAt": "2026-10-16T22:09:53.278Z",
+        "verifiedBy": "User"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 2,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:09:53.277Z",
+      "updatedAt": "2026-10-16T22:09:53.278Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:53.277Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.278Z",
+          "action": "corrected",
+          "previousContent": "Assistant guesses user wants MongoDB.",
+          "note": "User explicit correction",
+          "author": "User"
+        }
+      ]
+    },
+    {
+      "id": "mem_1oqvm7kxp",
+      "type": "VERIFIED_FACT",
+      "key": "item_to_verify_1792188593279",
+      "content": "Tentative observation for verification test at 1792188593279.",
+      "confidence": 1,
+      "provenance": {
+        "source": "Heuristic",
+        "sourceType": "inference",
+        "verifiedAt": "2026-10-16T22:09:53.280Z",
+        "verifiedBy": "Lead Engineer",
+        "context": "Inspected workspace storage files"
+      },
+      "tags": [
+        "general"
+      ],
+      "version": 1,
+      "status": "active",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:09:53.279Z",
+      "updatedAt": "2026-10-16T22:09:53.280Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:53.279Z",
+          "action": "created",
+          "note": "Initial recording from Heuristic"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.280Z",
+          "action": "verified",
+          "note": "Verified by Lead Engineer using Inspected workspace storage files"
+        }
+      ]
+    },
+    {
+      "id": "mem_vsqed5o0t",
+      "type": "USER_STATEMENT",
+      "key": "http_test_pref_1792188593387",
+      "content": "User prefers dark theme with purple and emerald accents.",
+      "confidence": 0.95,
+      "provenance": {
+        "source": "HTTP Test",
+        "sourceType": "user"
+      },
+      "tags": [
+        "http_test"
+      ],
+      "version": 2,
+      "status": "archived",
+      "pinned": false,
+      "createdAt": "2026-10-16T22:09:53.406Z",
+      "updatedAt": "2026-10-16T22:09:53.420Z",
+      "accessCount": 1,
+      "history": [
+        {
+          "timestamp": "2026-10-16T22:09:53.406Z",
+          "action": "created",
+          "note": "Initial recording from HTTP Test"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.411Z",
+          "action": "corrected",
+          "previousContent": "User prefers dark theme with indigo accents.",
+          "note": "User preference updated in profile dialog",
+          "author": "TestUser"
+        },
+        {
+          "timestamp": "2026-10-16T22:09:53.420Z",
+          "action": "updated",
+          "note": "Archived by user"
+        }
+      ]
+    }
+  ]
+}

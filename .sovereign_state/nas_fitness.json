@@ -1,22 +1,29 @@
 {
+  "gemini-3.8-flash": {
+    "model": "gemini-3.8-flash",
+    "successes": 35,
+    "fails": 15,
+    "avgLatencyMs": 310,
+    "fitnessScore": 70
+  },
   "gemini-3.1-flash-lite": {
     "model": "gemini-3.1-flash-lite",
-    "successes": 23,
-    "fails": 12,
-    "avgLatencyMs": 11126,
+    "successes": 30,
+    "fails": 15,
+    "avgLatencyMs": 13331,
     "fitnessScore": 10
   },
   "gemini-3-flash-preview": {
     "model": "gemini-3-flash-preview",
-    "successes": 12,
+    "successes": 15,
     "fails": 13,
-    "avgLatencyMs": 8282,
+    "avgLatencyMs": 10549,
     "fitnessScore": 10
   },
   "gemini-3.1-pro-preview": {
     "model": "gemini-3.1-pro-preview",
     "successes": 5,
-    "fails": 10,
+    "fails": 11,
     "avgLatencyMs": 1400,
     "fitnessScore": 10
   },
@@ -43,9 +50,9 @@
   },
   "gemini-3.6-flash": {
     "model": "gemini-3.6-flash",
-    "successes": 6,
-    "fails": 3,
-    "avgLatencyMs": 7310,
+    "successes": 10,
+    "fails": 4,
+    "avgLatencyMs": 20145,
     "fitnessScore": 10
   }
 }

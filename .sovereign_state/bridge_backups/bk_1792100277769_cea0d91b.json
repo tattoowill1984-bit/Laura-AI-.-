@@ -1,0 +1,8 @@
+{
+  "backupId": "bk_1792100277769_cea0d91b",
+  "targetPath": "tests/bridge_test_reversible.txt",
+  "originalContent": "VERSION_1_ORIGINAL_BRIDGE_TEST_DATA",
+  "originalSha256": "351b245dd76fa480c074af1f815051d1e2276805b8da3af60378e022210c56ef",
+  "isNewFile": false,
+  "timestamp": "2026-10-15T21:37:57.769Z"
+}

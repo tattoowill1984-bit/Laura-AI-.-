@@ -1,0 +1,26 @@
+[
+  {
+    "id": "tok_admin_0e26e7ad",
+    "name": "Default Administrator",
+    "token": "larua_admin_aab6ebfb43deb0b9e90931357c87983260f782893a6bbc32",
+    "role": "ADMINISTER",
+    "createdAt": "2026-10-14T22:32:51.406Z",
+    "description": "Full administrative control over Larua workspace & diagnostics"
+  },
+  {
+    "id": "tok_oper_72e46995",
+    "name": "Default Operator",
+    "token": "larua_oper_dee75b4075f22cdd81f12be162d5c6695f03d99d4aae161b",
+    "role": "OPERATE",
+    "createdAt": "2026-10-14T22:32:51.407Z",
+    "description": "Diagnostics, builds, linting, and test execution"
+  },
+  {
+    "id": "tok_insp_cf299666",
+    "name": "Default Inspector",
+    "token": "larua_insp_f1000c2f09b1bc704aeec96a8cfed76ca836597aa2231b42",
+    "role": "INSPECT",
+    "createdAt": "2026-10-14T22:32:51.407Z",
+    "description": "Read-only inspection of permitted project files and diagnostics"
+  }
+]

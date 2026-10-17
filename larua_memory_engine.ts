@@ -1,0 +1,956 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import {
+  MemoryType,
+  MemoryProvenance,
+  MemoryRevision,
+  UnifiedMemoryItem,
+  MemorySearchResult,
+  SovereignMemoryItem
+} from './src/types.js';
+
+// ==========================================
+// 1. STORAGE PATHS & CONSTANTS
+// ==========================================
+const STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
+const UNIFIED_MEMORY_FILE = path.join(STATE_DIR, 'unified_memory.json');
+const LEGACY_LONG_TERM_FILE = path.join(STATE_DIR, 'long_term_memory.json');
+const AUDIT_LEDGER_FILE = path.join(STATE_DIR, 'ledger.log');
+
+export interface MemoryStoreData {
+  version: string;
+  lastUpdated: string;
+  items: UnifiedMemoryItem[];
+}
+
+// Memory in-memory cache
+let cachedStore: MemoryStoreData | null = null;
+
+function ensureStateDir(): void {
+  if (!fs.existsSync(STATE_DIR)) {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+  }
+}
+
+// Atomic file write using temporary file & rename
+function safeWriteJsonSync(filePath: string, data: any): void {
+  ensureStateDir();
+  const tempPath = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tempPath, filePath);
+}
+
+// ==========================================
+// 2. PRIVACY & SENSITIVE DATA SCRUBBING
+// ==========================================
+export function sanitizeMemoryContent(text: string): string {
+  if (!text || typeof text !== 'string') return '';
+  let cleaned = text;
+  cleaned = cleaned.replace(/(AIza[0-9A-Za-z-_]{25,45})/g, '[REDACTED_SECRET]');
+  cleaned = cleaned.replace(/(sk-[a-zA-Z0-9_-]{20,})/g, '[REDACTED_SECRET]');
+  cleaned = cleaned.replace(/(ghp_[a-zA-Z0-9]{36})/g, '[REDACTED_SECRET]');
+  cleaned = cleaned.replace(/(bearer\s+)[a-zA-Z0-9_\-\.]{20,}/gi, '$1[REDACTED_SECRET]');
+  cleaned = cleaned.replace(/(password\s*[:=]\s*['"]?)[^\s'",]{4,}/gi, '$1[REDACTED_SECRET]');
+  cleaned = cleaned.replace(/(secret\s*[:=]\s*['"]?)[^\s'",]{4,}/gi, '$1[REDACTED_SECRET]');
+  return cleaned;
+}
+
+// ==========================================
+// 3. SEEDING & MIGRATION OF EXISTING MEMORIES
+// ==========================================
+function buildDefaultUnifiedSeed(): UnifiedMemoryItem[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      id: 'mem_core_identity',
+      type: 'VERIFIED_FACT',
+      key: 'identity_engine_profile',
+      content: 'Larua AI is an autonomous cognitive assistant operating with verifiable evidence, search grounding, dialectical conflict resolution, and persistent memory continuity.',
+      confidence: 1.0,
+      provenance: {
+        source: 'System Core Configuration & Verified Architecture',
+        sourceType: 'system',
+        verifiedAt: now,
+        verifiedBy: 'system_manifest'
+      },
+      tags: ['identity', 'architecture', 'verified'],
+      version: 1,
+      status: 'active',
+      pinned: true,
+      createdAt: now,
+      updatedAt: now,
+      accessCount: 10
+    },
+    {
+      id: 'mem_project_decision_stack',
+      type: 'PROJECT_DECISION',
+      key: 'project_technical_stack',
+      content: 'Project Larua runs on Node.js/Express with Vite/React, Tailwind CSS, TypeScript, and local JSON storage in .sovereign_state without mandatory paid memory subscriptions.',
+      confidence: 1.0,
+      provenance: {
+        source: 'Workspace Package and Configuration Inspection',
+        sourceType: 'file',
+        context: 'package.json, server.ts, vite.config.ts',
+        verifiedAt: now,
+        verifiedBy: 'filesystem_audit'
+      },
+      tags: ['stack', 'express', 'react', 'vite', 'typescript'],
+      version: 1,
+      status: 'active',
+      pinned: true,
+      createdAt: now,
+      updatedAt: now,
+      accessCount: 8
+    },
+    {
+      id: 'mem_anti_consensus_protocol',
+      type: 'PROJECT_DECISION',
+      key: 'non_averaging_dialectics',
+      content: 'When evaluating contradictory technical claims, Larua applies explicit dialectical protocols (REVISE, CONTEXTUALIZE, BRANCH, DEFER, REJECT) rather than averaging competing claims into false consensus.',
+      confidence: 1.0,
+      provenance: {
+        source: 'Contradiction Kernel Protocol Specification',
+        sourceType: 'system',
+        verifiedAt: now,
+        verifiedBy: 'contradiction_kernel'
+      },
+      tags: ['dialectics', 'reasoning', 'protocols'],
+      version: 1,
+      status: 'active',
+      pinned: true,
+      createdAt: now,
+      updatedAt: now,
+      accessCount: 6
+    }
+  ];
+}
+
+/**
+ * Loads the unified memory store from disk.
+ * Migrates existing legacy memories if present to preserve all user data.
+ */
+export function loadUnifiedMemoryStore(): MemoryStoreData {
+  if (cachedStore) {
+    return cachedStore;
+  }
+
+  ensureStateDir();
+
+  if (fs.existsSync(UNIFIED_MEMORY_FILE)) {
+    try {
+      const data = fs.readFileSync(UNIFIED_MEMORY_FILE, 'utf8');
+      cachedStore = JSON.parse(data);
+      if (cachedStore && Array.isArray(cachedStore.items)) {
+        return cachedStore;
+      }
+    } catch (err) {
+      console.warn('[MemoryEngine] Failed to parse unified_memory.json, recovering from backup or legacy store:', err);
+    }
+  }
+
+  // Check legacy long_term_memory.json to migrate user data seamlessly
+  const seedItems = buildDefaultUnifiedSeed();
+  if (fs.existsSync(LEGACY_LONG_TERM_FILE)) {
+    try {
+      const legacyRaw = fs.readFileSync(LEGACY_LONG_TERM_FILE, 'utf8');
+      const legacyItems: SovereignMemoryItem[] = JSON.parse(legacyRaw);
+      if (Array.isArray(legacyItems)) {
+        for (const leg of legacyItems) {
+          // Check if already in seed
+          const exists = seedItems.some(s => s.key === leg.key || s.id === leg.id);
+          if (!exists) {
+            let mType: MemoryType = 'VERIFIED_FACT';
+            let srcType: MemoryProvenance['sourceType'] = 'system';
+            if (leg.category === 'user_model') {
+              mType = 'USER_STATEMENT';
+              srcType = 'user';
+            } else if (leg.category === 'directive') {
+              mType = 'PROJECT_DECISION';
+              srcType = 'system';
+            } else if (leg.category === 'epiphany') {
+              mType = 'INFERENCE';
+              srcType = 'inference';
+            }
+
+            seedItems.push({
+              id: leg.id || 'mem_' + Math.random().toString(36).substr(2, 9),
+              type: mType,
+              key: leg.key || 'migrated_key_' + Math.random().toString(36).substr(2, 6),
+              content: leg.content || '',
+              confidence: leg.confidence || 0.95,
+              provenance: {
+                source: leg.category === 'user_model' ? 'User Conversation Turn' : 'Legacy Sovereign Storage',
+                sourceType: srcType,
+                verifiedAt: leg.category === 'user_model' ? leg.createdAt : undefined
+              },
+              tags: [leg.category || 'general', 'migrated'],
+              version: 1,
+              status: 'active',
+              pinned: leg.category === 'user_model' || leg.category === 'directive',
+              createdAt: leg.createdAt || new Date().toISOString(),
+              updatedAt: leg.updatedAt || new Date().toISOString(),
+              accessCount: 1
+            });
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[MemoryEngine] Notice reading legacy long_term_memory:', err);
+    }
+  }
+
+  cachedStore = {
+    version: '2.0.0',
+    lastUpdated: new Date().toISOString(),
+    items: seedItems
+  };
+
+  try {
+    safeWriteJsonSync(UNIFIED_MEMORY_FILE, cachedStore);
+    syncLegacyLongTermFile(cachedStore.items);
+  } catch (err) {
+    console.warn('[MemoryEngine] Notice saving initial unified store:', err);
+  }
+
+  return cachedStore;
+}
+
+/**
+ * Keeps legacy long_term_memory.json in sync for backward compatibility with existing views.
+ */
+function syncLegacyLongTermFile(items: UnifiedMemoryItem[]): void {
+  try {
+    const legacyItems: SovereignMemoryItem[] = items
+      .filter(i => i.status === 'active')
+      .map(i => {
+        let cat: SovereignMemoryItem['category'] = 'core_fact';
+        if (i.type === 'USER_STATEMENT') cat = 'user_model';
+        else if (i.type === 'PROJECT_DECISION') cat = 'directive';
+        else if (i.type === 'UNFINISHED_TASK') cat = 'directive';
+        else if (i.type === 'INFERENCE' || i.type === 'UNCERTAIN') cat = 'epiphany';
+        else if (i.type === 'VERIFIED_FACT') cat = 'core_fact';
+
+        return {
+          id: i.id,
+          category: cat,
+          key: i.key,
+          content: i.content,
+          confidence: i.confidence,
+          createdAt: i.createdAt,
+          updatedAt: i.updatedAt
+        };
+      });
+
+    safeWriteJsonSync(LEGACY_LONG_TERM_FILE, legacyItems);
+  } catch {}
+}
+
+export function saveUnifiedMemoryStore(store: MemoryStoreData): void {
+  store.lastUpdated = new Date().toISOString();
+  cachedStore = store;
+  safeWriteJsonSync(UNIFIED_MEMORY_FILE, store);
+  syncLegacyLongTermFile(store.items);
+}
+
+function logMemoryAudit(type: string, details: Record<string, any>): void {
+  try {
+    const entry = JSON.stringify({
+      id: 'mem_aud_' + Math.random().toString(36).substr(2, 9),
+      type,
+      details,
+      timestamp: new Date().toISOString()
+    }) + '\n';
+    fs.appendFileSync(AUDIT_LEDGER_FILE, entry, 'utf8');
+  } catch {}
+}
+
+// ==========================================
+// 4. TEXT TOKENIZATION & SIMILARITY UTILITIES
+// ==========================================
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'that', 'this', 'with', 'from', 'have', 'were',
+  'will', 'would', 'there', 'their', 'what', 'when', 'which', 'about',
+  'into', 'then', 'also', 'some', 'could', 'other', 'than', 'only'
+]);
+
+export function tokenizeText(text: string): string[] {
+  if (!text) return [];
+  return text
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, ' ')
+    .split(/\s+/)
+    .filter(t => t.length > 2 && !STOP_WORDS.has(t));
+}
+
+export function computeJaccardSimilarity(textA: string, textB: string): number {
+  const setA = new Set(tokenizeText(textA));
+  const setB = new Set(tokenizeText(textB));
+  if (setA.size === 0 && setB.size === 0) return 1.0;
+  if (setA.size === 0 || setB.size === 0) return 0.0;
+
+  let intersection = 0;
+  for (const token of setA) {
+    if (setB.has(token)) intersection++;
+  }
+  const union = setA.size + setB.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
+// ==========================================
+// 5. SEARCHABLE RETRIEVAL & RELEVANCE RANKING
+// ==========================================
+export interface MemorySearchOptions {
+  query?: string;
+  types?: MemoryType[];
+  tags?: string[];
+  status?: 'active' | 'archived' | 'superseded' | 'all';
+  limit?: number;
+  minConfidence?: number;
+}
+
+export function searchMemories(options: MemorySearchOptions = {}): MemorySearchResult[] {
+  const store = loadUnifiedMemoryStore();
+  const {
+    query = '',
+    types,
+    tags,
+    status = 'active',
+    limit = 20,
+    minConfidence = 0.0
+  } = options;
+
+  const rawTokens = tokenizeText(query);
+  const normalizedQuery = query.trim().toLowerCase();
+
+  const results: MemorySearchResult[] = [];
+  const nowMs = Date.now();
+
+  for (const item of store.items) {
+    // Status filter
+    if (status !== 'all' && item.status !== status) continue;
+
+    // Type filter
+    if (types && types.length > 0 && !types.includes(item.type)) continue;
+
+    // Confidence filter
+    if (item.confidence < minConfidence) continue;
+
+    // Tag filter
+    if (tags && tags.length > 0) {
+      const hasTag = tags.some(t => item.tags.map(it => it.toLowerCase()).includes(t.toLowerCase()));
+      if (!hasTag) continue;
+    }
+
+    const itemFullText = `${item.key} ${item.content} ${item.tags.join(' ')} ${item.provenance.source}`.toLowerCase();
+    const matchedTokens: string[] = [];
+
+    let relevanceScore = 50; // Baseline for unqueried list
+    let matchExplanation = 'General index retrieval';
+
+    if (rawTokens.length > 0) {
+      let tokenHits = 0;
+      for (const token of rawTokens) {
+        if (itemFullText.includes(token)) {
+          tokenHits++;
+          matchedTokens.push(token);
+        }
+      }
+
+      if (tokenHits === 0) {
+        continue; // No lexical match
+      }
+
+      // Base score from token hit ratio
+      const tokenRatio = tokenHits / rawTokens.length;
+      relevanceScore = Math.round(tokenRatio * 60);
+
+      // Exact phrase bonus in content or key (+25)
+      if (normalizedQuery.length > 3 && (item.content.toLowerCase().includes(normalizedQuery) || item.key.toLowerCase().includes(normalizedQuery))) {
+        relevanceScore += 25;
+        matchExplanation = 'Exact phrase match in memory content/key';
+      } else {
+        matchExplanation = `Lexical match on tokens: ${matchedTokens.slice(0, 4).join(', ')}`;
+      }
+    }
+
+    // Provenance & Epistemic Authority Boost
+    if (item.type === 'USER_STATEMENT') {
+      relevanceScore += 20; // Direct user statements have high epistemic priority
+    } else if (item.type === 'PROJECT_DECISION') {
+      relevanceScore += 18;
+    } else if (item.type === 'VERIFIED_FACT') {
+      relevanceScore += 15;
+    } else if (item.type === 'UNFINISHED_TASK') {
+      relevanceScore += 12;
+    } else if (item.type === 'UNCERTAIN') {
+      relevanceScore -= 10; // Penalize uncertain hypotheses
+    }
+
+    // Confidence scaling (+ up to 10 points)
+    relevanceScore += Math.round((item.confidence || 0.5) * 10);
+
+    // Pinned bonus (+15)
+    if (item.pinned) {
+      relevanceScore += 15;
+    }
+
+    // Recency decay: slight penalty for very old unpinned items
+    if (!item.pinned && item.updatedAt) {
+      const ageHours = (nowMs - new Date(item.updatedAt).getTime()) / (1000 * 3600);
+      if (ageHours > 720) { // > 30 days
+        relevanceScore = Math.max(10, relevanceScore - 5);
+      }
+    }
+
+    relevanceScore = Math.min(100, Math.max(0, relevanceScore));
+
+    results.push({
+      item,
+      relevanceScore,
+      matchedTokens,
+      matchExplanation
+    });
+  }
+
+  // Sort descending by relevance score, then confidence, then updatedAt
+  results.sort((a, b) => {
+    if (b.relevanceScore !== a.relevanceScore) {
+      return b.relevanceScore - a.relevanceScore;
+    }
+    if (b.item.confidence !== a.item.confidence) {
+      return b.item.confidence - a.item.confidence;
+    }
+    return new Date(b.item.updatedAt).getTime() - new Date(a.item.updatedAt).getTime();
+  });
+
+  return results.slice(0, limit);
+}
+
+// ==========================================
+// 6. RECORDING, CONSOLIDATION & DEDUPLICATION
+// ==========================================
+export interface RecordMemoryInput {
+  type: MemoryType;
+  key: string;
+  content: string;
+  confidence?: number;
+  provenance: MemoryProvenance;
+  tags?: string[];
+  pinned?: boolean;
+}
+
+export function recordUnifiedMemory(input: RecordMemoryInput): {
+  success: boolean;
+  item: UnifiedMemoryItem;
+  action: 'created' | 'updated' | 'consolidated';
+  previousItem?: UnifiedMemoryItem;
+} {
+  const store = loadUnifiedMemoryStore();
+  const cleanKey = input.key.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  const cleanContent = sanitizeMemoryContent(input.content.trim());
+  const now = new Date().toISOString();
+
+  // Validate calibration of confidence
+  let confidence = typeof input.confidence === 'number' ? Math.max(0, Math.min(1.0, input.confidence)) : 0.95;
+  if (input.type === 'VERIFIED_FACT') {
+    confidence = 1.0;
+  } else if (input.type === 'UNCERTAIN') {
+    confidence = Math.min(confidence, 0.59);
+  }
+
+  // 1. Check for exact key match
+  const existingKeyIndex = store.items.findIndex(
+    i => i.key.toLowerCase() === cleanKey && i.status === 'active'
+  );
+
+  if (existingKeyIndex >= 0) {
+    const existing = store.items[existingKeyIndex];
+    const previousCopy = { ...existing };
+
+    // Prevent inference from overwriting verified fact or user statement without explicit flag
+    if (
+      (existing.type === 'VERIFIED_FACT' || existing.type === 'USER_STATEMENT' || existing.type === 'PROJECT_DECISION') &&
+      input.type === 'INFERENCE'
+    ) {
+      throw new Error(`Epistemic safety: An unverified INFERENCE cannot silently overwrite an existing ${existing.type} for key "${cleanKey}".`);
+    }
+
+    const revision: MemoryRevision = {
+      timestamp: now,
+      action: 'updated',
+      previousContent: existing.content,
+      note: `Updated via ${input.provenance.source}`
+    };
+
+    existing.content = cleanContent;
+    existing.type = input.type;
+    existing.confidence = confidence;
+    existing.updatedAt = now;
+    existing.version = (existing.version || 1) + 1;
+    existing.provenance = input.provenance;
+    if (input.tags) {
+      existing.tags = Array.from(new Set([...existing.tags, ...input.tags]));
+    }
+    if (typeof input.pinned === 'boolean') {
+      existing.pinned = input.pinned;
+    }
+    existing.history = [...(existing.history || []), revision];
+
+    saveUnifiedMemoryStore(store);
+    logMemoryAudit('MEMORY_UPDATED', { key: cleanKey, version: existing.version });
+
+    return {
+      success: true,
+      item: existing,
+      action: 'updated',
+      previousItem: previousCopy
+    };
+  }
+
+  // 2. Check for near-identical duplicate content (Deduplication)
+  for (let i = 0; i < store.items.length; i++) {
+    const candidate = store.items[i];
+    if (candidate.status !== 'active') continue;
+
+    const sim = computeJaccardSimilarity(candidate.content, cleanContent);
+    if (sim >= 0.88) {
+      // Near-duplicate found! Consolidate with existing entry
+      const previousCopy = { ...candidate };
+      candidate.accessCount = (candidate.accessCount || 0) + 1;
+      candidate.updatedAt = now;
+      if (input.tags) {
+        candidate.tags = Array.from(new Set([...candidate.tags, ...input.tags]));
+      }
+
+      // If incoming is higher authority, promote
+      if (input.type === 'USER_STATEMENT' && candidate.type === 'INFERENCE') {
+        candidate.type = 'USER_STATEMENT';
+        candidate.content = cleanContent;
+        candidate.confidence = confidence;
+        candidate.provenance = input.provenance;
+        candidate.version = (candidate.version || 1) + 1;
+        candidate.history = [
+          ...(candidate.history || []),
+          {
+            timestamp: now,
+            action: 'verified',
+            previousContent: previousCopy.content,
+            note: 'Promoted from INFERENCE to USER_STATEMENT via consolidation'
+          }
+        ];
+      }
+
+      saveUnifiedMemoryStore(store);
+      logMemoryAudit('MEMORY_CONSOLIDATED', {
+        key: candidate.key,
+        similarity: Math.round(sim * 100)
+      });
+
+      return {
+        success: true,
+        item: candidate,
+        action: 'consolidated',
+        previousItem: previousCopy
+      };
+    }
+  }
+
+  // 3. Create fresh memory item
+  const newItem: UnifiedMemoryItem = {
+    id: 'mem_' + Math.random().toString(36).substr(2, 9),
+    type: input.type,
+    key: cleanKey,
+    content: cleanContent,
+    confidence,
+    provenance: input.provenance,
+    tags: input.tags || ['general'],
+    version: 1,
+    status: 'active',
+    pinned: Boolean(input.pinned),
+    createdAt: now,
+    updatedAt: now,
+    accessCount: 1,
+    history: [
+      {
+        timestamp: now,
+        action: 'created',
+        note: `Initial recording from ${input.provenance.source}`
+      }
+    ]
+  };
+
+  store.items.push(newItem);
+  saveUnifiedMemoryStore(store);
+  logMemoryAudit('MEMORY_CREATED', { id: newItem.id, key: cleanKey, type: newItem.type });
+
+  return {
+    success: true,
+    item: newItem,
+    action: 'created'
+  };
+}
+
+// ==========================================
+// 7. CORRECTION & VERIFICATION HANDLING
+// ==========================================
+export function correctMemory(
+  idOrKey: string,
+  newContent: string,
+  reason: string,
+  author: string = 'User'
+): { success: boolean; item?: UnifiedMemoryItem; error?: string } {
+  const store = loadUnifiedMemoryStore();
+  const lower = idOrKey.toLowerCase();
+  const item = store.items.find(
+    i => (i.id === idOrKey || i.key.toLowerCase() === lower) && i.status === 'active'
+  );
+
+  if (!item) {
+    return { success: false, error: `Memory with ID or key "${idOrKey}" not found` };
+  }
+
+  const previousContent = item.content;
+  const now = new Date().toISOString();
+
+  const revision: MemoryRevision = {
+    timestamp: now,
+    action: 'corrected',
+    previousContent,
+    note: reason,
+    author
+  };
+
+  item.content = sanitizeMemoryContent(newContent.trim());
+  item.version = (item.version || 1) + 1;
+  item.updatedAt = now;
+  item.history = [...(item.history || []), revision];
+
+  // If user corrected an inference, promote to USER_STATEMENT with high confidence
+  if (item.type === 'INFERENCE' || item.type === 'UNCERTAIN') {
+    item.type = 'USER_STATEMENT';
+    item.confidence = 1.0;
+    item.provenance = {
+      source: `Explicit User Correction: ${reason}`,
+      sourceType: 'user',
+      verifiedAt: now,
+      verifiedBy: author
+    };
+  }
+
+  saveUnifiedMemoryStore(store);
+  logMemoryAudit('MEMORY_CORRECTED', { id: item.id, key: item.key, reason });
+
+  return { success: true, item };
+}
+
+export function verifyMemoryItem(
+  idOrKey: string,
+  verifier: string,
+  sourceEvidence: string
+): { success: boolean; item?: UnifiedMemoryItem; error?: string } {
+  const store = loadUnifiedMemoryStore();
+  const lower = idOrKey.toLowerCase();
+  const item = store.items.find(
+    i => (i.id === idOrKey || i.key.toLowerCase() === lower) && i.status === 'active'
+  );
+
+  if (!item) {
+    return { success: false, error: `Memory "${idOrKey}" not found` };
+  }
+
+  const now = new Date().toISOString();
+  item.type = 'VERIFIED_FACT';
+  item.confidence = 1.0;
+  item.updatedAt = now;
+  item.provenance.verifiedAt = now;
+  item.provenance.verifiedBy = verifier;
+  item.provenance.context = sourceEvidence;
+
+  item.history = [
+    ...(item.history || []),
+    {
+      timestamp: now,
+      action: 'verified',
+      note: `Verified by ${verifier} using ${sourceEvidence}`
+    }
+  ];
+
+  saveUnifiedMemoryStore(store);
+  logMemoryAudit('MEMORY_VERIFIED', { id: item.id, key: item.key, verifier });
+
+  return { success: true, item };
+}
+
+// ==========================================
+// 8. DELETION, ARCHIVING & RETENTION PRUNING
+// ==========================================
+export function deleteOrArchiveMemory(
+  idOrKey: string,
+  hardDelete: boolean = false
+): { success: boolean; deletedCount: number; error?: string } {
+  const store = loadUnifiedMemoryStore();
+  const lower = idOrKey.toLowerCase();
+  const targetIndex = store.items.findIndex(
+    i => i.id === idOrKey || i.key.toLowerCase() === lower
+  );
+
+  if (targetIndex === -1) {
+    return { success: false, deletedCount: 0, error: `Memory "${idOrKey}" not found` };
+  }
+
+  const item = store.items[targetIndex];
+
+  if (hardDelete) {
+    store.items.splice(targetIndex, 1);
+  } else {
+    item.status = 'archived';
+    item.updatedAt = new Date().toISOString();
+    item.history = [
+      ...(item.history || []),
+      {
+        timestamp: new Date().toISOString(),
+        action: 'updated',
+        note: 'Archived by user'
+      }
+    ];
+  }
+
+  saveUnifiedMemoryStore(store);
+  logMemoryAudit(hardDelete ? 'MEMORY_HARD_DELETED' : 'MEMORY_ARCHIVED', { id: item.id, key: item.key });
+
+  return { success: true, deletedCount: 1 };
+}
+
+/**
+ * Prunes expired or low-confidence unpinned inferences while strictly preserving
+ * VERIFIED_FACT, USER_STATEMENT, PROJECT_DECISION, UNFINISHED_TASK, and pinned entries.
+ */
+export function pruneMemoryVault(options: { maxInferenceAgeDays?: number; minConfidenceThreshold?: number } = {}): {
+  prunedCount: number;
+  remainingCount: number;
+} {
+  const store = loadUnifiedMemoryStore();
+  const maxAgeDays = options.maxInferenceAgeDays || 14;
+  const minConfidence = options.minConfidenceThreshold || 0.45;
+  const nowMs = Date.now();
+  const maxAgeMs = maxAgeDays * 24 * 3600 * 1000;
+
+  const initialCount = store.items.length;
+  store.items = store.items.filter(item => {
+    // PROTECTED: Never prune verified facts, user statements, project decisions, or pinned items
+    if (
+      item.type === 'VERIFIED_FACT' ||
+      item.type === 'USER_STATEMENT' ||
+      item.type === 'PROJECT_DECISION' ||
+      item.type === 'UNFINISHED_TASK' ||
+      item.pinned
+    ) {
+      return true;
+    }
+
+    // Only candidates for pruning are unpinned INFERENCE or UNCERTAIN entries
+    const ageMs = nowMs - new Date(item.updatedAt || item.createdAt).getTime();
+    if (ageMs > maxAgeMs) return false;
+    if (item.confidence < minConfidence) return false;
+
+    return true;
+  });
+
+  const prunedCount = initialCount - store.items.length;
+  if (prunedCount > 0) {
+    saveUnifiedMemoryStore(store);
+    logMemoryAudit('MEMORY_VAULT_PRUNED', { prunedCount, remaining: store.items.length });
+  }
+
+  return { prunedCount, remainingCount: store.items.length };
+}
+
+// ==========================================
+// 9. EXPORT & IMPORT (JSON & MARKDOWN)
+// ==========================================
+export function exportMemoryVault(format: 'json' | 'markdown' = 'json'): string {
+  const store = loadUnifiedMemoryStore();
+  const activeItems = store.items.filter(i => i.status === 'active');
+
+  if (format === 'json') {
+    return JSON.stringify(
+      {
+        exportedAt: new Date().toISOString(),
+        version: store.version,
+        totalItems: activeItems.length,
+        items: activeItems
+      },
+      null,
+      2
+    );
+  }
+
+  // Markdown format
+  let md = `# Larua AI — Persistent Epistemic Memory Vault\n\n`;
+  md += `*Exported on ${new Date().toISOString()} | Active Items: ${activeItems.length}*\n\n`;
+
+  const sections: Array<{ title: string; type: MemoryType }> = [
+    { title: 'Verified Facts (Ground Truth)', type: 'VERIFIED_FACT' },
+    { title: 'User Statements & Preferences', type: 'USER_STATEMENT' },
+    { title: 'Project Decisions & Architecture', type: 'PROJECT_DECISION' },
+    { title: 'Unfinished Tasks & Pending Actions', type: 'UNFINISHED_TASK' },
+    { title: 'Working Inferences & Deductions', type: 'INFERENCE' },
+    { title: 'Uncertain Hypotheses', type: 'UNCERTAIN' }
+  ];
+
+  for (const sec of sections) {
+    const subset = activeItems.filter(i => i.type === sec.type);
+    if (subset.length === 0) continue;
+
+    md += `## ${sec.title} (${subset.length})\n\n`;
+    for (const item of subset) {
+      md += `### [${item.key}]\n`;
+      md += `> ${item.content}\n\n`;
+      md += `- **Confidence**: ${(item.confidence * 100).toFixed(0)}%\n`;
+      md += `- **Source**: ${item.provenance.source} (${item.provenance.sourceType})\n`;
+      if (item.provenance.verifiedAt) {
+        md += `- **Verified**: ${item.provenance.verifiedAt} by ${item.provenance.verifiedBy || 'system'}\n`;
+      }
+      md += `- **Tags**: ${item.tags.join(', ')}\n`;
+      md += `- **Version**: ${item.version} | **Pinned**: ${item.pinned ? 'Yes' : 'No'}\n\n`;
+    }
+  }
+
+  return md;
+}
+
+export function importMemoryVault(
+  importedJson: string | object,
+  mode: 'merge' | 'replace' = 'merge'
+): { success: boolean; importedCount: number; skippedCount: number; error?: string } {
+  try {
+    const raw = typeof importedJson === 'string' ? JSON.parse(importedJson) : importedJson;
+    const items: UnifiedMemoryItem[] = Array.isArray(raw) ? raw : (raw?.items || []);
+
+    if (!Array.isArray(items)) {
+      return { success: false, importedCount: 0, skippedCount: 0, error: 'Invalid memory import structure' };
+    }
+
+    const store = loadUnifiedMemoryStore();
+    let importedCount = 0;
+    let skippedCount = 0;
+
+    if (mode === 'replace') {
+      store.items = [];
+    }
+
+    for (const item of items) {
+      if (!item.key || !item.content || !item.type) {
+        skippedCount++;
+        continue;
+      }
+
+      recordUnifiedMemory({
+        type: item.type,
+        key: item.key,
+        content: item.content,
+        confidence: item.confidence,
+        provenance: item.provenance || { source: 'Imported File', sourceType: 'file' },
+        tags: item.tags,
+        pinned: item.pinned
+      });
+      importedCount++;
+    }
+
+    logMemoryAudit('MEMORY_VAULT_IMPORTED', { importedCount, skippedCount, mode });
+    return { success: true, importedCount, skippedCount };
+  } catch (err: any) {
+    return { success: false, importedCount: 0, skippedCount: 0, error: err?.message || 'Import parse failed' };
+  }
+}
+
+// ==========================================
+// 10. CONVERSATION CONTEXT & PROMPT INJECTION
+// ==========================================
+/**
+ * Formulates a rich, structured memory context to inject into prompt system/context
+ * strictly distinguishing Verified Facts, User Statements, Project Decisions, and Inferences.
+ */
+export function getMemoryPromptContext(userPrompt: string, maxItems: number = 6): string {
+  const matches = searchMemories({
+    query: userPrompt,
+    status: 'active',
+    limit: maxItems
+  });
+
+  if (matches.length === 0) {
+    return '';
+  }
+
+  let block = `\n\n[Larua Persistent Memory Vault - Verified Continuity & Provenance]:\n`;
+  block += `The following items have been retrieved from your persistent local memory. Adhere strictly to the epistemic distinction:\n`;
+
+  for (const m of matches) {
+    const item = m.item;
+    const label = item.type.replace('_', ' ');
+    const confPct = Math.round((item.confidence || 1.0) * 100);
+
+    // Track recall
+    item.lastRecalledAt = new Date().toISOString();
+    item.accessCount = (item.accessCount || 0) + 1;
+
+    block += `• [${label}] (Key: ${item.key}, Confidence: ${confPct}%, Source: ${item.provenance.source}):\n  "${item.content}"\n`;
+  }
+
+  block += `RULE: Never contradict a USER STATEMENT or PROJECT DECISION. Never present an INFERENCE or UNCERTAIN item as established fact without verification.\n`;
+
+  // Update access count asynchronously in store
+  const store = loadUnifiedMemoryStore();
+  saveUnifiedMemoryStore(store);
+
+  return block;
+}
+
+/**
+ * Extracts and records new facts or decisions from user prompts if explicit directives are detected.
+ */
+export function autoConsolidateTurnMemories(userText: string, modelReply: string): void {
+  if (!userText || userText.length < 5) return;
+
+  // 1. Detect explicit user statements / facts (e.g., "my name is...", "remember that...", "my cat is...")
+  const rememberMatch = userText.match(/(?:remember\s+(?:that)?|my\s+(\w+)\s+is|we\s+decided\s+(?:to|that))\s+(.+)/i);
+  if (rememberMatch) {
+    const rawStatement = rememberMatch[0].trim();
+    const keyCandidate = 'user_pref_' + Math.random().toString(36).substr(2, 6);
+    recordUnifiedMemory({
+      type: 'USER_STATEMENT',
+      key: keyCandidate,
+      content: rawStatement,
+      confidence: 1.0,
+      provenance: {
+        source: 'User conversation turn',
+        sourceType: 'user',
+        context: userText.slice(0, 150)
+      },
+      tags: ['user_preference', 'auto_consolidated'],
+      pinned: true
+    });
+  }
+
+  // 2. Detect unfinished task commitments in model reply (e.g., "TODO:", "Next steps:", "Pending:")
+  const taskMatch = modelReply.match(/(?:(?:TODO|Next\s+steps?|Pending)\s*:\s*)([^\n]+)/i);
+  if (taskMatch && taskMatch[1]) {
+    const taskContent = taskMatch[1].trim();
+    if (taskContent.length > 8 && taskContent.length < 200) {
+      recordUnifiedMemory({
+        type: 'UNFINISHED_TASK',
+        key: 'task_' + Math.random().toString(36).substr(2, 6),
+        content: taskContent,
+        confidence: 0.90,
+        provenance: {
+          source: 'Assistant conversation commitments',
+          sourceType: 'inference',
+          context: 'Generated in assistant reply'
+        },
+        tags: ['todo', 'task'],
+        pinned: false
+      });
+    }
+  }
+}

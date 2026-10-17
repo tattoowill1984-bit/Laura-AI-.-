@@ -1,5 +1,32 @@
 [
   {
+    "id": "mem_core_identity",
+    "category": "core_fact",
+    "key": "identity_engine_profile",
+    "content": "Larua AI is an autonomous cognitive assistant operating with verifiable evidence, search grounding, dialectical conflict resolution, and persistent memory continuity.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:37:58.318Z",
+    "updatedAt": "2026-10-15T21:37:58.318Z"
+  },
+  {
+    "id": "mem_project_decision_stack",
+    "category": "directive",
+    "key": "project_technical_stack",
+    "content": "Project Larua runs on Node.js/Express with Vite/React, Tailwind CSS, TypeScript, and local JSON storage in .sovereign_state without mandatory paid memory subscriptions.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:37:58.318Z",
+    "updatedAt": "2026-10-15T21:37:58.318Z"
+  },
+  {
+    "id": "mem_anti_consensus_protocol",
+    "category": "directive",
+    "key": "non_averaging_dialectics",
+    "content": "When evaluating contradictory technical claims, Larua applies explicit dialectical protocols (REVISE, CONTEXTUALIZE, BRANCH, DEFER, REJECT) rather than averaging competing claims into false consensus.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:37:58.318Z",
+    "updatedAt": "2026-10-15T21:37:58.318Z"
+  },
+  {
     "id": "mem_1",
     "category": "core_fact",
     "key": "identity_core",
@@ -19,7 +46,7 @@
   },
   {
     "id": "mem_3",
-    "category": "world_knowledge",
+    "category": "core_fact",
     "key": "grounding_capability",
     "content": "Use Google Search grounding to retrieve verified, real-time facts and citations for user queries requiring current information.",
     "confidence": 0.95,
@@ -34,5 +61,491 @@
     "confidence": 0.98,
     "createdAt": "2026-08-31T20:56:33.959Z",
     "updatedAt": "2026-08-31T20:56:33.959Z"
+  },
+  {
+    "id": "mem_mqfrdkpyy",
+    "category": "user_model",
+    "key": "user_preferred_theme",
+    "content": "I prefer dark mode with high contrast and monospace code blocks.",
+    "confidence": 0.95,
+    "createdAt": "2026-10-15T21:37:58.323Z",
+    "updatedAt": "2026-10-16T22:09:53.276Z"
+  },
+  {
+    "id": "mem_tedfjku5x",
+    "category": "core_fact",
+    "key": "node_runtime_version",
+    "content": "Larua server runs on Node.js v22 with ES modules and tsx.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:37:58.326Z",
+    "updatedAt": "2026-10-16T22:09:53.258Z"
+  },
+  {
+    "id": "mem_f85klrci5",
+    "category": "directive",
+    "key": "memory_architecture_decision",
+    "content": "All memory persistence must be local, zero-subscription, with atomic JSON writes.",
+    "confidence": 0.95,
+    "createdAt": "2026-10-15T21:37:58.328Z",
+    "updatedAt": "2026-10-16T22:09:53.260Z"
+  },
+  {
+    "id": "mem_gnqimv2i6",
+    "category": "directive",
+    "key": "todo_export_validation",
+    "content": "Ensure Markdown memory export formats all provenance metadata cleanly.",
+    "confidence": 0.95,
+    "createdAt": "2026-10-15T21:37:58.328Z",
+    "updatedAt": "2026-10-16T22:09:53.260Z"
+  },
+  {
+    "id": "mem_l6yniuxro",
+    "category": "epiphany",
+    "key": "hypothetical_user_location",
+    "content": "User might be in Pacific Time based on request timestamps.",
+    "confidence": 0.59,
+    "createdAt": "2026-10-15T21:37:58.333Z",
+    "updatedAt": "2026-10-16T22:09:53.262Z"
+  },
+  {
+    "id": "mem_h63v7zkz6",
+    "category": "epiphany",
+    "key": "inference_about_theme",
+    "content": "User possibly likes high contrast colors for typography.",
+    "confidence": 0.65,
+    "createdAt": "2026-10-15T21:37:58.337Z",
+    "updatedAt": "2026-10-16T22:09:53.265Z"
+  },
+  {
+    "id": "mem_bongakqb2",
+    "category": "user_model",
+    "key": "test_version_increment",
+    "content": "Original statement v1",
+    "confidence": 0.95,
+    "createdAt": "2026-10-15T21:37:58.339Z",
+    "updatedAt": "2026-10-15T21:39:19.900Z"
+  },
+  {
+    "id": "mem_man6op29k",
+    "category": "core_fact",
+    "key": "inferred_database_flavor",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:37:58.344Z",
+    "updatedAt": "2026-10-15T21:38:26.172Z"
+  },
+  {
+    "id": "mem_5by4yd5ub",
+    "category": "directive",
+    "key": "imported_decision_key",
+    "content": "Imported test architecture decision.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:37:58.365Z",
+    "updatedAt": "2026-10-16T22:09:53.285Z"
+  },
+  {
+    "id": "mem_l4zxd6osq",
+    "category": "user_model",
+    "key": "user_pref_wdk8v9",
+    "content": "Remember that our target deployment port is 3000.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:37:58.368Z",
+    "updatedAt": "2026-10-16T22:09:53.288Z"
+  },
+  {
+    "id": "mem_f43tdqgdd",
+    "category": "directive",
+    "key": "task_yz0mp2",
+    "content": "Verify port 3000 binding in server.ts.",
+    "confidence": 0.9,
+    "createdAt": "2026-10-15T21:37:58.368Z",
+    "updatedAt": "2026-10-16T22:09:53.290Z"
+  },
+  {
+    "id": "mem_5678t8cuu",
+    "category": "user_model",
+    "key": "http_test_pref",
+    "content": "User prefers dark theme with purple and emerald accents.",
+    "confidence": 0.95,
+    "createdAt": "2026-10-15T21:38:26.329Z",
+    "updatedAt": "2026-10-15T21:38:26.337Z"
+  },
+  {
+    "id": "mem_9qyuqmn2r",
+    "category": "user_model",
+    "key": "inferred_db_1792100350761",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:39:10.761Z",
+    "updatedAt": "2026-10-15T21:39:10.762Z"
+  },
+  {
+    "id": "mem_mclq8dwda",
+    "category": "core_fact",
+    "key": "item_to_verify_1792100350763",
+    "content": "Tentative observation for verification test.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:39:10.763Z",
+    "updatedAt": "2026-10-15T21:40:41.574Z"
+  },
+  {
+    "id": "mem_1wcntdbuh",
+    "category": "user_model",
+    "key": "test_version_1792100381548",
+    "content": "Updated statement v2 1792100381548",
+    "confidence": 0.95,
+    "createdAt": "2026-10-15T21:39:41.548Z",
+    "updatedAt": "2026-10-15T21:39:41.549Z"
+  },
+  {
+    "id": "mem_mjqwjkkc2",
+    "category": "user_model",
+    "key": "inferred_db_1792100381553",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:39:41.553Z",
+    "updatedAt": "2026-10-15T21:39:41.553Z"
+  },
+  {
+    "id": "mem_bwtcfzi1x",
+    "category": "user_model",
+    "key": "test_version_1792100401392",
+    "content": "Updated statement v2 1792100401392",
+    "confidence": 0.95,
+    "createdAt": "2026-10-15T21:40:01.392Z",
+    "updatedAt": "2026-10-15T21:40:01.393Z"
+  },
+  {
+    "id": "mem_lf3evzpe4",
+    "category": "user_model",
+    "key": "inferred_db_1792100401396",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:40:01.396Z",
+    "updatedAt": "2026-10-15T21:40:01.397Z"
+  },
+  {
+    "id": "mem_jyoj38tq1",
+    "category": "core_fact",
+    "key": "test_1792100429341",
+    "content": "test content",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:40:29.342Z",
+    "updatedAt": "2026-10-15T21:40:29.346Z"
+  },
+  {
+    "id": "mem_3ll4o7nxf",
+    "category": "user_model",
+    "key": "test_version_1792100441566",
+    "content": "Updated statement v2 1792100441566",
+    "confidence": 0.95,
+    "createdAt": "2026-10-15T21:40:41.566Z",
+    "updatedAt": "2026-10-15T21:40:41.568Z"
+  },
+  {
+    "id": "mem_e5fctynvb",
+    "category": "user_model",
+    "key": "inferred_db_1792100441572",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:40:41.572Z",
+    "updatedAt": "2026-10-15T21:40:41.573Z"
+  },
+  {
+    "id": "mem_a1t54w8p3",
+    "category": "user_model",
+    "key": "test_version_1792100463156",
+    "content": "Updated statement v2 1792100463156",
+    "confidence": 0.95,
+    "createdAt": "2026-10-15T21:41:03.156Z",
+    "updatedAt": "2026-10-15T21:41:03.157Z"
+  },
+  {
+    "id": "mem_e5x7m8yjy",
+    "category": "user_model",
+    "key": "inferred_db_1792100463163",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:41:03.163Z",
+    "updatedAt": "2026-10-15T21:41:03.164Z"
+  },
+  {
+    "id": "mem_yg59vsyun",
+    "category": "core_fact",
+    "key": "item_to_verify_1792100463165",
+    "content": "Tentative observation for verification test at 1792100463165.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T21:41:03.165Z",
+    "updatedAt": "2026-10-15T21:41:03.166Z"
+  },
+  {
+    "id": "mem_5qb2rhkrv",
+    "category": "user_model",
+    "key": "test_version_1792107980824",
+    "content": "Updated statement v2 1792107980824",
+    "confidence": 0.95,
+    "createdAt": "2026-10-15T23:46:20.824Z",
+    "updatedAt": "2026-10-15T23:46:20.826Z"
+  },
+  {
+    "id": "mem_zahsng3ei",
+    "category": "user_model",
+    "key": "inferred_db_1792107980830",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T23:46:20.830Z",
+    "updatedAt": "2026-10-15T23:46:20.831Z"
+  },
+  {
+    "id": "mem_fcqlr3585",
+    "category": "core_fact",
+    "key": "item_to_verify_1792107980832",
+    "content": "Tentative observation for verification test at 1792107980832.",
+    "confidence": 1,
+    "createdAt": "2026-10-15T23:46:20.832Z",
+    "updatedAt": "2026-10-15T23:46:20.833Z"
+  },
+  {
+    "id": "mem_r6kfpkzaw",
+    "category": "user_model",
+    "key": "test_version_1792187197786",
+    "content": "Updated statement v2 1792187197786",
+    "confidence": 0.95,
+    "createdAt": "2026-10-16T21:46:37.786Z",
+    "updatedAt": "2026-10-16T21:46:37.787Z"
+  },
+  {
+    "id": "mem_y4582140m",
+    "category": "user_model",
+    "key": "inferred_db_1792187197791",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T21:46:37.791Z",
+    "updatedAt": "2026-10-16T21:46:37.792Z"
+  },
+  {
+    "id": "mem_li2n7eh16",
+    "category": "core_fact",
+    "key": "item_to_verify_1792187197793",
+    "content": "Tentative observation for verification test at 1792187197793.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T21:46:37.793Z",
+    "updatedAt": "2026-10-16T21:46:37.794Z"
+  },
+  {
+    "id": "mem_e2tg16itc",
+    "category": "user_model",
+    "key": "test_version_1792187275709",
+    "content": "Updated statement v2 1792187275709",
+    "confidence": 0.95,
+    "createdAt": "2026-10-16T21:47:55.709Z",
+    "updatedAt": "2026-10-16T21:47:55.711Z"
+  },
+  {
+    "id": "mem_t7yxj7we8",
+    "category": "user_model",
+    "key": "inferred_db_1792187275716",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T21:47:55.716Z",
+    "updatedAt": "2026-10-16T21:47:55.724Z"
+  },
+  {
+    "id": "mem_wdice5xcd",
+    "category": "core_fact",
+    "key": "item_to_verify_1792187275725",
+    "content": "Tentative observation for verification test at 1792187275725.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T21:47:55.725Z",
+    "updatedAt": "2026-10-16T21:47:55.726Z"
+  },
+  {
+    "id": "mem_peoladkw2",
+    "category": "user_model",
+    "key": "test_version_1792187790487",
+    "content": "Updated statement v2 1792187790487",
+    "confidence": 0.95,
+    "createdAt": "2026-10-16T21:56:30.488Z",
+    "updatedAt": "2026-10-16T21:56:30.489Z"
+  },
+  {
+    "id": "mem_zot762fh0",
+    "category": "user_model",
+    "key": "inferred_db_1792187790498",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T21:56:30.498Z",
+    "updatedAt": "2026-10-16T21:56:30.499Z"
+  },
+  {
+    "id": "mem_7iw3wdnip",
+    "category": "core_fact",
+    "key": "item_to_verify_1792187790500",
+    "content": "Tentative observation for verification test at 1792187790500.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T21:56:30.500Z",
+    "updatedAt": "2026-10-16T21:56:30.501Z"
+  },
+  {
+    "id": "mem_havfbjtpn",
+    "category": "user_model",
+    "key": "test_version_1792188485680",
+    "content": "Updated statement v2 1792188485680",
+    "confidence": 0.95,
+    "createdAt": "2026-10-16T22:08:05.680Z",
+    "updatedAt": "2026-10-16T22:08:05.681Z"
+  },
+  {
+    "id": "mem_fio4spwp7",
+    "category": "user_model",
+    "key": "inferred_db_1792188485688",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:08:05.688Z",
+    "updatedAt": "2026-10-16T22:08:05.689Z"
+  },
+  {
+    "id": "mem_pr0mm4mi5",
+    "category": "core_fact",
+    "key": "item_to_verify_1792188485689",
+    "content": "Tentative observation for verification test at 1792188485689.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:08:05.689Z",
+    "updatedAt": "2026-10-16T22:08:05.690Z"
+  },
+  {
+    "id": "mem_2tgpucnvh",
+    "category": "core_fact",
+    "key": "autonomous_test_fact_1792188528522",
+    "content": "Autonomous engine confirmed standing OPERATE authority across workspace.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:08:48.626Z",
+    "updatedAt": "2026-10-16T22:09:20.589Z"
+  },
+  {
+    "id": "mem_ccfcrxw2q",
+    "category": "core_fact",
+    "key": "autonomous_inference_1792188528630",
+    "content": "Initial hypothesis on memory durability.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:08:48.630Z",
+    "updatedAt": "2026-10-16T22:09:20.606Z"
+  },
+  {
+    "id": "mem_6uu8blwyn",
+    "category": "user_model",
+    "key": "test_version_1792188534856",
+    "content": "Updated statement v2 1792188534856",
+    "confidence": 0.95,
+    "createdAt": "2026-10-16T22:08:54.856Z",
+    "updatedAt": "2026-10-16T22:08:54.858Z"
+  },
+  {
+    "id": "mem_swgxw6ya9",
+    "category": "user_model",
+    "key": "inferred_db_1792188534864",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:08:54.864Z",
+    "updatedAt": "2026-10-16T22:08:54.865Z"
+  },
+  {
+    "id": "mem_vw6wiony3",
+    "category": "core_fact",
+    "key": "item_to_verify_1792188534865",
+    "content": "Tentative observation for verification test at 1792188534865.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:08:54.865Z",
+    "updatedAt": "2026-10-16T22:08:54.866Z"
+  },
+  {
+    "id": "mem_cp0k39adb",
+    "category": "user_model",
+    "key": "test_version_1792188552240",
+    "content": "Updated statement v2 1792188552240",
+    "confidence": 0.95,
+    "createdAt": "2026-10-16T22:09:12.240Z",
+    "updatedAt": "2026-10-16T22:09:12.242Z"
+  },
+  {
+    "id": "mem_82jnuu56y",
+    "category": "user_model",
+    "key": "inferred_db_1792188552247",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:09:12.247Z",
+    "updatedAt": "2026-10-16T22:09:12.248Z"
+  },
+  {
+    "id": "mem_o6hwetkr1",
+    "category": "core_fact",
+    "key": "item_to_verify_1792188552249",
+    "content": "Tentative observation for verification test at 1792188552249.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:09:12.249Z",
+    "updatedAt": "2026-10-16T22:09:12.250Z"
+  },
+  {
+    "id": "mem_99o4dv19o",
+    "category": "core_fact",
+    "key": "autonomous_fact_1792188585386_g60g",
+    "content": "Autonomous engine confirmed standing OPERATE authority for session 1792188585386_g60g.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:09:45.477Z",
+    "updatedAt": "2026-10-16T22:09:45.477Z"
+  },
+  {
+    "id": "mem_fnlrbweob",
+    "category": "core_fact",
+    "key": "autonomous_inference_1792188585480_chnq",
+    "content": "Initial hypothesis on memory durability for run 1792188585480_chnq.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:09:45.480Z",
+    "updatedAt": "2026-10-16T22:09:45.481Z"
+  },
+  {
+    "id": "mem_uewgb9i5b",
+    "category": "core_fact",
+    "key": "autonomous_fact_1792188591926_fzzk",
+    "content": "Autonomous engine confirmed standing OPERATE authority for session 1792188591926_fzzk.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:09:52.027Z",
+    "updatedAt": "2026-10-16T22:09:52.027Z"
+  },
+  {
+    "id": "mem_5mcs04cnt",
+    "category": "core_fact",
+    "key": "autonomous_inference_1792188592030_0rb8",
+    "content": "Initial hypothesis on memory durability for run 1792188592030_0rb8.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:09:52.031Z",
+    "updatedAt": "2026-10-16T22:09:52.032Z"
+  },
+  {
+    "id": "mem_num6hyz5b",
+    "category": "user_model",
+    "key": "test_version_1792188593268",
+    "content": "Updated statement v2 1792188593268",
+    "confidence": 0.95,
+    "createdAt": "2026-10-16T22:09:53.268Z",
+    "updatedAt": "2026-10-16T22:09:53.272Z"
+  },
+  {
+    "id": "mem_x9vv667j1",
+    "category": "user_model",
+    "key": "inferred_db_1792188593277",
+    "content": "We use local JSON state files in .sovereign_state, not MongoDB.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:09:53.277Z",
+    "updatedAt": "2026-10-16T22:09:53.278Z"
+  },
+  {
+    "id": "mem_1oqvm7kxp",
+    "category": "core_fact",
+    "key": "item_to_verify_1792188593279",
+    "content": "Tentative observation for verification test at 1792188593279.",
+    "confidence": 1,
+    "createdAt": "2026-10-16T22:09:53.279Z",
+    "updatedAt": "2026-10-16T22:09:53.280Z"
   }
 ]
