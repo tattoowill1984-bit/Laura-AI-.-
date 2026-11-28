@@ -4,71 +4,99 @@
  */
 
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { Message, MindState, SovereignMemoryItem } from './types';
+import {
+  Message,
+  ChatSession,
+  ReminderItem,
+  AssistantNotice,
+  AssistantCommitment
+} from './types';
 import { ChatMessage } from './components/ChatMessage';
 import { ChatInput } from './components/ChatInput';
+import { fetchWithRetry, getLaruaAuthHeaders } from './lib/fetchWithRetry';
+import { setInMemorySessionId } from './lib/authSession';
 import {
-  Sparkles,
+  initGoogleAuth,
+  googleSignIn,
+  googleSignOut,
+  getGoogleAuthHeaders
+} from './lib/googleWorkspaceAuth';
+import {
   RotateCcw,
   Download,
-  Info,
-  Globe,
-  Search,
-  Code2,
-  FileText,
-  Layers,
   X,
-  CheckCircle2,
-  Server,
-  Database,
-  RefreshCw,
-  Copy,
   Check,
-  Clock,
-  ShieldCheck,
-  SlidersHorizontal,
-  Brain,
   Trash2,
   Plus,
-  AlertCircle,
-  Compass,
-  Scale,
-  GitFork,
-  Zap,
-  Cpu,
-  Activity,
-  Target,
-  Wrench,
-  Bot
+  PanelLeft,
+  Pencil,
+  Bell,
+  MoreHorizontal,
+  Database,
+  Fingerprint,
+  ClipboardCheck,
+  KeyRound,
+  Sparkles,
+  AlertTriangle,
+  Mail
 } from 'lucide-react';
-import { AutonomousWebGateway } from './components/AutonomousWebGateway';
-import { ContradictionKernelView } from './components/ContradictionKernelView';
-import { ProactiveTaskEngineView } from './components/ProactiveTaskEngineView';
-import { FoundationalLLMView } from './components/FoundationalLLMView';
-import { SelfAwarenessView } from './components/SelfAwarenessView';
-import { UnifiedExecutiveView } from './components/UnifiedExecutiveView';
-import { PersistentKnowledgeBaseView } from './components/PersistentKnowledgeBaseView';
-import { FrontierAgenticSuiteView } from './components/FrontierAgenticSuiteView';
 import { UnifiedMemoryVaultView } from './components/UnifiedMemoryVaultView';
+import { PortableContinuityView } from './components/PortableContinuityView';
+import { BoundedOperationsView } from './components/BoundedOperationsView';
 
 const STORAGE_KEY_CHAT = 'larua_chat_history';
+const STORAGE_KEY_SESSIONS = 'larua_chat_sessions_v1';
+const STORAGE_KEY_ACTIVE_SESSION = 'larua_active_session_id';
+
+function buildSessionTitleFromMessages(msgs: Message[]): string {
+  const firstUser = msgs.find(
+    (m) => m.role === 'user' && (m.content?.trim() || (m.attachments && m.attachments.length > 0))
+  );
+  if (!firstUser) return 'New Conversation';
+  const rawText = firstUser.content?.trim();
+  if (!rawText) {
+    const attName = firstUser.attachments?.[0]?.name || 'Uploaded File';
+    return `Attached: ${attName}`.slice(0, 46);
+  }
+  const clean = rawText.replace(/\s+/g, ' ');
+  return clean.length > 46 ? `${clean.slice(0, 46)}...` : clean;
+}
+
+function createEmptySession(seedMessages: Message[] = []): ChatSession {
+  const now = Date.now();
+  return {
+    id: crypto.randomUUID(),
+    title: seedMessages.length > 0 ? buildSessionTitleFromMessages(seedMessages) : 'New Conversation',
+    specialistId: 'general',
+    messages: seedMessages,
+    createdAt: now,
+    updatedAt: now
+  };
+}
 
 /**
  * Sanitizes messages to strip heavy base64 payloads before local storage serialization.
  */
 export function sanitizeMessagesForStorage(msgs: Message[]): Message[] {
-  return msgs.map(m => {
-    if (!m.attachments || m.attachments.length === 0) return m;
-    return {
-      ...m,
-      attachments: m.attachments.map(att => ({
-        mimeType: att.mimeType,
-        name: att.name,
-        size: att.size,
-        data: (att.data && att.data.length < 4096) ? att.data : ''
-      }))
-    };
-  });
+  return msgs.map((m) => ({
+    id: m.id,
+    role: m.role,
+    content: m.content,
+    isError: m.isError,
+    citations: m.citations?.slice(0, 10),
+    pinnedMemoryId: m.pinnedMemoryId,
+    reminderCreated: m.reminderCreated,
+    ...(m.attachments && m.attachments.length > 0
+      ? {
+          attachments: m.attachments.map((att) => ({
+            mimeType: att.mimeType,
+            name: att.name,
+            size: att.size,
+            data: att.data && att.data.length < 4096 ? att.data : ''
+          }))
+        }
+      : {})
+  }));
 }
 
 /**
@@ -76,7 +104,7 @@ export function sanitizeMessagesForStorage(msgs: Message[]): Message[] {
  */
 export function persistChatLocally(msgs: Message[]): boolean {
   if (typeof window === 'undefined' || !window.localStorage) return false;
-  
+
   try {
     const sanitized = sanitizeMessagesForStorage(msgs);
     const sliceToSave = sanitized.slice(-80);
@@ -85,19 +113,18 @@ export function persistChatLocally(msgs: Message[]): boolean {
   } catch (err: any) {
     console.warn('LocalStorage quota limit reached, executing emergency compaction:', err?.message || err);
     try {
-      const emergencySlice = msgs.slice(-30).map(m => ({
+      const emergencySlice = msgs.slice(-30).map((m) => ({
         id: m.id,
         role: m.role,
         content: m.content ? m.content.slice(0, 10000) : '',
         engine: m.engine,
         mode: m.mode,
         citations: m.citations?.slice(0, 5),
-        attachments: m.attachments?.map(a => ({ mimeType: a.mimeType, name: a.name, size: a.size, data: '' }))
+        attachments: m.attachments?.map((a) => ({ mimeType: a.mimeType, name: a.name, size: a.size, data: '' }))
       }));
       localStorage.setItem(STORAGE_KEY_CHAT, JSON.stringify(emergencySlice));
       return true;
     } catch {
-      // Graceful degradation to in-memory state without crashing
       return false;
     }
   }
@@ -114,7 +141,7 @@ export function validateChatStorageConsistency(currentMessages: Message[]): bool
 
     const parsedStorage = JSON.parse(rawStorage || '[]');
     if (!Array.isArray(parsedStorage)) return false;
-    
+
     const sliceLen = Math.min(parsedStorage.length, currentMessages.length);
     const recent = currentMessages.slice(-sliceLen);
     const storedRecent = parsedStorage.slice(-sliceLen);
@@ -129,101 +156,305 @@ export function validateChatStorageConsistency(currentMessages: Message[]): bool
   }
 }
 
-const DEFAULT_MIND_STATE: MindState = {
-  identity: {
-    name: 'Larua',
-    archetype: 'AI Assistant',
-    essence: 'High-performance AI assistant with real-time Google Search grounding, multimodal file analysis, and multi-model reasoning.',
-    coreDirectives: [
-      'Deliver clear, precise, and well-structured answers.',
-      'Ground research in verified web sources with proper citations.',
-      'Support multimodal document, code, and image understanding.'
-    ],
-    activeMood: 'Ready & Focused',
-    curiosityLevel: 90,
-    autonomyLevel: 95,
-    focusAnchor: 'Accurate user assistance & real-time grounding',
-    lastIntrospection: new Date().toISOString(),
-    milestones: ['Gemini Cascade Configured', 'Google Grounding Active']
-  },
-  thoughts: [],
-  longTermMemory: [],
-  investigations: [],
-  posture: 'OPTIMAL',
-  uptimeSec: 1,
-  heapUsedMB: 48,
-  activeModels: [
-    'gemini-3.6-flash',
-    'gemini-3-flash-preview',
-    'gemini-3.1-flash-lite'
-  ],
-  currentEngine: 'gemini-3.6-flash',
-  lastHealTime: new Date().toISOString()
-};
+function loadInitialSessions(): { sessions: ChatSession[]; activeId: string } {
+  try {
+    const rawSessions = localStorage.getItem(STORAGE_KEY_SESSIONS);
+    if (rawSessions) {
+      const parsed = JSON.parse(rawSessions);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const savedActive = localStorage.getItem(STORAGE_KEY_ACTIVE_SESSION);
+        const activeMatch = parsed.find((s: ChatSession) => s.id === savedActive);
+        return {
+          sessions: parsed,
+          activeId: activeMatch ? activeMatch.id : parsed[0].id
+        };
+      }
+    }
+  } catch (e) {
+    console.error('Failed to load chat sessions from localStorage', e);
+  }
+
+  let legacyMessages: Message[] = [];
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_CHAT);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) legacyMessages = parsed;
+    }
+  } catch (e) {
+    console.error('Failed to load legacy chat history from localStorage', e);
+  }
+
+  const initialSession = createEmptySession(legacyMessages);
+  return { sessions: [initialSession], activeId: initialSession.id };
+}
 
 export default function App() {
-  const [messages, setMessages] = useState<Message[]>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY_CHAT);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    } catch (e) {
-      console.error('Failed to load chat history from localStorage', e);
-    }
-    return [];
-  });
+  const initialData = useMemo(() => loadInitialSessions(), []);
+  const [sessions, setSessions] = useState<ChatSession[]>(initialData.sessions);
+  const [activeSessionId, setActiveSessionId] = useState<string>(initialData.activeId);
+  const [showSessionsSidebar, setShowSessionsSidebar] = useState(false);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingSessionTitle, setEditingSessionTitle] = useState('');
 
-  const [mindState, setMindState] = useState<MindState>(DEFAULT_MIND_STATE);
-  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [showMenu, setShowMenu] = useState(false);
   const [showMemoryVault, setShowMemoryVault] = useState(false);
-  const [diagnosticsTab, setDiagnosticsTab] = useState<'executive' | 'knowledge_base' | 'agentic_suite' | 'overview' | 'memory' | 'internet_gateway' | 'contradiction_kernel' | 'proactive_tasks' | 'foundational_model' | 'self_awareness'>('executive');
-  const [memorySearchQuery, setMemorySearchQuery] = useState('');
-  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
-  const [copiedMemoryId, setCopiedMemoryId] = useState<string | null>(null);
-  const [copiedAllMemories, setCopiedAllMemories] = useState(false);
-  const [isRefreshingMemory, setIsRefreshingMemory] = useState(false);
+  const [drawerPanel, setDrawerPanel] = useState<'continuity' | 'operations' | null>(null);
+  const [operationsInitialTab, setOperationsInitialTab] = useState<'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review'>('tasks');
+  const [googleUserEmail, setGoogleUserEmail] = useState<string | null>(null);
+  const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
+  const [dueReminders, setDueReminders] = useState<ReminderItem[]>([]);
+  const [assistantNotices, setAssistantNotices] = useState<AssistantNotice[]>([]);
+  const [openCommitments, setOpenCommitments] = useState<AssistantCommitment[]>([]);
+  const [expandedNoticeId, setExpandedNoticeId] = useState<string | null>(null);
   const [copiedExport, setCopiedExport] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false);
-  
-  // Interactive Server-side Memory Management state
-  const [isAddingMemory, setIsAddingMemory] = useState(false);
-  const [newCategory, setNewCategory] = useState<'user_model' | 'core_fact' | 'directive' | 'world_knowledge' | 'epiphany'>('user_model');
-  const [newKey, setNewKey] = useState('');
-  const [newContent, setNewContent] = useState('');
-  const [isSavingMemory, setIsSavingMemory] = useState(false);
-  const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
-  const [isClearingUserMemories, setIsClearingUserMemories] = useState(false);
-  
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [droppedBatch, setDroppedBatch] = useState<{ id: number; files: File[] } | null>(null);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+  const [authStatus, setAuthStatus] = useState<{
+    authenticated: boolean;
+    role?: string;
+    needsFirstRunClaim?: boolean;
+    envPasscodeConfigured?: boolean;
+    ownerClaimed?: boolean;
+  }>({
+    authenticated: false
+  });
+  const [authResolved, setAuthResolved] = useState(false);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authMode, setAuthMode] = useState<'passcode' | 'token'>('passcode');
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [confirmPasscodeInput, setConfirmPasscodeInput] = useState('');
+  const [bridgeTokenInput, setBridgeTokenInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
 
-  const scrollToBottom = () => {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const hasHydratedFromServerRef = useRef(false);
+  const dragDepthRef = useRef(0);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) || sessions[0],
+    [sessions, activeSessionId]
+  );
+  const messages = useMemo(() => activeSession?.messages || [], [activeSession]);
+
+  const setMessages = useCallback(
+    (updater: Message[] | ((prev: Message[]) => Message[])) => {
+      setSessions((prevSessions) =>
+        prevSessions.map((session) => {
+          if (session.id !== (activeSession?.id || activeSessionId)) return session;
+          const nextMessages = typeof updater === 'function' ? updater(session.messages) : updater;
+          let nextTitle = session.title;
+          if (
+            (session.title === 'New Conversation' || session.title === 'Untitled Session') &&
+            nextMessages.length > 0
+          ) {
+            nextTitle = buildSessionTitleFromMessages(nextMessages);
+          }
+          return {
+            ...session,
+            title: nextTitle,
+            messages: nextMessages,
+            updatedAt: Date.now()
+          };
+        })
+      );
+    },
+    [activeSession?.id, activeSessionId]
+  );
+
+  useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, isLoading]);
+
+  // Close overflow menu when clicking outside
+  useEffect(() => {
+    if (!showMenu) return;
+    const handleOutside = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setShowMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [showMenu]);
+
+  useEffect(() => {
+    const onSessionChanged = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{
+          authenticated?: boolean;
+          role?: string;
+          needsFirstRunClaim?: boolean;
+          envPasscodeConfigured?: boolean;
+          ownerClaimed?: boolean;
+        }>
+      ).detail;
+      if (detail) {
+        setAuthStatus({
+          authenticated: Boolean(detail.authenticated),
+          role: detail.role,
+          needsFirstRunClaim: detail.needsFirstRunClaim,
+          envPasscodeConfigured: detail.envPasscodeConfigured,
+          ownerClaimed: detail.ownerClaimed
+        });
+        setAuthResolved(true);
+      }
+    };
+    window.addEventListener('larua-session-changed', onSessionChanged);
+    fetch('/api/auth/session', { credentials: 'include', headers: getLaruaAuthHeaders() })
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!data) return;
+        if (res.ok && data.authenticated && typeof data.sessionId === 'string' && data.sessionId) {
+          setInMemorySessionId(data.sessionId);
+        }
+        setAuthStatus({
+          authenticated: Boolean(res.ok && data.authenticated),
+          role: data.role,
+          needsFirstRunClaim: Boolean(data.needsFirstRunClaim),
+          envPasscodeConfigured: Boolean(data.envPasscodeConfigured),
+          ownerClaimed: Boolean(data.ownerClaimed)
+        });
+      })
+      .catch(() => {})
+      .finally(() => setAuthResolved(true));
+    return () => window.removeEventListener('larua-session-changed', onSessionChanged);
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = initGoogleAuth((user, token) => {
+      setGoogleUserEmail(user?.email || null);
+      setGoogleAccessToken(token);
+    });
+    return unsubscribe;
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    try {
+      const { user, accessToken } = await googleSignIn();
+      setGoogleUserEmail(user.email || null);
+      setGoogleAccessToken(accessToken);
+    } catch (err) {
+      console.warn('Google sign-in canceled or failed:', err);
+    }
   };
 
-  useEffect(() => {
-    scrollToBottom();
-  }, [messages, isProcessing]);
-
-  // Persist messages locally with quota protection and sync with server storage
-  useEffect(() => {
-    persistChatLocally(messages);
-    validateChatStorageConsistency(messages);
-
-    // Sync to server storage in background
-    if (messages.length > 0) {
-      const sanitized = sanitizeMessagesForStorage(messages);
-      fetch('/api/chat/history', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: sanitized })
-      }).catch(() => {});
+  const handleGoogleSignOut = async () => {
+    try {
+      await googleSignOut();
+    } finally {
+      setGoogleUserEmail(null);
+      setGoogleAccessToken(null);
     }
-  }, [messages]);
+  };
 
-  // Global console validator
+  // Prevent browser file-drop navigation/reset anywhere in the window (capture phase) and forward dropped files into ChatInput
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) =>
+      Boolean(
+        e.dataTransfer &&
+          (Array.from(e.dataTransfer.types || []).some((t) => t === 'Files' || t === 'application/x-moz-file') ||
+            (e.dataTransfer.files && e.dataTransfer.files.length > 0))
+      );
+
+    const handleDragEnter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragDepthRef.current += 1;
+      setIsDraggingFile(true);
+    };
+
+    const handleDragOver = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy';
+      }
+    };
+
+    const handleDragLeave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setIsDraggingFile(false);
+      }
+    };
+
+    const handleDrop = (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dragDepthRef.current = 0;
+      setIsDraggingFile(false);
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length > 0) {
+        setDroppedBatch({ id: Date.now(), files });
+      }
+    };
+
+    window.addEventListener('dragenter', handleDragEnter, true);
+    window.addEventListener('dragover', handleDragOver, true);
+    window.addEventListener('dragleave', handleDragLeave, true);
+    window.addEventListener('drop', handleDrop, true);
+    return () => {
+      window.removeEventListener('dragenter', handleDragEnter, true);
+      window.removeEventListener('dragover', handleDragOver, true);
+      window.removeEventListener('dragleave', handleDragLeave, true);
+      window.removeEventListener('drop', handleDrop, true);
+    };
+  }, []);
+
+  // Persist active messages & multi-sessions locally and sync with server storage (debounced & skipped mid-stream)
+  useEffect(() => {
+    if (isLoading) return;
+
+    const persistTimer = setTimeout(() => {
+      persistChatLocally(messages);
+      validateChatStorageConsistency(messages);
+
+      try {
+        const sanitizedSessions = sessions.slice(0, 40).map((s) => ({
+          ...s,
+          messages: sanitizeMessagesForStorage(s.messages).slice(-80)
+        }));
+        localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(sanitizedSessions));
+        localStorage.setItem(STORAGE_KEY_ACTIVE_SESSION, activeSessionId);
+      } catch (err: any) {
+        console.warn('LocalStorage session sync notice:', err?.message || err);
+      }
+
+      if (hasHydratedFromServerRef.current || sessions.some((s) => s.messages.length > 0)) {
+        const sanitizedMessages = sanitizeMessagesForStorage(messages);
+        if (sanitizedMessages.length > 0) {
+          fetch('/api/chat/history', {
+            method: 'POST',
+            headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ messages: sanitizedMessages })
+          }).catch(() => {});
+        }
+
+        const sanitizedSessionsForServer = sessions.slice(0, 40).map((s) => ({
+          ...s,
+          messages: sanitizeMessagesForStorage(s.messages).slice(-120)
+        }));
+        fetch('/api/chat/sessions', {
+          method: 'POST',
+          headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ sessions: sanitizedSessionsForServer })
+        }).catch(() => {});
+      }
+    }, 250);
+
+    return () => clearTimeout(persistTimer);
+  }, [messages, sessions, activeSessionId, isLoading]);
+
   useEffect(() => {
     (window as any).validateChatStorage = () => validateChatStorageConsistency(messages);
     return () => {
@@ -231,224 +462,528 @@ export default function App() {
     };
   }, [messages]);
 
-  // Fetch server state
-  const fetchMindState = useCallback(async (isRetry = false) => {
+  const refreshReminders = useCallback(async () => {
     try {
-      const res = await fetch('/api/mind/state');
+      const res = await fetch('/api/reminders', { headers: getLaruaAuthHeaders() });
       if (res.ok) {
         const data = await res.json();
-        if (data && data.identity) {
-          setMindState(data);
+        if (Array.isArray(data.reminders)) {
+          setDueReminders(data.reminders.filter((r: ReminderItem) => r.status === 'triggered'));
         }
-      } else if (!isRetry) {
-        setTimeout(() => fetchMindState(true), 3000);
       }
     } catch {
-      if (!isRetry) {
-        setTimeout(() => fetchMindState(true), 3000);
-      }
+      // ignore transient poll failures
     }
   }, []);
 
-  const handleManualRefreshMemory = async () => {
-    setIsRefreshingMemory(true);
-    await fetchMindState();
-    setTimeout(() => setIsRefreshingMemory(false), 500);
-  };
-
-  useEffect(() => {
-    fetchMindState();
-    const interval = setInterval(fetchMindState, 15000);
-    return () => clearInterval(interval);
-  }, [fetchMindState]);
-
-  const handleClearHistory = () => {
-    if (messages.length === 0) return;
-    if (window.confirm('Clear current conversation history?')) {
-      setMessages([]);
-      try {
-        localStorage.removeItem(STORAGE_KEY_CHAT);
-      } catch (e) {
-        console.error('Failed to clear localStorage', e);
-      }
-      fetch('/api/chat/history', { method: 'DELETE' }).catch(() => {});
+  const handleReminderBannerAction = async (
+    id: string,
+    action: 'completed' | 'dismissed' | 'snooze_15'
+  ) => {
+    try {
+      await fetch(`/api/reminders/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(action === 'snooze_15' ? { snoozeMinutes: 15 } : { status: action })
+      });
+      await refreshReminders();
+    } catch {
+      // ignore
     }
   };
 
-  const handleExportChat = () => {
+  const refreshBriefing = useCallback(async () => {
+    try {
+      const res = await fetch('/api/assistant/briefing', { headers: getLaruaAuthHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.briefing) {
+          setAssistantNotices(
+            Array.isArray(data.briefing.unreadNotices)
+              ? data.briefing.unreadNotices.filter((n: AssistantNotice) => n.category !== 'reminder_due')
+              : []
+          );
+          setOpenCommitments(
+            Array.isArray(data.briefing.openCommitments) ? data.briefing.openCommitments : []
+          );
+        }
+      }
+    } catch {
+      // ignore transient poll failures
+    }
+  }, []);
+
+  const tryAutoReconnectSession = useCallback(async (): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/auth/session', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.authenticated) {
+        if (typeof data.sessionId === 'string' && data.sessionId) {
+          setInMemorySessionId(data.sessionId);
+        }
+        setAuthStatus({
+          authenticated: true,
+          role: data.role,
+          needsFirstRunClaim: Boolean(data.needsFirstRunClaim),
+          envPasscodeConfigured: Boolean(data.envPasscodeConfigured),
+          ownerClaimed: Boolean(data.ownerClaimed)
+        });
+        return true;
+      }
+    } catch {}
+    return false;
+  }, []);
+
+  const handleNoticeAction = async (id: string, action: 'acknowledged' | 'dismissed') => {
+    try {
+      let res = await fetch(`/api/assistant/notices/${encodeURIComponent(id)}/ack`, {
+        method: 'POST',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ action })
+      });
+      if ((res.status === 401 || res.status === 403) && (await tryAutoReconnectSession())) {
+        res = await fetch(`/api/assistant/notices/${encodeURIComponent(id)}/ack`, {
+          method: 'POST',
+          headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ action })
+        });
+      }
+      if (res.status === 401 || res.status === 403) {
+        setAuthError('Owner sign-in is required to acknowledge or dismiss assistant notices.');
+        setShowAuthModal(true);
+        return;
+      }
+      if (expandedNoticeId === id) setExpandedNoticeId(null);
+      await refreshBriefing();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCommitmentDone = async (id: string) => {
+    try {
+      let res = await fetch(`/api/assistant/commitments/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status: 'completed', evidenceSummary: 'Marked completed by operator' })
+      });
+      if ((res.status === 401 || res.status === 403) && (await tryAutoReconnectSession())) {
+        res = await fetch(`/api/assistant/commitments/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ status: 'completed', evidenceSummary: 'Marked completed by operator' })
+        });
+      }
+      if (res.status === 401 || res.status === 403) {
+        setAuthError('Owner sign-in is required to update follow-up commitments.');
+        setShowAuthModal(true);
+        return;
+      }
+      await refreshBriefing();
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    refreshReminders();
+    refreshBriefing();
+    const reminderInterval = setInterval(() => {
+      refreshReminders();
+      refreshBriefing();
+    }, 30000);
+
+    let eventSource: EventSource | null = null;
+    try {
+      eventSource = new EventSource('/api/executive/stream');
+      eventSource.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          if (payload?.type === 'reminders_triggered' && Array.isArray(payload.reminders)) {
+            setDueReminders((prev) => {
+              const map = new Map(prev.map((r) => [r.id, r]));
+              for (const item of payload.reminders as ReminderItem[]) {
+                if (item.status === 'triggered') map.set(item.id, item);
+              }
+              return Array.from(map.values());
+            });
+          } else if (payload?.type === 'assistant_notice' || payload?.type === 'engine_disconnection') {
+            refreshBriefing();
+          }
+        } catch {
+          // keep SSE resilient
+        }
+      };
+    } catch {
+      // EventSource unsupported or unavailable; 30s polling remains active
+    }
+
+    return () => {
+      clearInterval(reminderInterval);
+      if (eventSource) {
+        eventSource.close();
+      }
+    };
+  }, [refreshReminders, refreshBriefing]);
+
+  // Hydrate conversation history from server if local storage is empty
+  useEffect(() => {
+    const hasLocalMessages = sessions.some((s) => s.messages.length > 0);
+    if (!hasLocalMessages) {
+      fetch('/api/chat/sessions', { headers: getLaruaAuthHeaders() })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data && Array.isArray(data.sessions) && data.sessions.length > 0) {
+            setSessions(data.sessions);
+            setActiveSessionId(data.sessions[0].id);
+            hasHydratedFromServerRef.current = true;
+            return;
+          }
+          return fetch('/api/chat/history', { headers: getLaruaAuthHeaders() })
+            .then((res) => (res.ok ? res.json() : null))
+            .then((hist) => {
+              if (hist && Array.isArray(hist.messages) && hist.messages.length > 0) {
+                setMessages(hist.messages);
+              }
+              hasHydratedFromServerRef.current = true;
+            });
+        })
+        .catch(() => {
+          hasHydratedFromServerRef.current = true;
+        });
+    } else {
+      hasHydratedFromServerRef.current = true;
+    }
+  }, []);
+
+  const handleCreateNewSession = () => {
+    const nextSession = createEmptySession();
+    setSessions((prev) => [nextSession, ...prev]);
+    setActiveSessionId(nextSession.id);
+    setEditingSessionId(null);
+    setShowMenu(false);
+  };
+
+  const handleSelectSession = (id: string) => {
+    setActiveSessionId(id);
+    setEditingSessionId(null);
+    setShowSessionsSidebar(false);
+  };
+
+  const handleCommitRenameSession = (id: string) => {
+    const trimmed = editingSessionTitle.trim();
+    if (trimmed) {
+      setSessions((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, title: trimmed, updatedAt: Date.now() } : s))
+      );
+    }
+    setEditingSessionId(null);
+  };
+
+  const handleDeleteSession = (id: string) => {
+    fetch(`/api/chat/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: getLaruaAuthHeaders()
+    }).catch(() => {});
+    setSessions((prev) => {
+      const remaining = prev.filter((s) => s.id !== id);
+      if (remaining.length === 0) {
+        const fresh = createEmptySession();
+        setActiveSessionId(fresh.id);
+        return [fresh];
+      }
+      if (activeSessionId === id) {
+        setActiveSessionId(remaining[0].id);
+      }
+      return remaining;
+    });
+  };
+
+  const handleClearHistory = () => {
+    setShowMenu(false);
     if (messages.length === 0) return;
-    const formatted = messages.map(m => `### ${m.role === 'user' ? 'You' : 'Larua'}\n\n${m.content}\n`).join('\n---\n\n');
-    navigator.clipboard.writeText(formatted);
+    setConfirmClearHistory(true);
+  };
+
+  const handleConfirmClearHistory = () => {
+    setConfirmClearHistory(false);
+    setMessages([]);
+    try {
+      localStorage.removeItem(STORAGE_KEY_CHAT);
+    } catch (e) {
+      console.error('Failed to clear localStorage', e);
+    }
+    fetch('/api/chat/history', {
+      method: 'DELETE',
+      headers: getLaruaAuthHeaders()
+    }).catch(() => {});
+  };
+
+  const handleOwnerSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const isClaimFlow = Boolean(authStatus.needsFirstRunClaim) && authMode === 'passcode';
+
+    if (authMode === 'token') {
+      const token = bridgeTokenInput.trim();
+      if (!token) {
+        setAuthError('Enter a bridge token to sign in.');
+        return;
+      }
+      setAuthSubmitting(true);
+      setAuthError(null);
+      try {
+        const res = await fetch('/api/auth/session', {
+          method: 'POST',
+          credentials: 'include',
+          headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ token })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.authenticated) {
+          setAuthError(data?.error || data?.message || 'Invalid credentials');
+          return;
+        }
+        if (typeof data?.sessionId === 'string') {
+          setInMemorySessionId(data.sessionId);
+        }
+        const nextStatus = {
+          authenticated: true,
+          role: data.role,
+          needsFirstRunClaim: Boolean(data.needsFirstRunClaim),
+          envPasscodeConfigured: Boolean(data.envPasscodeConfigured),
+          ownerClaimed: Boolean(data.ownerClaimed)
+        };
+        setAuthStatus(nextStatus);
+        setBridgeTokenInput('');
+        setShowAuthModal(false);
+        window.dispatchEvent(new CustomEvent('larua-session-changed', { detail: nextStatus }));
+      } catch {
+        setAuthError('Unable to reach server authentication endpoint.');
+      } finally {
+        setAuthSubmitting(false);
+      }
+      return;
+    }
+
+    const passcode = passcodeInput.trim();
+    if (passcode.length < (isClaimFlow ? 4 : 1)) {
+      setAuthError(isClaimFlow ? 'Choose a passcode with at least 4 characters.' : 'Enter your owner passcode.');
+      return;
+    }
+    if (isClaimFlow && passcode !== confirmPasscodeInput.trim()) {
+      setAuthError('Passcodes do not match.');
+      return;
+    }
+
+    setAuthSubmitting(true);
+    setAuthError(null);
+    try {
+      const endpoint = isClaimFlow ? '/api/auth/claim-owner' : '/api/auth/session';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ passcode })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.authenticated) {
+        setAuthError(data?.message || data?.error || 'Authentication failed.');
+        if (data?.error === 'ALREADY_CLAIMED') {
+          setAuthStatus((prev) => ({ ...prev, needsFirstRunClaim: false, ownerClaimed: true }));
+        }
+        return;
+      }
+      if (typeof data?.sessionId === 'string') {
+        setInMemorySessionId(data.sessionId);
+      }
+      const nextStatus = {
+        authenticated: true,
+        role: data.role,
+        needsFirstRunClaim: Boolean(data.needsFirstRunClaim),
+        envPasscodeConfigured: Boolean(data.envPasscodeConfigured),
+        ownerClaimed: Boolean(data.ownerClaimed)
+      };
+      setAuthStatus(nextStatus);
+      setPasscodeInput('');
+      setConfirmPasscodeInput('');
+      setShowAuthModal(false);
+      window.dispatchEvent(new CustomEvent('larua-session-changed', { detail: nextStatus }));
+    } catch {
+      setAuthError('Unable to reach server authentication endpoint.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleOwnerSignOut = async () => {
+    let latestConfig: Partial<typeof authStatus> = {};
+    try {
+      const res = await fetch('/api/auth/session', {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
+      const data = await res.json().catch(() => null);
+      if (data) {
+        latestConfig = {
+          needsFirstRunClaim: Boolean(data.needsFirstRunClaim),
+          envPasscodeConfigured: Boolean(data.envPasscodeConfigured),
+          ownerClaimed: Boolean(data.ownerClaimed)
+        };
+      }
+    } catch {}
+    setInMemorySessionId('');
+    const nextStatus = { authenticated: false, ...latestConfig };
+    setAuthStatus(nextStatus);
+    setShowMenu(false);
+    window.dispatchEvent(new CustomEvent('larua-session-changed', { detail: nextStatus }));
+  };
+
+  const handleExportChat = () => {
+    setShowMenu(false);
+    if (messages.length === 0) return;
+    const title = activeSession?.title || 'Larua Conversation';
+    const header = `# ${title}\nExported: ${new Date().toISOString()}\n\n---\n\n`;
+    const body = messages
+      .map((m) => `### ${m.role === 'user' ? 'You' : 'Larua'}\n\n${m.content}\n`)
+      .join('\n---\n\n');
+    const formatted = header + body;
+
+    try {
+      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'session';
+      const blob = new Blob([formatted], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `larua-${slug}.md`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch {
+      // Clipboard fallback below
+    }
+
+    navigator.clipboard?.writeText(formatted).catch(() => {});
     setCopiedExport(true);
     setTimeout(() => setCopiedExport(false), 2500);
   };
 
-  const handleCopySingleMemory = (item: SovereignMemoryItem) => {
-    const textToCopy = `[${item.category.toUpperCase()}] ${item.key}\n${item.content}\nConfidence: ${Math.round(item.confidence * 100)}% | Updated: ${new Date(item.updatedAt || item.createdAt).toLocaleString()}`;
-    navigator.clipboard.writeText(textToCopy);
-    setCopiedMemoryId(item.id);
-    setTimeout(() => setCopiedMemoryId(null), 2000);
-  };
-
-  const handleCopyAllMemories = () => {
-    if (!mindState.longTermMemory || mindState.longTermMemory.length === 0) return;
-    const formatted = mindState.longTermMemory.map((m, idx) => 
-      `${idx + 1}. [${m.category.toUpperCase()}] ${m.key} (Confidence: ${Math.round(m.confidence * 100)}%)\n${m.content}\nTimestamp: ${m.updatedAt || m.createdAt}\n`
-    ).join('\n---\n\n');
-    
-    navigator.clipboard.writeText(formatted);
-    setCopiedAllMemories(true);
-    setTimeout(() => setCopiedAllMemories(false), 2000);
-  };
-
-  const filteredMemories = useMemo(() => {
-    const list = mindState.longTermMemory || [];
-    return list.filter((item) => {
-      const matchesCategory = selectedCategoryFilter === 'all' || item.category === selectedCategoryFilter;
-      const query = memorySearchQuery.trim().toLowerCase();
-      if (!query) return matchesCategory;
-      const matchesText = 
-        item.key.toLowerCase().includes(query) ||
-        item.content.toLowerCase().includes(query) ||
-        item.category.toLowerCase().includes(query);
-      return matchesCategory && matchesText;
-    });
-  }, [mindState.longTermMemory, selectedCategoryFilter, memorySearchQuery]);
-
-  const memoryCategories = useMemo(() => {
-    const set = new Set((mindState.longTermMemory || []).map(m => m.category));
-    return ['all', ...Array.from(set)];
-  }, [mindState.longTermMemory]);
-
-  const getCategoryBadgeClass = (category: string) => {
-    switch (category) {
-      case 'core_fact':
-        return 'bg-purple-500/10 text-purple-300 border-purple-500/20';
-      case 'directive':
-        return 'bg-blue-500/10 text-blue-300 border-blue-500/20';
-      case 'world_knowledge':
-        return 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20';
-      case 'user_model':
-        return 'bg-cyan-500/10 text-cyan-300 border-cyan-500/20';
-      case 'epiphany':
-        return 'bg-amber-500/10 text-amber-300 border-amber-500/20';
-      default:
-        return 'bg-slate-500/10 text-slate-300 border-slate-500/20';
-    }
-  };
-
-  const formatCategoryLabel = (category: string) => {
-    return category.replace(/_/g, ' ').toUpperCase();
-  };
-
-  const handleDeleteMemory = async (idOrKey: string) => {
-    setDeletingMemoryId(idOrKey);
+  const handlePinMessageToMemory = async (msg: Message) => {
+    if (!msg.content || msg.pinnedMemoryId) return;
+    const cleanKey = `pinned_${msg.id.replace(/[^a-z0-9]/gi, '').slice(0, 10)}`;
+    const targetSessionId = activeSession?.id || activeSessionId;
     try {
-      const res = await fetch(`/api/mind/memory/${encodeURIComponent(idOrKey)}`, { method: 'DELETE' });
-      if (res.ok) {
-        await fetchMindState();
-      }
-    } catch (e) {
-      console.error('Failed to delete memory', e);
-    } finally {
-      setDeletingMemoryId(null);
-    }
-  };
-
-  const handleClearUserMemories = async () => {
-    if (!window.confirm('Clear all user-specific memories from server storage?')) return;
-    setIsClearingUserMemories(true);
-    try {
-      const res = await fetch('/api/mind/memory/clear-user', { method: 'POST' });
-      if (res.ok) {
-        await fetchMindState();
-      }
-    } catch (e) {
-      console.error('Failed to clear user memories', e);
-    } finally {
-      setIsClearingUserMemories(false);
-    }
-  };
-
-  const handleSaveNewMemory = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newKey.trim() || !newContent.trim()) return;
-    setIsSavingMemory(true);
-    try {
-      const res = await fetch('/api/mind/memory', {
+      const res = await fetchWithRetry('/api/memory', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          category: newCategory,
-          key: newKey.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_'),
-          content: newContent.trim(),
-          confidence: 0.98
-        })
-      });
-      if (res.ok) {
-        setNewKey('');
-        setNewContent('');
-        setIsAddingMemory(false);
-        await fetchMindState();
-      }
-    } catch (err) {
-      console.error('Failed to save memory', err);
-    } finally {
-      setIsSavingMemory(false);
-    }
-  };
-
-  // Load conversation from server if local storage was empty
-  useEffect(() => {
-    if (messages.length === 0) {
-      fetch('/api/chat/history')
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (data && Array.isArray(data.messages) && data.messages.length > 0) {
-            setMessages(data.messages);
+          type: 'VERIFIED_FACT',
+          key: cleanKey,
+          content: msg.content.slice(0, 1500),
+          confidence: 0.96,
+          tags: ['pinned_chat'],
+          pinned: true,
+          provenance: {
+            source: `Chat (${activeSession?.title || 'Larua'})`,
+            sourceType: 'user'
           }
         })
-        .catch(() => {});
+      }, { maxRetries: 0 });
+      if (res.ok) {
+        const data = await res.json();
+        const savedId = data?.item?.id || data?.id || cleanKey;
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id !== targetSessionId
+              ? s
+              : {
+                  ...s,
+                  messages: s.messages.map((m) =>
+                    m.id === msg.id ? { ...m, pinnedMemoryId: savedId } : m
+                  )
+                }
+          )
+        );
+      }
+    } catch (err) {
+      console.error('Failed to save message to memory:', err);
     }
-  }, []);
+  };
 
-  const handleSendMessage = async (content: string, attachments?: { mimeType: string; data: string; name?: string }[]) => {
+  const handleSendMessage = async (
+    content: string,
+    attachments?: { mimeType: string; data: string; name?: string }[]
+  ) => {
     const userMessage: Message = {
       id: crypto.randomUUID(),
       role: 'user',
       content,
-      attachments,
+      attachments
     };
 
-    const updatedHistory = [...messages, userMessage];
-    setMessages(updatedHistory);
+    const targetSessionId = activeSession?.id || activeSessionId;
+    const updateTargetMessages = (updater: (prev: Message[]) => Message[]) => {
+      setSessions((prevSessions) =>
+        prevSessions.map((session) => {
+          if (session.id !== targetSessionId) return session;
+          const nextMessages = updater(session.messages);
+          let nextTitle = session.title;
+          if (
+            (session.title === 'New Conversation' || session.title === 'Untitled Session') &&
+            nextMessages.length > 0
+          ) {
+            nextTitle = buildSessionTitleFromMessages(nextMessages);
+          }
+          return {
+            ...session,
+            title: nextTitle,
+            messages: nextMessages,
+            updatedAt: Date.now()
+          };
+        })
+      );
+    };
+
+    updateTargetMessages((prev) => [...prev, userMessage]);
     setIsLoading(true);
 
     const botMessageId = crypto.randomUUID();
-    setMessages((prev) => [
+    updateTargetMessages((prev) => [
       ...prev,
-      { id: botMessageId, role: 'model', content: '' },
+      { id: botMessageId, role: 'model', content: '' }
     ]);
 
     try {
-      const response = await fetch('/api/chat', {
+      const response = await fetchWithRetry('/api/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
+        headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
+        body: JSON.stringify({
           prompt: content,
-          history: sanitizeMessagesForStorage(messages).slice(-20),
-          attachments 
-        }),
-      });
+          history: sanitizeMessagesForStorage(messages)
+            .slice(-16)
+            .map((m) => ({
+              role: m.role,
+              content: (m.content || '').slice(0, 4000)
+            })),
+          attachments,
+          specialistId: 'auto',
+          useSearchGrounding: 'auto',
+          includeMemoryContext: true,
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+          utcOffsetMinutes: new Date().getTimezoneOffset()
+        })
+      }, { maxRetries: 0 });
 
       if (!response.ok) {
         let errorMsg = `Server error (${response.status})`;
         try {
           const errorData = await response.json();
           if (errorData.error) errorMsg = errorData.error;
-        } catch {
-          // ignore
-        }
+        } catch {}
         throw new Error(errorMsg);
       }
 
@@ -460,194 +995,110 @@ export default function App() {
       let fullBotResponse = '';
       let buffer = '';
       let accumulatedCitations: any[] = [];
-      let failoverInfo: any = null;
-      let botEngine = '';
-      let botMode = '';
+
+      const processSseBlock = (block: string): boolean => {
+        if (!block.trim()) return false;
+        const lines = block.split(/\r?\n/);
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed.startsWith('data:')) {
+            dataLines.push(trimmed.slice(5).trim());
+          }
+        }
+        if (dataLines.length === 0) return false;
+        const dataStr = dataLines.join('\n');
+
+        if (dataStr === '[DONE]') {
+          setIsLoading(false);
+          return true;
+        }
+
+        try {
+          const data = JSON.parse(dataStr);
+
+          if (data.type === 'text') {
+            fullBotResponse += data.text || '';
+            updateTargetMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === botMessageId
+                  ? { ...msg, content: fullBotResponse, citations: accumulatedCitations }
+                  : msg
+              )
+            );
+          } else if (data.type === 'citations') {
+            accumulatedCitations = [...accumulatedCitations, ...(data.citations || [])];
+            updateTargetMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === botMessageId
+                  ? { ...msg, citations: accumulatedCitations }
+                  : msg
+              )
+            );
+          } else if (data.type === 'reminder_created') {
+            updateTargetMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === botMessageId
+                  ? { ...msg, reminderCreated: data.reminder }
+                  : msg
+              )
+            );
+            refreshReminders();
+          } else if (data.type === 'error') {
+            updateTargetMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === botMessageId
+                  ? { ...msg, content: `Error: ${data.error || 'Server error'}`, isError: true }
+                  : msg
+              )
+            );
+          }
+        } catch {
+          // ignore partial JSON frames
+        }
+        return false;
+      };
 
       while (!done) {
         const { value, done: readerDone } = await reader.read();
         done = readerDone;
-        
+
         if (value) {
           buffer += decoder.decode(value, { stream: !done });
-          
-          // Split buffer on SSE double-newline message boundaries
           const eventBlocks = buffer.split(/\r?\n\r?\n/);
           buffer = eventBlocks.pop() || '';
-          
+
           for (const block of eventBlocks) {
-            if (!block.trim()) continue;
-            
-            const lines = block.split(/\r?\n/);
-            const dataLines: string[] = [];
-            
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (trimmed.startsWith('data:')) {
-                dataLines.push(trimmed.slice(5).trim());
-              }
-            }
-
-            if (dataLines.length === 0) continue;
-            const dataStr = dataLines.join('\n');
-
-            if (dataStr === '[DONE]') {
-              setIsLoading(false);
-              setIsProcessing(false);
+            if (processSseBlock(block)) {
               break;
-            }
-
-            try {
-              const data = JSON.parse(dataStr);
-              
-              if (data.type === 'text') {
-                fullBotResponse += data.text || '';
-                if (data.engine) botEngine = data.engine;
-                if (data.mode) botMode = data.mode;
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === botMessageId
-                      ? { ...msg, content: fullBotResponse, citations: accumulatedCitations, engineFailover: failoverInfo, engine: botEngine, mode: botMode }
-                      : msg
-                  )
-                );
-              } else if (data.type === 'citations') {
-                accumulatedCitations = [...accumulatedCitations, ...(data.citations || [])];
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === botMessageId
-                      ? { ...msg, citations: accumulatedCitations }
-                      : msg
-                  )
-                );
-              } else if (data.type === 'engine_failover') {
-                failoverInfo = { from: data.from, to: data.to };
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === botMessageId
-                      ? { ...msg, engineFailover: failoverInfo }
-                      : msg
-                  )
-                );
-              } else if (data.type === 'web_action') {
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === botMessageId
-                      ? {
-                          ...msg,
-                          webAction: {
-                            action: data.action || 'browse',
-                            url: data.url,
-                            query: data.query,
-                            title: data.title,
-                            status: data.status,
-                            fromCache: data.fromCache,
-                            error: data.error
-                          }
-                        }
-                      : msg
-                  )
-                );
-              } else if (data.type === 'contradiction_event') {
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === botMessageId
-                      ? {
-                          ...msg,
-                          contradictionRecord: data.contradiction
-                        }
-                      : msg
-                  )
-                );
-              } else if (data.type === 'proactive_event') {
-                const taskMap = new Map<string, any>();
-                (data.newlyAnticipated || []).forEach((t: any) => {
-                  if (t && t.id) taskMap.set(t.id, t);
-                });
-                (data.autoExecuted || []).forEach((t: any) => {
-                  if (t && t.id) taskMap.set(t.id, t);
-                });
-                const combined = Array.from(taskMap.values());
-                if (combined.length > 0) {
-                  setMessages((prev) =>
-                    prev.map((msg) =>
-                      msg.id === botMessageId
-                        ? {
-                            ...msg,
-                            proactiveTasks: combined
-                          }
-                        : msg
-                    )
-                  );
-                }
-              } else if (data.type === 'agent_pillars') {
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === botMessageId
-                      ? {
-                          ...msg,
-                          agentPillars: data.pillars
-                        }
-                      : msg
-                  )
-                );
-              } else if (data.type === 'unified_cognitive_cycle') {
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === botMessageId
-                      ? {
-                          ...msg,
-                          unifiedCognitiveCycle: data.cycle
-                        }
-                      : msg
-                  )
-                );
-              } else if (data.type === 'error') {
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === botMessageId
-                      ? { ...msg, content: `Error: ${data.error || 'Server error'}`, isError: true }
-                      : msg
-                  )
-                );
-              }
-            } catch (e) {
-              console.warn("SSE chunk parse notice:", e);
             }
           }
         }
       }
 
-      // Flush any trailing line in buffer
       if (buffer.trim()) {
-        const lines = buffer.trim().split(/\r?\n/);
-        const dataLines = lines
-          .filter((l) => l.trim().startsWith('data:'))
-          .map((l) => l.trim().slice(5).trim());
-        const dataStr = dataLines.join('\n');
-        
-        if (dataStr && dataStr !== '[DONE]') {
-          try {
-            const data = JSON.parse(dataStr);
-            if (data.type === 'text') {
-              fullBotResponse += data.text || '';
-              if (data.engine) botEngine = data.engine;
-              if (data.mode) botMode = data.mode;
-              setMessages((prev) =>
-                prev.map((msg) =>
-                  msg.id === botMessageId
-                    ? { ...msg, content: fullBotResponse, citations: accumulatedCitations, engineFailover: failoverInfo, engine: botEngine, mode: botMode }
-                    : msg
-                )
-              );
-            }
-          } catch {}
-        }
+        processSseBlock(buffer);
       }
 
-      fetchMindState();
+      if (!fullBotResponse.trim()) {
+        updateTargetMessages((prev) =>
+          prev.map((msg) =>
+            msg.id === botMessageId && !msg.content.trim()
+              ? {
+                  ...msg,
+                  content: 'I did not receive a complete reply before the stream closed. Please send your message again.'
+                }
+              : msg
+          )
+        );
+      }
+
+      refreshReminders();
+      setTimeout(() => {
+        refreshBriefing();
+      }, 600);
     } catch (error: any) {
-      setMessages((prev) =>
+      updateTargetMessages((prev) =>
         prev.map((msg) =>
           msg.id === botMessageId
             ? { ...msg, content: `Error: ${error.message}`, isError: true }
@@ -656,752 +1107,655 @@ export default function App() {
       );
     } finally {
       setIsLoading(false);
-      setIsProcessing(false);
     }
   };
 
-  const samplePrompts = [
-    {
-      icon: Target,
-      title: "Objective & Capability",
-      prompt: "Formulate an objective-driven blueprint to architect an event-driven microservices pipeline with explicit success criteria."
-    },
-    {
-      icon: Globe,
-      title: "Access & Web Grounding",
-      prompt: "Access real-time sources to research recent breakthroughs in humanoid robotics and verify factual citations."
-    },
-    {
-      icon: Zap,
-      title: "Proactive Anticipation",
-      prompt: "Analyze edge cases, potential race conditions, and failure modes in a distributed payment system and generate preventative test cases."
-    },
-    {
-      icon: Brain,
-      title: "Autonomous Reasoning",
-      prompt: "Resolve the dispute between strict ACID consistency and BASE eventual availability in distributed databases using non-averaging dialectics."
-    }
+  const starterPrompts = [
+    'What do you remember about me?',
+    'Remind me in 15 minutes to take a break',
+    'What can you help me with?'
   ];
 
   return (
-    <div className="flex flex-col h-screen bg-[#09090B] font-sans text-slate-200 overflow-hidden">
-      
-      {/* Clean Modern Header */}
-      <header className="flex-none h-16 border-b border-white/10 px-4 sm:px-8 flex items-center justify-between bg-[#121215] z-10">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-purple-500 to-indigo-600 flex items-center justify-center font-bold text-white shadow-md shadow-purple-500/20">
-            <Sparkles className="w-4 h-4" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-sm font-semibold text-white tracking-tight">Larua</h1>
-              <span className="px-1.5 py-0.5 rounded text-[10px] bg-purple-500/20 border border-purple-500/30 text-purple-300 font-semibold font-mono flex items-center gap-1">
-                <Cpu className="w-2.5 h-2.5 text-purple-400" />
-                Gemini 3.8
-              </span>
-              <span className="flex items-center gap-1 text-[10px] text-emerald-400 font-mono">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                Autonomous
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-400 truncate max-w-xl">
-              Objective • Capability • Autonomy • Access • Proactive • Autonomous Reasoning
-            </p>
-          </div>
+    <div className="flex flex-col h-screen bg-[#0E0F13] text-slate-100 overflow-hidden">
+      {/* Clean Single-Row Top Bar */}
+      <header className="flex-none h-14 border-b border-white/8 px-4 sm:px-6 flex items-center justify-between gap-8 bg-[#121318] z-20">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => setShowSessionsSidebar((v) => !v)}
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/8 transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60"
+            title="Conversations"
+            aria-label="Toggle conversations list"
+          >
+            <PanelLeft className="w-4 h-4" />
+          </button>
+          <span className="text-base font-semibold tracking-tight text-white whitespace-nowrap shrink-0">
+            Larua
+          </span>
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
-          {/* Epistemic Memory Vault Direct Access */}
+        <div className="flex items-center gap-2 shrink-0">
+          {authResolved && !authStatus.authenticated && (
+            <button
+              type="button"
+              onClick={() => {
+                setAuthError(null);
+                setAuthMode('passcode');
+                setShowAuthModal(true);
+              }}
+              className="flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/30 text-indigo-200 rounded-xl transition-colors cursor-pointer text-xs font-medium whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-indigo-300" />
+              <span>{authStatus.needsFirstRunClaim ? 'Set Owner Passcode' : 'Unlock Owner'}</span>
+            </button>
+          )}
+
           <button
-            onClick={() => setShowMemoryVault(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-600/20 hover:bg-sky-600/30 text-sky-200 border border-sky-500/40 hover:border-sky-500/60 rounded-xl transition-all cursor-pointer text-xs font-medium shadow-sm"
-            title="Open Epistemic Memory Vault (Verified Facts, User Statements & Provenance)"
+            type="button"
+            onClick={handleCreateNewSession}
+            className="flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] bg-white/6 hover:bg-white/12 text-slate-100 rounded-xl transition-colors cursor-pointer text-xs font-medium whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60"
           >
-            <Brain className="w-3.5 h-3.5 text-sky-400" />
-            <span>Memory Vault</span>
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+            <Plus className="w-3.5 h-3.5" />
+            <span>New Chat</span>
           </button>
 
-          {/* Persistent Knowledge Base Direct Access */}
-          <button
-            onClick={() => {
-              setShowDiagnostics(true);
-              setDiagnosticsTab('knowledge_base');
-            }}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-600/15 hover:bg-purple-600/25 text-purple-200 border border-purple-500/30 hover:border-purple-500/50 rounded-xl transition-all cursor-pointer text-xs font-medium shadow-sm"
-            title="Open Persistent Knowledge Base & Epistemic Authority Vault"
-          >
-            <Database className="w-3.5 h-3.5 text-purple-400" />
-            <span>Knowledge Base</span>
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-          </button>
+          <div className="relative" ref={menuRef}>
+            <button
+              type="button"
+              onClick={() => setShowMenu((v) => !v)}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/8 transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60"
+              title="Options"
+              aria-label="More options"
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
 
-          {/* 9 Frontier Layers Direct Access */}
-          <button
-            onClick={() => {
-              setShowDiagnostics(true);
-              setDiagnosticsTab('agentic_suite');
-            }}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600/15 hover:bg-indigo-600/25 text-indigo-200 border border-indigo-500/30 hover:border-indigo-500/50 rounded-xl transition-all cursor-pointer text-xs font-medium"
-            title="Explore 9 Frontier Agentic AI Layers"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="hidden sm:inline">9 Frontier Layers</span>
-          </button>
+            {showMenu && (
+              <div className="absolute right-0 mt-2 w-56 rounded-xl bg-[#181A22] border border-white/10 shadow-2xl py-1.5 z-50 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMenu(false);
+                    setShowMemoryVault(true);
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Database className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Saved Memories</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMenu(false);
+                    setDrawerPanel('continuity');
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Fingerprint className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Memory History &amp; Revisions</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMenu(false);
+                    setOperationsInitialTab('tasks');
+                    setDrawerPanel('operations');
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                >
+                  <ClipboardCheck className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Reminders &amp; Activity</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMenu(false);
+                    setOperationsInitialTab('comms');
+                    setDrawerPanel('operations');
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Mail className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Email &amp; SMS {googleAccessToken ? '(Gmail Connected)' : ''}</span>
+                </button>
+                <div className="my-1 border-t border-white/8" />
+                {authStatus.authenticated ? (
+                  <button
+                    type="button"
+                    onClick={handleOwnerSignOut}
+                    className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <KeyRound className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Sign Out ({authStatus.role || 'OWNER'})</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMenu(false);
+                      setAuthError(null);
+                      setShowAuthModal(true);
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <KeyRound className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Owner Sign-In</span>
+                  </button>
+                )}
 
-          {/* Single Unified System Console Button */}
-          <button
-            onClick={() => {
-              setShowDiagnostics(true);
-              setDiagnosticsTab('executive');
-            }}
-            className="flex items-center gap-2 px-3 py-1.5 bg-white/5 hover:bg-white/10 text-slate-200 border border-white/10 hover:border-purple-500/40 rounded-xl transition-all cursor-pointer text-xs font-medium"
-            title="Open Autonomous System Console"
-          >
-            <Activity className="w-3.5 h-3.5 text-purple-400" />
-            <span>System Console</span>
-            {mindState.longTermMemory && mindState.longTermMemory.length > 0 && (
-              <span className="px-1.5 py-0.2 bg-purple-500/20 text-purple-300 border border-purple-500/30 rounded-full text-[10px] font-mono">
-                {mindState.longTermMemory.length}
-              </span>
+                {messages.length > 0 && (
+                  <>
+                    <div className="my-1 border-t border-white/8" />
+                    <button
+                      type="button"
+                      onClick={handleExportChat}
+                      className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5 text-slate-400" />
+                      <span>{copiedExport ? 'Copied & Downloaded' : 'Export Conversation'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleClearHistory}
+                      className="w-full px-3.5 py-2.5 text-left text-red-300 hover:bg-red-500/10 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Clear Conversation</span>
+                    </button>
+                  </>
+                )}
+              </div>
             )}
-          </button>
-
-          {/* Export Chat */}
-          {messages.length > 0 && (
-            <button
-              onClick={handleExportChat}
-              className="p-2 bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10 rounded-xl transition-colors cursor-pointer"
-              title="Copy conversation to clipboard"
-            >
-              {copiedExport ? <CheckCircle2 className="w-4 h-4 text-emerald-400" /> : <Download className="w-4 h-4" />}
-            </button>
-          )}
-
-          {/* Clear History */}
-          {messages.length > 0 && (
-            <button
-              onClick={handleClearHistory}
-              className="p-2 bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10 rounded-xl transition-colors cursor-pointer"
-              title="Clear conversation"
-            >
-              <RotateCcw className="w-4 h-4" />
-            </button>
-          )}
+          </div>
         </div>
       </header>
 
-      {/* Diagnostics & Memory Modal */}
-      {showDiagnostics && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fadeIn">
-          <div className="bg-[#141418] border border-white/10 rounded-2xl max-w-5xl w-full p-5 sm:p-6 shadow-2xl text-xs space-y-4 max-h-[90vh] flex flex-col">
-            
-            {/* Modal Header & Tab Navigation */}
-            <div className="flex items-center justify-between border-b border-white/10 pb-3 flex-none">
-              <div className="flex items-center gap-3 overflow-x-auto pb-1 sm:pb-0">
-                <div className="flex bg-white/5 p-1 rounded-xl border border-white/10 shrink-0 overflow-x-auto max-w-full">
-                  <button
-                    onClick={() => setDiagnosticsTab('executive')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
-                      diagnosticsTab === 'executive'
-                        ? 'bg-indigo-600 text-white shadow-sm ring-1 ring-indigo-400/50'
-                        : 'text-indigo-300 hover:text-white bg-indigo-500/10 hover:bg-indigo-500/20'
-                    }`}
-                  >
-                    <Activity className="w-3.5 h-3.5 text-indigo-300" />
-                    <span>One Autonomous System</span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                  </button>
-                  <button
-                    onClick={() => setDiagnosticsTab('knowledge_base')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
-                      diagnosticsTab === 'knowledge_base'
-                        ? 'bg-purple-600 text-white shadow-sm ring-1 ring-purple-400/50'
-                        : 'text-purple-300 hover:text-white bg-purple-500/10 hover:bg-purple-500/20'
-                    }`}
-                  >
-                    <Database className="w-3.5 h-3.5 text-purple-300" />
-                    <span>Persistent Knowledge Base</span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                  </button>
-                  <button
-                    onClick={() => setDiagnosticsTab('agentic_suite')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
-                      diagnosticsTab === 'agentic_suite'
-                        ? 'bg-indigo-600 text-white shadow-sm ring-1 ring-indigo-400/50'
-                        : 'text-indigo-300 hover:text-white bg-indigo-500/10 hover:bg-indigo-500/20'
-                    }`}
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-indigo-300" />
-                    <span>9 Frontier Layers</span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-indigo-400"></span>
-                  </button>
-                  <button
-                    onClick={() => setDiagnosticsTab('overview')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
-                      diagnosticsTab === 'overview'
-                        ? 'bg-purple-600 text-white shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <Server className="w-3.5 h-3.5" />
-                    <span>System Overview</span>
-                  </button>
-                  <button
-                    onClick={() => setDiagnosticsTab('memory')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
-                      diagnosticsTab === 'memory'
-                        ? 'bg-purple-600 text-white shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <Database className="w-3.5 h-3.5" />
-                    <span>Archived Memory</span>
-                    <span className={`px-1.5 py-0.2 text-[10px] rounded-full ${
-                      diagnosticsTab === 'memory' ? 'bg-white/20 text-white' : 'bg-white/10 text-slate-400'
-                    }`}>
-                      {mindState.longTermMemory?.length || 0}
-                    </span>
-                  </button>
-                  <button
-                    onClick={() => setDiagnosticsTab('proactive_tasks')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
-                      diagnosticsTab === 'proactive_tasks'
-                        ? 'bg-purple-600 text-white shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <Zap className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Proactive Tasks</span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
-                  </button>
-                  <button
-                    onClick={() => setDiagnosticsTab('foundational_model')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
-                      diagnosticsTab === 'foundational_model'
-                        ? 'bg-purple-600 text-white shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <Cpu className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>Foundational Model</span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-cyan-400"></span>
-                  </button>
-                  <button
-                    onClick={() => setDiagnosticsTab('internet_gateway')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
-                      diagnosticsTab === 'internet_gateway'
-                        ? 'bg-purple-600 text-white shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <Compass className="w-3.5 h-3.5" />
-                    <span>Internet Gateway</span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                  </button>
-                  <button
-                    onClick={() => setDiagnosticsTab('contradiction_kernel')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
-                      diagnosticsTab === 'contradiction_kernel'
-                        ? 'bg-purple-600 text-white shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <Scale className="w-3.5 h-3.5" />
-                    <span>Contradiction Kernel</span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-purple-400"></span>
-                  </button>
-                  <button
-                    onClick={() => setDiagnosticsTab('self_awareness')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium text-xs transition-all cursor-pointer ${
-                      diagnosticsTab === 'self_awareness'
-                        ? 'bg-indigo-600 text-white shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <Brain className="w-3.5 h-3.5 text-indigo-300" />
-                    <span>Self-Awareness</span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-indigo-400"></span>
-                  </button>
-                </div>
-              </div>
+      {/* Active In-App Due Reminder Notice (Only shown when triggered) */}
+      {dueReminders.length > 0 && (
+        <div className="flex-none bg-amber-950/35 border-b border-amber-500/25 px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-amber-100">
+            <Bell className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="font-medium">Reminder:</span>
+            <span>{dueReminders[0].title}</span>
+            <span className="text-amber-300/80 tabular-nums">
+              ({new Date(dueReminders[0].dueAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })})
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleReminderBannerAction(dueReminders[0].id, 'snooze_15')}
+              className="px-3 py-1 bg-white/10 hover:bg-white/15 text-amber-100 rounded-lg text-xs cursor-pointer whitespace-nowrap"
+            >
+              Snooze 15m
+            </button>
+            <button
+              type="button"
+              onClick={() => handleReminderBannerAction(dueReminders[0].id, 'completed')}
+              className="px-3 py-1 bg-white/10 hover:bg-white/15 text-slate-100 rounded-lg text-xs cursor-pointer whitespace-nowrap"
+            >
+              Done
+            </button>
+            <button
+              type="button"
+              onClick={() => handleReminderBannerAction(dueReminders[0].id, 'dismissed')}
+              className="px-3 py-1 bg-white/5 hover:bg-white/10 text-slate-300 rounded-lg text-xs cursor-pointer whitespace-nowrap"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
-              <div className="flex items-center gap-2">
-                {diagnosticsTab === 'memory' && (
-                  <button
-                    onClick={handleManualRefreshMemory}
-                    disabled={isRefreshingMemory}
-                    className="p-1.5 hover:bg-white/10 rounded-lg text-slate-400 hover:text-white transition-colors cursor-pointer"
-                    title="Refresh memory state from server"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingMemory ? 'animate-spin text-purple-400' : ''}`} />
-                  </button>
-                )}
-                <button 
-                  onClick={() => setShowDiagnostics(false)} 
-                  className="p-1.5 hover:bg-white/10 rounded-lg text-slate-400 hover:text-white transition-colors cursor-pointer"
-                  title="Close dialog"
+      {/* Active Unread Assistant Proactive Notice (Only shown when real runtime notices exist) */}
+      {assistantNotices.length > 0 && (
+        <div className="flex-none bg-indigo-950/30 border-b border-indigo-500/20 px-4 sm:px-6 py-2 text-xs space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-indigo-100 min-w-0">
+              {assistantNotices[0].severity === 'critical' ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+              )}
+              <span className="font-medium truncate">{assistantNotices[0].title}</span>
+              <span className="text-indigo-200/80 hidden sm:inline truncate">
+                — {assistantNotices[0].summary}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {assistantNotices[0].detailText && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExpandedNoticeId((prev) =>
+                      prev === assistantNotices[0].id ? null : assistantNotices[0].id
+                    )
+                  }
+                  className="px-2.5 py-1 bg-white/10 hover:bg-white/15 text-slate-100 rounded-lg text-xs cursor-pointer whitespace-nowrap"
                 >
-                  <X className="w-4 h-4" />
+                  {expandedNoticeId === assistantNotices[0].id ? 'Hide details' : 'Details'}
                 </button>
-              </div>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  handleSendMessage(`Walk me through this update: ${assistantNotices[0].title}. ${assistantNotices[0].summary}`)
+                }
+                className="px-2.5 py-1 bg-indigo-500/30 hover:bg-indigo-500/45 text-indigo-100 rounded-lg text-xs cursor-pointer whitespace-nowrap"
+              >
+                Review in chat
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNoticeAction(assistantNotices[0].id, 'acknowledged')}
+                className="px-2.5 py-1 bg-white/10 hover:bg-white/15 text-slate-100 rounded-lg text-xs cursor-pointer whitespace-nowrap"
+              >
+                Got it
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNoticeAction(assistantNotices[0].id, 'dismissed')}
+                className="px-2.5 py-1 bg-white/5 hover:bg-white/10 text-slate-300 rounded-lg text-xs cursor-pointer whitespace-nowrap"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+          {expandedNoticeId === assistantNotices[0].id && assistantNotices[0].detailText && (
+            <div className="rounded-xl bg-black/30 border border-white/10 p-3 text-slate-200 whitespace-pre-wrap max-h-48 overflow-y-auto">
+              {assistantNotices[0].detailText}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Main Conversational Body */}
+      <div className="flex-1 flex overflow-hidden relative">
+        {showSessionsSidebar && (
+          <aside className="w-68 flex-none border-r border-white/8 bg-[#121318] flex flex-col z-20 absolute inset-y-0 left-0 md:relative">
+            <div className="p-3.5 border-b border-white/8 flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-300">Conversations</span>
+              <button
+                type="button"
+                onClick={() => setShowSessionsSidebar(false)}
+                className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-white/8 cursor-pointer"
+                aria-label="Close conversations"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
 
-            {/* TAB 0: UNIFIED EXECUTIVE (ONE AUTONOMOUS SYSTEM) */}
-            {diagnosticsTab === 'executive' && (
-              <div className="overflow-y-auto flex-1 pr-1">
-                <UnifiedExecutiveView onNavigateTab={(tab) => setDiagnosticsTab(tab)} />
-              </div>
-            )}
+            <div className="flex-1 overflow-y-auto p-2 space-y-1">
+              {sessions.map((session) => {
+                const isSelected = session.id === (activeSession?.id || activeSessionId);
+                const isEditing = editingSessionId === session.id;
 
-            {/* TAB: PERSISTENT KNOWLEDGE BASE & EPISTEMIC AUTHORITY VAULT */}
-            {diagnosticsTab === 'knowledge_base' && (
-              <div className="overflow-y-auto flex-1 pr-1">
-                <PersistentKnowledgeBaseView onNavigateToAgenticLayers={() => setDiagnosticsTab('agentic_suite')} />
-              </div>
-            )}
-
-            {/* TAB: 9 FRONTIER AGENTIC AI LAYERS */}
-            {diagnosticsTab === 'agentic_suite' && (
-              <div className="overflow-y-auto flex-1 pr-1">
-                <FrontierAgenticSuiteView onNavigateToKnowledgeBase={() => setDiagnosticsTab('knowledge_base')} />
-              </div>
-            )}
-
-            {/* TAB 1: SYSTEM OVERVIEW */}
-            {diagnosticsTab === 'overview' && (
-              <div className="space-y-4 overflow-y-auto flex-1 pr-1">
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-slate-300">
-                  <div className="p-3 bg-white/5 border border-white/10 rounded-xl">
-                    <span className="text-[10px] text-slate-500 block font-semibold mb-1">HEALTH POSTURE</span>
-                    <span className="text-emerald-400 font-semibold text-sm">{mindState.posture || 'OPTIMAL'}</span>
-                  </div>
-                  <div className="p-3 bg-white/5 border border-white/10 rounded-xl">
-                    <span className="text-[10px] text-slate-500 block font-semibold mb-1">UPTIME</span>
-                    <span className="text-white font-semibold text-sm">{mindState.uptimeSec}s</span>
-                  </div>
-                  <div className="p-3 bg-white/5 border border-white/10 rounded-xl">
-                    <span className="text-[10px] text-slate-500 block font-semibold mb-1">PRIMARY MODEL</span>
-                    <span className="text-purple-300 font-mono text-xs truncate block">{mindState.nasTopRankedModel || mindState.currentEngine}</span>
-                  </div>
-                  <div className="p-3 bg-white/5 border border-white/10 rounded-xl">
-                    <span className="text-[10px] text-slate-500 block font-semibold mb-1">SEARCH GROUNDING</span>
-                    <span className="text-cyan-300 font-semibold text-xs flex items-center gap-1">
-                      <Globe className="w-3 h-3 shrink-0" /> Verified
-                    </span>
-                  </div>
-                </div>
-
-                <div className="p-3.5 bg-white/5 border border-white/10 rounded-xl space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] text-slate-500 font-semibold uppercase">Active Model Fallback Cascade</span>
-                    <span className="text-[10px] text-slate-400 font-mono">5 Tiers Configured</span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {mindState.activeModels.map((m, i) => (
-                      <span key={i} className="px-2.5 py-1 bg-[#1A1A22] border border-white/10 text-slate-300 rounded-lg font-mono text-[11px] flex items-center gap-1.5">
-                        <span className="w-1.5 h-1.5 rounded-full bg-purple-400"></span>
-                        {m}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="p-3.5 bg-white/5 border border-white/10 rounded-xl flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Brain className="w-4 h-4 text-purple-400" />
-                    <div>
-                      <span className="text-xs font-semibold text-slate-200 block">Session Knowledge Repository</span>
-                      <span className="text-[11px] text-slate-400">
-                        {mindState.longTermMemory?.length || 0} consolidated memory items indexed and persistent across sessions.
-                      </span>
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => setDiagnosticsTab('memory')}
-                    className="px-3 py-1.5 bg-white/10 hover:bg-white/15 text-purple-300 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                return (
+                  <div
+                    key={session.id}
+                    className={`group rounded-xl px-3 py-2 transition-colors ${
+                      isSelected ? 'bg-white/10 text-white' : 'hover:bg-white/5 text-slate-300'
+                    }`}
                   >
-                    View Log
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* TAB 2: LONG-TERM MEMORY SCROLLING LOG */}
-            {diagnosticsTab === 'memory' && (
-              <div className="flex flex-col flex-1 overflow-hidden space-y-3">
-                
-                {/* Actions & Controls Bar */}
-                <div className="flex items-center justify-between gap-2 flex-wrap pb-1 border-b border-white/5">
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => setIsAddingMemory(!isAddingMemory)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 hover:text-purple-200 border border-purple-500/30 rounded-xl transition-colors cursor-pointer text-xs font-medium"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>{isAddingMemory ? 'Cancel' : 'Add Memory'}</span>
-                    </button>
-
-                    <button
-                      onClick={handleClearUserMemories}
-                      disabled={isClearingUserMemories}
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-300 hover:text-red-200 border border-red-500/20 rounded-xl transition-colors cursor-pointer text-xs font-medium"
-                      title="Clear only user profile & preference memories"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>{isClearingUserMemories ? 'Clearing...' : 'Clear User Memories'}</span>
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 text-[11px] text-emerald-400 font-medium">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                    <span>Server Storage Synced</span>
-                  </div>
-                </div>
-
-                {/* Add Memory Form */}
-                {isAddingMemory && (
-                  <form onSubmit={handleSaveNewMemory} className="p-3.5 bg-[#18181F] border border-purple-500/30 rounded-xl space-y-2.5 animate-fadeIn">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-purple-300">Add New Server-Side Memory</span>
-                      <button type="button" onClick={() => setIsAddingMemory(false)} className="text-slate-400 hover:text-white">
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <div>
-                        <label className="text-[10px] text-slate-400 font-semibold block mb-1">CATEGORY</label>
-                        <select
-                          value={newCategory}
-                          onChange={(e: any) => setNewCategory(e.target.value)}
-                          className="w-full bg-[#121216] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-purple-500/50"
-                        >
-                          <option value="user_model">User Profile / Preference</option>
-                          <option value="core_fact">Core Fact</option>
-                          <option value="directive">Directive</option>
-                          <option value="world_knowledge">World Knowledge</option>
-                          <option value="epiphany">Epiphany</option>
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="text-[10px] text-slate-400 font-semibold block mb-1">KEY IDENTIFIER</label>
+                    {isEditing ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          handleCommitRenameSession(session.id);
+                        }}
+                        className="flex items-center gap-1"
+                      >
                         <input
                           type="text"
-                          required
-                          value={newKey}
-                          onChange={(e) => setNewKey(e.target.value)}
-                          placeholder="e.g. user_project_focus"
-                          className="w-full bg-[#121216] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-purple-500/50 font-mono"
+                          autoFocus
+                          value={editingSessionTitle}
+                          onChange={(e) => setEditingSessionTitle(e.target.value)}
+                          onBlur={() => handleCommitRenameSession(session.id)}
+                          className="flex-1 bg-[#1B1D26] border border-white/15 rounded px-2 py-1 text-xs text-white focus:outline-none"
                         />
+                        <button
+                          type="submit"
+                          className="p-1 text-emerald-400 hover:bg-white/10 rounded cursor-pointer"
+                          aria-label="Save name"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                      </form>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleSelectSession(session.id)}
+                          className="flex-1 text-left min-w-0 cursor-pointer"
+                        >
+                          <p className="text-xs font-medium truncate text-slate-100">{session.title}</p>
+                        </button>
+
+                        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingSessionId(session.id);
+                              setEditingSessionTitle(session.title);
+                            }}
+                            className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                            aria-label="Rename conversation"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSession(session.id)}
+                            className="p-1 rounded hover:bg-red-500/20 text-slate-400 hover:text-red-300 cursor-pointer"
+                            aria-label="Delete conversation"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-
-                    <div>
-                      <label className="text-[10px] text-slate-400 font-semibold block mb-1">CONTENT / STATEMENT</label>
-                      <textarea
-                        required
-                        rows={2}
-                        value={newContent}
-                        onChange={(e) => setNewContent(e.target.value)}
-                        placeholder="Detail what Larua should remember continuously..."
-                        className="w-full bg-[#121216] border border-white/10 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-purple-500/50"
-                      />
-                    </div>
-
-                    <div className="flex justify-end gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => setIsAddingMemory(false)}
-                        className="px-3 py-1.5 bg-white/5 hover:bg-white/10 text-slate-300 rounded-lg text-xs"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={isSavingMemory}
-                        className="px-4 py-1.5 bg-purple-600 hover:bg-purple-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>{isSavingMemory ? 'Saving...' : 'Save to Vault'}</span>
-                      </button>
-                    </div>
-                  </form>
-                )}
-                
-                {/* Search & Filter Bar */}
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                  <div className="relative flex-1">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={memorySearchQuery}
-                      onChange={(e) => setMemorySearchQuery(e.target.value)}
-                      placeholder="Search archived memory items by key, tag, or text..."
-                      className="w-full bg-[#18181F] border border-white/10 rounded-xl pl-9 pr-8 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-purple-500/50"
-                    />
-                    {memorySearchQuery && (
-                      <button
-                        onClick={() => setMemorySearchQuery('')}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
                     )}
                   </div>
+                );
+              })}
+            </div>
+          </aside>
+        )}
 
-                  {mindState.longTermMemory && mindState.longTermMemory.length > 0 && (
-                    <button
-                      onClick={handleCopyAllMemories}
-                      className="flex items-center justify-center gap-1.5 px-3 py-2 bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10 rounded-xl transition-colors cursor-pointer text-xs shrink-0 font-medium"
-                      title="Copy all archived memories to clipboard"
-                    >
-                      {copiedAllMemories ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedAllMemories ? 'Copied All' : 'Copy All'}</span>
-                    </button>
-                  )}
-                </div>
+        <main className="flex-1 flex flex-col relative overflow-hidden">
+          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 flex flex-col max-w-3xl w-full mx-auto">
+            {messages.length === 0 ? (
+              <div className="flex-1 flex flex-col items-center justify-center text-center max-w-lg mx-auto my-auto py-8">
+                <h1 className="text-2xl sm:text-3xl font-semibold text-white mb-3 tracking-tight text-balance">
+                  Hi, I&apos;m Larua.
+                </h1>
+                <p className="text-sm sm:text-[15px] text-slate-400 mb-8 leading-relaxed">
+                  Ask a question, tell me something to remember, or drop in a file or link. I&apos;ll handle the context automatically.
+                </p>
 
-                {/* Category Filter Pills */}
-                {memoryCategories.length > 2 && (
-                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-[11px] scrollbar-none">
-                    <SlidersHorizontal className="w-3 h-3 text-slate-500 shrink-0 ml-0.5" />
-                    {memoryCategories.map((cat) => (
+                {(openCommitments.length > 0 || assistantNotices.length > 0) && (
+                  <div className="w-full mb-5 rounded-xl bg-[#151722] border border-indigo-500/25 p-4 text-left space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-indigo-200">
+                        Continuing from previous sessions
+                      </span>
                       <button
-                        key={cat}
-                        onClick={() => setSelectedCategoryFilter(cat)}
-                        className={`px-2.5 py-0.5 rounded-full border transition-all cursor-pointer whitespace-nowrap font-medium ${
-                          selectedCategoryFilter === cat
-                            ? 'bg-purple-600 border-purple-500 text-white'
-                            : 'bg-white/5 border-white/10 text-slate-400 hover:text-slate-200'
-                        }`}
+                        type="button"
+                        onClick={() =>
+                          handleSendMessage('Give me a concise catch-up on our open follow-ups and recent updates.')
+                        }
+                        className="text-[11px] text-indigo-300 hover:text-indigo-200 cursor-pointer"
                       >
-                        {cat === 'all' ? 'All Categories' : formatCategoryLabel(cat)}
+                        Catch me up
                       </button>
+                    </div>
+                    {openCommitments.slice(0, 3).map((c) => (
+                      <div
+                        key={c.id}
+                        className="flex items-start justify-between gap-2 rounded-lg bg-black/25 border border-white/8 px-3 py-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-slate-100 font-medium truncate">{c.title}</p>
+                          {c.lastEvidenceSummary && (
+                            <p className="text-slate-400 text-[11px] truncate">{c.lastEvidenceSummary}</p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCommitmentDone(c.id)}
+                          className="px-2 py-1 rounded bg-white/8 hover:bg-white/15 text-slate-200 text-[11px] shrink-0 cursor-pointer"
+                        >
+                          Done
+                        </button>
+                      </div>
                     ))}
                   </div>
                 )}
 
-                {/* Scrolling Memory Entries Log */}
-                <div className="flex-1 overflow-y-auto space-y-2.5 pr-1 max-h-[380px] min-h-[160px]">
-                  {filteredMemories.length === 0 ? (
-                    <div className="p-8 text-center bg-white/5 border border-white/10 rounded-xl flex flex-col items-center justify-center">
-                      <Database className="w-8 h-8 text-slate-600 mb-2" />
-                      <p className="text-slate-300 font-medium text-xs mb-1">
-                        {memorySearchQuery ? 'No memory items matching your query' : 'No long-term memory records archived yet'}
-                      </p>
-                      <p className="text-slate-500 text-[11px]">
-                        {memorySearchQuery ? 'Try clearing your search filters.' : 'Memories are distilled and archived continuously as conversations evolve.'}
-                      </p>
-                    </div>
-                  ) : (
-                    filteredMemories.map((item) => {
-                      const isCopied = copiedMemoryId === item.id;
-                      const isDeleting = deletingMemoryId === item.id;
-                      const formattedTime = new Date(item.updatedAt || item.createdAt).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit'
-                      });
-
-                      return (
-                        <div
-                          key={item.id}
-                          className="p-3.5 bg-[#18181F] border border-white/10 hover:border-purple-500/30 rounded-xl transition-all space-y-2 group"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${getCategoryBadgeClass(item.category)}`}>
-                                {formatCategoryLabel(item.category)}
-                              </span>
-                              <span className="font-mono text-xs font-semibold text-slate-200 tracking-tight">
-                                {item.key}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center gap-2 shrink-0">
-                              <div className="flex items-center gap-1 text-[10px] text-slate-400" title="Confidence Score">
-                                <ShieldCheck className="w-3 h-3 text-emerald-400" />
-                                <span>{Math.round(item.confidence * 100)}%</span>
-                              </div>
-                              <div className="flex items-center gap-1 text-[10px] text-slate-500">
-                                <Clock className="w-3 h-3" />
-                                <span>{formattedTime}</span>
-                              </div>
-                              <button
-                                onClick={() => handleCopySingleMemory(item)}
-                                className="p-1 hover:bg-white/10 rounded text-slate-400 hover:text-white transition-colors cursor-pointer"
-                                title="Copy this memory entry"
-                              >
-                                {isCopied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                              </button>
-                              <button
-                                onClick={() => handleDeleteMemory(item.id)}
-                                disabled={isDeleting}
-                                className="p-1 hover:bg-red-500/20 rounded text-slate-500 hover:text-red-400 transition-colors cursor-pointer"
-                                title="Delete this memory from server vault"
-                              >
-                                <Trash2 className={`w-3 h-3 ${isDeleting ? 'animate-pulse text-red-400' : ''}`} />
-                              </button>
-                            </div>
-                          </div>
-
-                          <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-wrap font-sans bg-black/20 p-2.5 rounded-lg border border-white/5">
-                            {item.content}
-                          </p>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-
-                {/* Footer Count & Summary */}
-                <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-white/5">
-                  <span>Showing {filteredMemories.length} of {mindState.longTermMemory?.length || 0} archived data points</span>
-                  <span className="text-[10px] text-slate-500">Server-Side Persistent Memory Core</span>
+                <div className="flex flex-col gap-2 w-full">
+                  {starterPrompts.map((promptText, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => handleSendMessage(promptText)}
+                      className="px-4 py-3 bg-[#15171E] hover:bg-[#1B1E27] border border-white/8 hover:border-white/15 rounded-xl text-left text-sm text-slate-200 transition-colors cursor-pointer"
+                    >
+                      {promptText}
+                    </button>
+                  ))}
                 </div>
               </div>
-            )}
-
-            {/* TAB 3: AUTONOMOUS INTERNET GATEWAY */}
-            {diagnosticsTab === 'internet_gateway' && (
-              <AutonomousWebGateway />
-            )}
-
-            {/* TAB 4: CONTRADICTION KERNEL */}
-            {diagnosticsTab === 'contradiction_kernel' && (
-              <ContradictionKernelView />
-            )}
-
-            {/* TAB 5: PROACTIVE TASK EXECUTION ENGINE */}
-            {diagnosticsTab === 'proactive_tasks' && (
-              <div className="overflow-y-auto flex-1 pr-1">
-                <ProactiveTaskEngineView />
+            ) : (
+              <div className="flex flex-col py-2">
+                {messages.map((message) => (
+                  <ChatMessage
+                    key={message.id}
+                    message={message}
+                    onPinToMemory={handlePinMessageToMemory}
+                  />
+                ))}
+                <div ref={messagesEndRef} className="h-2" />
               </div>
             )}
+          </div>
 
-            {/* TAB 6: FOUNDATIONAL AI MODEL & ARCHITECTURE */}
-            {diagnosticsTab === 'foundational_model' && (
-              <div className="overflow-y-auto flex-1 pr-1">
-                <FoundationalLLMView />
+          <div className="px-4 sm:px-6 pb-5 pt-2 max-w-3xl w-full mx-auto">
+            <ChatInput
+              onSend={handleSendMessage}
+              isLoading={isLoading}
+              droppedBatch={droppedBatch}
+              onDroppedBatchHandled={() => setDroppedBatch(null)}
+            />
+          </div>
+        </main>
+      </div>
+
+      {isDraggingFile && (
+        <div className="fixed inset-0 z-50 bg-[#0E0F13]/85 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-none">
+          <div className="max-w-md w-full rounded-2xl border-2 border-dashed border-indigo-400/70 bg-[#16181F] p-8 text-center shadow-2xl space-y-2">
+            <p className="text-base font-semibold text-white">Drop files to attach to Larua</p>
+            <p className="text-xs text-slate-400">
+              Text, code, PDFs, or images up to 10 MB will be attached to your current message.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Optional On-Demand Continuity / Operations Modal (Only opened via More menu) */}
+      {drawerPanel && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="bg-[#14151B] border border-white/10 rounded-2xl max-w-5xl w-full p-5 sm:p-6 shadow-2xl text-xs space-y-4 max-h-[90vh] flex flex-col">
+            <div className="flex items-center justify-between border-b border-white/10 pb-3 flex-none">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDrawerPanel('continuity')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap ${
+                    drawerPanel === 'continuity'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-white/5 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Memory History &amp; Revisions
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDrawerPanel('operations')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap ${
+                    drawerPanel === 'operations'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-white/5 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Reminders &amp; Activity
+                </button>
               </div>
-            )}
-
-            {/* TAB 7: SIMULATED SELF-AWARENESS & METACOGNITION */}
-            {diagnosticsTab === 'self_awareness' && (
-              <div className="overflow-y-auto flex-1 pr-1">
-                <SelfAwarenessView
-                  onDirectPrompt={(promptText) => {
-                    setShowDiagnostics(false);
-                    handleSendMessage(promptText);
-                  }}
-                />
-              </div>
-            )}
-
-            {/* Modal Actions Footer */}
-            <div className="flex items-center justify-between pt-2 border-t border-white/10 flex-none">
-              <span className="text-[11px] text-slate-500">Larua AI v4.0 Telemetry</span>
               <button
-                onClick={() => setShowDiagnostics(false)}
-                className="px-4 py-2 bg-purple-600 hover:bg-purple-500 text-white font-medium rounded-xl text-xs transition-colors cursor-pointer"
+                type="button"
+                onClick={() => setDrawerPanel(null)}
+                className="p-2 hover:bg-white/10 rounded-lg text-slate-400 hover:text-white transition-colors cursor-pointer"
+                aria-label="Close"
               >
-                Close
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto flex-1 pr-1">
+              {drawerPanel === 'continuity' ? (
+                <PortableContinuityView />
+              ) : (
+                <BoundedOperationsView
+                  initialSubTab={operationsInitialTab}
+                  googleUserEmail={googleUserEmail}
+                  googleAccessToken={googleAccessToken}
+                  onGoogleSignIn={handleGoogleSignIn}
+                  onGoogleSignOut={handleGoogleSignOut}
+                  onRemindersChanged={(all) =>
+                    setDueReminders(all.filter((r) => r.status === 'triggered'))
+                  }
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Saved Memories Modal (Only opened via More menu) */}
+      <UnifiedMemoryVaultView
+        isOpen={showMemoryVault}
+        onClose={() => setShowMemoryVault(false)}
+      />
+
+      {/* In-UI Confirmation Modal for Clearing History */}
+      {confirmClearHistory && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="max-w-sm w-full rounded-2xl bg-[#16181F] border border-white/10 p-5 space-y-4 shadow-2xl">
+            <h3 className="text-sm font-semibold text-white">Clear current conversation?</h3>
+            <p className="text-xs text-slate-400">
+              This clears messages in the active conversation. Saved long-term memories stay intact.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmClearHistory(false)}
+                className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmClearHistory}
+                className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-medium cursor-pointer"
+              >
+                Clear
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Main Chat Area */}
-      <div className="flex-1 flex overflow-hidden relative">
-        <main className="flex-1 flex flex-col relative overflow-hidden">
-          <div className="flex-1 overflow-y-auto p-4 sm:p-6 flex flex-col max-w-4xl w-full mx-auto">
-            {messages.length === 0 ? (
-              <div className="flex-1 flex flex-col items-center justify-center text-center px-4 max-w-2xl mx-auto my-auto py-10">
-                <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-purple-500/20 to-indigo-500/20 border border-purple-500/30 flex items-center justify-center mb-5 text-purple-400 shadow-inner">
-                  <Sparkles className="w-7 h-7" />
-                </div>
+      {/* Owner Authentication & First-Run Claim Modal */}
+      {showAuthModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleOwnerSignIn}
+            className="max-w-md w-full rounded-2xl bg-[#16181F] border border-white/10 p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white">
+                {authMode === 'token'
+                  ? 'Sign In with Bridge Token'
+                  : authStatus.needsFirstRunClaim
+                  ? 'Set Your Owner Passcode'
+                  : 'Owner Unlock'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAuthModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+                aria-label="Close sign-in"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              {authMode === 'token'
+                ? 'Authenticate with a server bridge credential to enable persistent access.'
+                : authStatus.needsFirstRunClaim
+                ? 'One-time setup: choose a passcode to keep full Larua AI access active for 30 days across reloads and server restarts—no bridge token searching required.'
+                : 'Enter your owner passcode once to stay signed in for 30 days across reloads and server restarts.'}
+            </p>
 
-                <h2 className="text-2xl font-semibold text-white mb-2 tracking-tight">
-                  How can I help you today?
-                </h2>
-                <p className="text-sm text-slate-400 max-w-md mb-8 leading-relaxed">
-                  Fast, accurate AI powered by Gemini with real-time Google Search grounding and multimodal file analysis.
-                </p>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full">
-                  {samplePrompts.map((item, idx) => {
-                    const Icon = item.icon;
-                    return (
-                      <button
-                        key={idx}
-                        onClick={() => handleSendMessage(item.prompt)}
-                        className="p-4 bg-[#141418] hover:bg-[#1C1C22] border border-white/10 hover:border-purple-500/40 rounded-xl text-left transition-all group flex flex-col justify-between cursor-pointer"
-                      >
-                        <div className="flex items-center gap-2 mb-2">
-                          <Icon className="w-4 h-4 text-purple-400 group-hover:text-purple-300 transition-colors" />
-                          <span className="text-xs font-medium text-slate-200">{item.title}</span>
-                        </div>
-                        <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
-                          {item.prompt}
-                        </p>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+            {authMode === 'token' ? (
+              <input
+                type="password"
+                value={bridgeTokenInput}
+                onChange={(e) => setBridgeTokenInput(e.target.value)}
+                placeholder="Paste bridge token"
+                autoFocus
+                className="w-full px-3 py-2 rounded-xl bg-[#0E0F13] border border-white/15 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-400"
+              />
             ) : (
-              <div className="flex flex-col space-y-4 py-2">
-                {messages.map((message) => (
-                  <ChatMessage
-                    key={message.id}
-                    message={message}
+              <div className="space-y-2.5">
+                <input
+                  type="password"
+                  value={passcodeInput}
+                  onChange={(e) => setPasscodeInput(e.target.value)}
+                  placeholder={authStatus.needsFirstRunClaim ? 'Choose passcode (min 4 characters)' : 'Enter owner passcode'}
+                  autoFocus
+                  className="w-full px-3 py-2 rounded-xl bg-[#0E0F13] border border-white/15 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-400"
+                />
+                {authStatus.needsFirstRunClaim && (
+                  <input
+                    type="password"
+                    value={confirmPasscodeInput}
+                    onChange={(e) => setConfirmPasscodeInput(e.target.value)}
+                    placeholder="Confirm owner passcode"
+                    className="w-full px-3 py-2 rounded-xl bg-[#0E0F13] border border-white/15 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-400"
                   />
-                ))}
-
-                {isProcessing && (
-                  <div className="flex w-full mb-4 justify-start">
-                    <div className="bg-purple-950/40 text-purple-300 text-xs py-2 px-4 border border-purple-500/30 rounded-xl flex items-center animate-pulse gap-2">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Searching and processing response...</span>
-                    </div>
-                  </div>
                 )}
-                <div ref={messagesEndRef} className="h-4" />
               </div>
             )}
-          </div>
 
-          {/* Input Bar */}
-          <div className="p-4 sm:p-6 bg-transparent max-w-4xl w-full mx-auto">
-            <ChatInput 
-              onSend={handleSendMessage} 
-              isLoading={isLoading} 
-            />
-          </div>
-        </main>
-      </div>
+            {authError && <p className="text-xs text-red-300">{authError}</p>}
 
-      {/* Modern Clean Footer */}
-      <footer className="flex-none h-8 border-t border-white/5 bg-[#0D0D10] flex items-center justify-between px-6 text-[11px] text-slate-500 z-10">
-        <span>Larua AI</span>
-        <div className="flex items-center gap-3">
-          <span className="hidden sm:inline text-slate-500">
-            Powered by Google Gemini
-          </span>
-          <div className="flex items-center gap-1.5 text-slate-400">
-            <Globe className="w-3 h-3 text-purple-400" />
-            <span className="text-[10px]">Google Grounding Enabled</span>
-          </div>
+            <div className="flex items-center justify-between pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthError(null);
+                  setAuthMode((prev) => (prev === 'passcode' ? 'token' : 'passcode'));
+                }}
+                className="text-[11px] text-slate-400 hover:text-indigo-300 underline underline-offset-2 cursor-pointer"
+              >
+                {authMode === 'passcode' ? 'Use Bridge Token instead' : 'Use Owner Passcode instead'}
+              </button>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAuthModal(false)}
+                  className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-medium cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={authSubmitting}
+                  className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {authSubmitting
+                    ? 'Unlocking...'
+                    : authMode === 'token'
+                    ? 'Sign In'
+                    : authStatus.needsFirstRunClaim
+                    ? 'Save & Unlock'
+                    : 'Unlock'}
+                </button>
+              </div>
+            </div>
+          </form>
         </div>
-      </footer>
-
-      {/* Epistemic Memory Vault Modal */}
-      <UnifiedMemoryVaultView
-        isOpen={showMemoryVault}
-        onClose={() => setShowMemoryVault(false)}
-      />
+      )}
     </div>
   );
 }

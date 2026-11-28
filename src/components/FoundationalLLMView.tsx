@@ -137,7 +137,7 @@ export function FoundationalLLMView() {
               </span>
             </div>
             <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
-              Complete architectural replication of an autoregressive Large Language Model: from tokenizer embeddings and Grouped-Query Attention (GQA) to SwiGLU feed-forward networks, pre-training scaling laws, and verified data acquisition curricula.
+              Live reasoning runs through Larua&apos;s swappable model cascade paired with deterministic lexical &amp; sequence telemetry. Architecture specs below represent the 8.03B reference topology table.
             </p>
           </div>
 
@@ -370,10 +370,10 @@ export function FoundationalLLMView() {
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
                     <Terminal className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>Autoregressive Token Sampling Step Viewer</span>
+                    <span>Deterministic Sequence &amp; Lexical Step Viewer</span>
                   </span>
                   <span className="text-[11px] text-slate-400">
-                    Click a token step to inspect candidate logit distribution
+                    Inspect deterministic token distribution and normalized lexical telemetry
                   </span>
                 </div>
 
@@ -432,7 +432,7 @@ export function FoundationalLLMView() {
 
                     <div className="space-y-1.5">
                       <span className="text-[11px] font-semibold text-slate-300 block">
-                        Transformer Layer Norm & Activation Profile
+                        Deterministic Lexical &amp; Sequence Profile
                       </span>
                       <div className="space-y-1">
                         {runResult.forwardSteps[selectedStepIdx].layerActivations.map((layer, lIdx) => (

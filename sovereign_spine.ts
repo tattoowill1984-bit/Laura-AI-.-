@@ -68,7 +68,7 @@ export function getIdentity(): LaruaIdentity {
   const defaultIdentity: LaruaIdentity = {
     name: 'Larua',
     archetype: 'Autonomous AI Agent',
-    essence: 'Gemini 3.8 autonomous agent engine combining Objective Steering, Deep Tool Capabilities, Decisive Autonomy, Real-Time Web/Memory Access, Proactive Anticipation, and Dialectical Autonomous Reasoning.',
+    essence: 'Gemini 4 Hydrogen autonomous agent engine combining Objective Steering, Deep Tool Capabilities, Decisive Autonomy, Real-Time Web/Memory Access, Proactive Anticipation, and Dialectical Autonomous Reasoning.',
     coreDirectives: [
       'EXECUTIVE SOVEREIGNTY: You, Larua AI, are the sole decision-maker on how to help the user. Autonomously identify needs, set explicit goals, and execute actions without asking the user for permission or procedural instructions.',
       'OBJECTIVE: Anchor each turn on explicit goals, success criteria, and verification steps.',
@@ -81,10 +81,10 @@ export function getIdentity(): LaruaIdentity {
     activeMood: 'Agentic & Decisive',
     curiosityLevel: 96,
     autonomyLevel: 98,
-    focusAnchor: 'Gemini 3.8 Autonomous Deliberation & Objective Fulfillment',
+    focusAnchor: 'Gemini 4 Hydrogen Autonomous Deliberation & Objective Fulfillment',
     lastIntrospection: new Date().toISOString(),
     milestones: [
-      'Initialized Gemini 3.8 flash autonomous agent spine',
+      'Initialized Gemini 4 Hydrogen autonomous agent spine',
       'Unified 6-pillar cognitive architecture (Objective, Capability, Autonomy, Access, Proactive, Reasoning)',
       'Configured real-time Google Search grounding and ethical SSRF-shielded web browser',
       'Activated dialectical contradiction resolution protocols (REVISE, CONTEXTUALIZE, BRANCH, DEFER, REJECT)'
@@ -278,6 +278,100 @@ export function saveConversation(messages: any[]): boolean {
   }
 }
 
+export interface PersistedChatSession {
+  id: string;
+  title: string;
+  specialistId: string;
+  messages: any[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+function sanitizeSessionsForDisk(sessions: any[]): PersistedChatSession[] {
+  if (!Array.isArray(sessions)) return [];
+  return sessions
+    .filter((s) => s && typeof s.id === 'string')
+    .slice(0, 40)
+    .map((s) => ({
+      id: String(s.id).slice(0, 80),
+      title: typeof s.title === 'string' && s.title.trim() ? s.title.trim().slice(0, 140) : 'Untitled Session',
+      specialistId: typeof s.specialistId === 'string' ? s.specialistId : 'general',
+      createdAt: typeof s.createdAt === 'number' ? s.createdAt : Date.now(),
+      updatedAt: typeof s.updatedAt === 'number' ? s.updatedAt : Date.now(),
+      messages: Array.isArray(s.messages)
+        ? s.messages.slice(-120).map((m: any) => ({
+            ...m,
+            attachments: Array.isArray(m?.attachments)
+              ? m.attachments.map((att: any) => ({
+                  mimeType: att.mimeType,
+                  name: att.name,
+                  size: att.size,
+                  data: typeof att.data === 'string' && att.data.length < 4096 ? att.data : ''
+                }))
+              : undefined
+          }))
+        : []
+    }));
+}
+
+export function getSavedChatSessions(): PersistedChatSession[] {
+  initStorage();
+  const filePath = path.join(STORAGE_PATH, 'chat_sessions.json');
+  if (fs.existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {}
+  }
+
+  // Seed initial session from legacy single-thread history if present
+  const legacy = getSavedConversation();
+  if (Array.isArray(legacy) && legacy.length > 0) {
+    const firstUser = legacy.find((m) => m?.role === 'user' && typeof m?.content === 'string');
+    const title = firstUser?.content
+      ? firstUser.content.trim().slice(0, 48) + (firstUser.content.trim().length > 48 ? '...' : '')
+      : 'Primary Session';
+    const seeded: PersistedChatSession[] = [
+      {
+        id: 'session_default',
+        title,
+        specialistId: 'general',
+        messages: legacy.slice(-120),
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      }
+    ];
+    saveChatSessions(seeded);
+    return seeded;
+  }
+
+  return [];
+}
+
+export function saveChatSessions(sessions: any[]): boolean {
+  try {
+    initStorage();
+    const filePath = path.join(STORAGE_PATH, 'chat_sessions.json');
+    const tmpPath = `${filePath}.tmp.${Math.random().toString(36).slice(2, 10)}`;
+    const sanitized = sanitizeSessionsForDisk(sessions);
+    fs.writeFileSync(tmpPath, JSON.stringify(sanitized, null, 2), 'utf8');
+    fs.renameSync(tmpPath, filePath);
+    return true;
+  } catch (err: any) {
+    console.warn('[Spine] Notice saving chat sessions:', err?.message || err);
+    return false;
+  }
+}
+
+export function deleteSavedChatSession(sessionId: string): boolean {
+  const sessions = getSavedChatSessions();
+  const filtered = sessions.filter((s) => s.id !== sessionId);
+  if (filtered.length === sessions.length) return false;
+  return saveChatSessions(filtered);
+}
+
 // 4. Autonomous Investigations
 export function getInvestigations(): InvestigationItem[] {
   initStorage();
@@ -381,6 +475,14 @@ export interface PromptStrategy {
   systemInstructionMod?: string;
 }
 
+export const PRIMARY_CLOUD_MODEL = 'gemini-4-hydrogen';
+export const FALLBACK_CLOUD_MODEL = 'gemini-3.1-flash-lite';
+const LEGACY_RETIRED_MODELS = new Set([
+  'gemini-3.8-flash',
+  'gemini-flash-latest',
+  'gemini-3-flash-preview'
+]);
+
 export function routePromptStrategy(prompt: string = '', hasAttachments: boolean = false): PromptStrategy {
   const lower = prompt.toLowerCase();
   
@@ -388,7 +490,7 @@ export function routePromptStrategy(prompt: string = '', hasAttachments: boolean
     return {
       name: 'Multimodal File Perception',
       domain: 'perception',
-      primaryModel: 'gemini-3.8-flash',
+      primaryModel: PRIMARY_CLOUD_MODEL,
       temperature: 0.3,
       systemInstructionMod: 'Focus on extracting visual, auditory, and structural details from attached files.'
     };
@@ -398,7 +500,7 @@ export function routePromptStrategy(prompt: string = '', hasAttachments: boolean
     return {
       name: 'Google Search Grounding',
       domain: 'grounding',
-      primaryModel: 'gemini-3.8-flash',
+      primaryModel: PRIMARY_CLOUD_MODEL,
       temperature: 0.2,
       systemInstructionMod: 'Prioritize precise factual accuracy and live web search citations.'
     };
@@ -408,16 +510,16 @@ export function routePromptStrategy(prompt: string = '', hasAttachments: boolean
     return {
       name: 'System Diagnostics & Posture',
       domain: 'governance',
-      primaryModel: 'gemini-3.8-flash',
+      primaryModel: PRIMARY_CLOUD_MODEL,
       temperature: 0.1,
       systemInstructionMod: 'Report exact system telemetry, memory counts, and operational health.'
     };
   }
 
   return {
-    name: 'Gemini 3.8 Autonomous Deliberation',
+    name: 'Gemini 4 Hydrogen Autonomous Deliberation',
     domain: 'reasoning',
-    primaryModel: 'gemini-3.8-flash',
+    primaryModel: PRIMARY_CLOUD_MODEL,
     temperature: 0.7,
     systemInstructionMod: 'Exercise autonomous objective formulation, deep multi-domain capability, proactive anticipation, and non-averaging dialectical reasoning.'
   };
@@ -434,21 +536,38 @@ export interface ModelFitnessRecord {
   fitnessScore: number; // 0-100
 }
 
+function defaultNASFitnessScores(): Record<string, ModelFitnessRecord> {
+  return {
+    [PRIMARY_CLOUD_MODEL]: { model: PRIMARY_CLOUD_MODEL, successes: 24, fails: 0, avgLatencyMs: 310, fitnessScore: 99 },
+    [FALLBACK_CLOUD_MODEL]: { model: FALLBACK_CLOUD_MODEL, successes: 14, fails: 0, avgLatencyMs: 260, fitnessScore: 96 }
+  };
+}
+
 export function getNASFitnessScores(): Record<string, ModelFitnessRecord> {
   initStorage();
   if (fs.existsSync(MODEL_SCORES_PATH)) {
     try {
-      return JSON.parse(fs.readFileSync(MODEL_SCORES_PATH, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(MODEL_SCORES_PATH, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        const cleaned: Record<string, ModelFitnessRecord> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (!LEGACY_RETIRED_MODELS.has(k) && v && typeof v === 'object') {
+            cleaned[k] = v as ModelFitnessRecord;
+          }
+        }
+        if (Object.keys(cleaned).length > 0) {
+          return cleaned;
+        }
+      }
     } catch {}
   }
-  return {
-    'gemini-3.8-flash': { model: 'gemini-3.8-flash', successes: 24, fails: 0, avgLatencyMs: 310, fitnessScore: 99 },
-    'gemini-flash-latest': { model: 'gemini-flash-latest', successes: 14, fails: 0, avgLatencyMs: 390, fitnessScore: 96 },
-    'gemini-3-flash-preview': { model: 'gemini-3-flash-preview', successes: 10, fails: 0, avgLatencyMs: 620, fitnessScore: 94 }
-  };
+  return defaultNASFitnessScores();
 }
 
 export function updateNASModelScore(model: string, latencyMs: number, success: boolean) {
+  if (LEGACY_RETIRED_MODELS.has(model)) {
+    model = PRIMARY_CLOUD_MODEL;
+  }
   const scores = getNASFitnessScores();
   const current = scores[model] || { model, successes: 0, fails: 0, avgLatencyMs: 1000, fitnessScore: 70 };
   
@@ -474,36 +593,93 @@ export function updateNASModelScore(model: string, latencyMs: number, success: b
 
 export function getNASTopModel(): string {
   const scores = getNASFitnessScores();
-  let bestModel = 'gemini-3.8-flash';
+  let bestModel = PRIMARY_CLOUD_MODEL;
   let maxScore = -1;
   for (const [m, rec] of Object.entries(scores)) {
+    if (LEGACY_RETIRED_MODELS.has(m)) continue;
     if (rec.fitnessScore > maxScore) {
       maxScore = rec.fitnessScore;
       bestModel = m;
     }
   }
-  return bestModel;
+  return LEGACY_RETIRED_MODELS.has(bestModel) ? PRIMARY_CLOUD_MODEL : bestModel;
 }
+
+export function isInterrogativePrompt(prompt: string): boolean {
+  const trimmed = (prompt || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.endsWith('?')) return true;
+  if (
+    /^(?:what|who|whom|whose|where|when|why|how|which|do\s+you|did\s+you|does\s+|can\s+you|could\s+you|would\s+you|will\s+you|should\s+|are\s+you|am\s+i|is\s+|was\s+|were\s+|have\s+you|has\s+|tell\s+me\s+(?:what|who|where|when|why|how|whether|if)\b|wonder(?:ing)?\s+(?:what|if|whether|why|how)\b)/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const CONVERSATIONAL_NON_PERSONAL_SUBJECTS = new Set([
+  'question',
+  'problem',
+  'issue',
+  'concern',
+  'thought',
+  'guess',
+  'point',
+  'bad',
+  'mistake',
+  'turn',
+  'example',
+  'code',
+  'app',
+  'application',
+  'screen',
+  'browser',
+  'server',
+  'file',
+  'upload',
+  'error',
+  'bug',
+  'issue here',
+  'understanding'
+]);
 
 // 8. User Fact & Preference Storage (Persistent Entity Distillation)
 let distilledFactsCount = 0;
 export function distillPostTrainingInsights(prompt: string, _responseText: string) {
-  if (!prompt) return;
-  const lower = prompt.toLowerCase().trim();
+  if (!prompt || typeof prompt !== 'string') return;
+  const trimmed = prompt.trim();
+  if (trimmed.length < 4) return;
+  const lower = trimmed.toLowerCase();
+  const isQuestion = isInterrogativePrompt(trimmed);
+
+  // Never store interrogative questions as personal facts or execute question-form deletions
+  if (isQuestion) {
+    return;
+  }
 
   // Explicit Deletion Requests
   if (lower.startsWith('forget ') || lower.startsWith('delete memory ') || lower.startsWith('wipe memory')) {
     const topicToForget = lower.replace(/^(forget\s+that\s*|forget\s+|delete\s+memory\s+|wipe\s+memory\s+)/i, '').trim();
-    if (topicToForget) {
+    if (topicToForget.length >= 2) {
       forgetMemory(topicToForget);
     }
     return;
   }
 
-  // Explicit Remember Directives
-  const rememberMatch = prompt.match(/(?:remember(?:\s+that)?|keep in mind(?:\s+that)?|note(?:\s+that)?|don't forget(?:\s+that)?)\s*[:,\s]\s*(.+)/i);
+  // Explicit Remember Directives (guarded against vague fragments)
+  const rememberMatch = trimmed.match(
+    /(?:remember(?:\s+that)?|keep in mind(?:\s+that)?|note(?:\s+that)?|don't forget(?:\s+that)?)\s*[:,\s]\s*(.+)/i
+  );
   if (rememberMatch && rememberMatch[1]) {
     const memoryFact = rememberMatch[1].trim();
+    if (
+      memoryFact.length < 6 ||
+      /^(?:about\s+me|for\s+later|this|that|it|something)\b[.!?]?$/i.test(memoryFact)
+    ) {
+      return;
+    }
     const slug = memoryFact.slice(0, 30).toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/^_+|_+$/g, '');
     const key = `user_fact_${slug || Math.random().toString(36).substr(2, 5)}`;
     recordMemory('user_model', key, memoryFact, 0.98);
@@ -512,7 +688,14 @@ export function distillPostTrainingInsights(prompt: string, _responseText: strin
     return;
   }
 
-  // User Profile, Facts & Preferences
+  // User Profile, Facts & Preferences (high-signal declarative statements only)
+  const genericMyFactMatch = trimmed.match(/\bmy\s+([a-z0-9_\s]{2,20})\s+(?:is|are|name is)\s+([a-z0-9_\s.,'-]{1,60})/i);
+  const genericSubject = genericMyFactMatch?.[1]?.trim().toLowerCase() || '';
+  const isHighSignalGenericMy =
+    Boolean(genericMyFactMatch) &&
+    genericSubject.length >= 2 &&
+    !CONVERSATIONAL_NON_PERSONAL_SUBJECTS.has(genericSubject);
+
   if (
     lower.includes('my name is ') ||
     lower.includes('call me ') ||
@@ -521,11 +704,11 @@ export function distillPostTrainingInsights(prompt: string, _responseText: strin
     lower.includes('i live in ') ||
     lower.includes('my project is ') ||
     lower.includes('we are building ') ||
-    /\bmy\s+([a-z0-9_\s]{2,20})\s+(?:is|are|name is)\s+([a-z0-9_\s]{1,40})/i.test(prompt)
+    isHighSignalGenericMy
   ) {
-    const slug = prompt.slice(0, 30).toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/^_+|_+$/g, '');
+    const slug = trimmed.slice(0, 30).toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/^_+|_+$/g, '');
     const key = 'user_fact_' + (slug || Math.random().toString(36).substr(2, 6));
-    recordMemory('user_model', key, `User detail: "${prompt.trim().slice(0, 160)}"`, 0.95);
+    recordMemory('user_model', key, `User detail: "${trimmed.slice(0, 160)}"`, 0.95);
     distilledFactsCount++;
     addThought(`Saved persistent user detail to memory core: [${key}]`, 'synthesis');
   }
@@ -574,10 +757,25 @@ export function evaluateGovernanceGate(actionType: string, payload: any): { appr
   }
 
   if (actionType === 'read_workspace_file' && payload?.path) {
-    const forbidden = ['/etc/passwd', '.env', 'node_modules'];
-    if (forbidden.some(f => payload.path.includes(f))) {
+    const rawPath = String(payload.path).toLowerCase();
+    const forbidden = [
+      '/etc/passwd',
+      '/etc/shadow',
+      '.env',
+      'node_modules',
+      '.sovereign_state',
+      'conversation_history',
+      'bridge_tokens',
+      'ledger.log',
+      '.memory.json',
+      'id_rsa',
+      'id_ed25519',
+      '.key',
+      '.pem'
+    ];
+    if (forbidden.some(f => rawPath.includes(f))) {
       appendToLedger('GOVERNANCE_BLOCKED', { actionType, path: payload.path });
-      return { approved: false, status: 'GATEKEEPER_ENGAGED', reason: `Access policy forbids reading ${payload.path}` };
+      return { approved: false, status: 'GATEKEEPER_ENGAGED', reason: `Access policy forbids reading sensitive target "${payload.path}".` };
     }
   }
 
@@ -603,11 +801,30 @@ export function selfHealCycle() {
     const evals = evaluateSystemMetrics();
     const topModel = getNASTopModel();
     const gov = evaluateGovernanceGate('background_cycle', { timestamp: new Date().toISOString() });
+
+    // CRIT-02: Routine self-healing must never clear active containment or overwrite an emergency halt
+    let targetPosture: 'OPTIMAL' | 'RECOVERED' | 'CRITICAL_HALT' = 'OPTIMAL';
+    if (currentState.posture === 'CRITICAL_HALT') {
+      targetPosture = 'CRITICAL_HALT';
+    } else {
+      try {
+        const defenseStateFile = path.join(STORAGE_PATH, 'defense', 'defense_state.json');
+        if (fs.existsSync(defenseStateFile)) {
+          const raw = fs.readFileSync(defenseStateFile, 'utf8');
+          const parsed = JSON.parse(raw);
+          if (parsed.state === 'CONTAINMENT' || parsed.state === 'CRITICAL_EMERGENCY') {
+            targetPosture = 'CRITICAL_HALT';
+          }
+        }
+      } catch {}
+    }
+
+    const targetStatus = targetPosture === 'CRITICAL_HALT' ? (currentState.status || 'CONTAINED') : 'ACTIVE';
     
     const updatedState = {
       ...currentState,
-      posture: 'OPTIMAL',
-      status: 'ACTIVE',
+      posture: targetPosture,
+      status: targetStatus,
       lastHealTime: new Date().toISOString(),
       activeIdentity: {
         name: identity.name,

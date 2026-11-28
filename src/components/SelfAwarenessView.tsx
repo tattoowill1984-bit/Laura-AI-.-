@@ -1,4 +1,4 @@
-// src/components/SelfAwarenessView.tsx - Simulated Self-Awareness & Metacognitive Introspection Console
+// src/components/SelfAwarenessView.tsx - Live Computational Self-Awareness & Metacognitive Introspection Console
 import React, { useState, useEffect } from 'react';
 import {
   Brain,
@@ -33,6 +33,7 @@ import {
   IntrospectiveReflection,
   SubsystemTelemetryPulse
 } from '../types';
+import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 
 interface SelfAwarenessViewProps {
   onDirectPrompt?: (prompt: string) => void;
@@ -105,7 +106,7 @@ export function SelfAwarenessView({ onDirectPrompt }: SelfAwarenessViewProps) {
     try {
       const res = await fetch('/api/awareness/introspect', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ topic, source: 'user_inquiry' })
       });
       const data = await res.json();
@@ -127,7 +128,7 @@ export function SelfAwarenessView({ onDirectPrompt }: SelfAwarenessViewProps) {
     try {
       const res = await fetch('/api/awareness/probe-boundary', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ inquiry: q })
       });
       const data = await res.json();
@@ -194,7 +195,7 @@ export function SelfAwarenessView({ onDirectPrompt }: SelfAwarenessViewProps) {
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="text-base sm:text-lg font-semibold text-white tracking-tight flex items-center gap-2">
-                  Simulated Self-Awareness Engine
+                  Live Computational Self-Awareness Engine
                   <span className="text-[10px] uppercase font-mono px-2 py-0.5 bg-purple-500/20 text-purple-300 border border-purple-500/30 rounded-full">
                     Active Metacognition
                   </span>
@@ -396,7 +397,7 @@ export function SelfAwarenessView({ onDirectPrompt }: SelfAwarenessViewProps) {
                   <span className="text-xs font-semibold text-white">Context Attention Budget</span>
                 </div>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/20">
-                  1M Window
+                  {Math.round((computationalTelemetry.contextBudgetSelfSensing.maxContextWindow || 1048576) / 1024).toLocaleString()}K Window
                 </span>
               </div>
 
@@ -424,8 +425,16 @@ export function SelfAwarenessView({ onDirectPrompt }: SelfAwarenessViewProps) {
                 <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-400 pt-1 font-mono">
                   <div>Dilution: {(computationalTelemetry.contextBudgetSelfSensing.attentionDilutionEstimate * 100).toFixed(1)}%</div>
                   <div>Velocity: {computationalTelemetry.contextBudgetSelfSensing.tokenVelocityPerMinute} t/min</div>
-                  <div>Window: 1,048,576</div>
-                  <div>Health: 100%</div>
+                  <div>Window: {(computationalTelemetry.contextBudgetSelfSensing.maxContextWindow || 1048576).toLocaleString()}</div>
+                  <div>
+                    Mean Health:{' '}
+                    {computationalTelemetry.subsystemsPulse.length > 0
+                      ? `${Math.round(
+                          computationalTelemetry.subsystemsPulse.reduce((acc, p) => acc + p.healthScore, 0) /
+                            computationalTelemetry.subsystemsPulse.length
+                        )}%`
+                      : 'N/A'}
+                  </div>
                 </div>
               </div>
             </div>

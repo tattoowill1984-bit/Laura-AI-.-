@@ -28,7 +28,16 @@ describe('Larua AI — Production Epistemic Memory Engine Verification Suite', (
   let port: number;
   let baseUrl: string;
 
+  const stateDir = path.resolve(process.cwd(), '.sovereign_state');
+  const trackedFiles = ['unified_memory.json', 'long_term_memory.json', 'memory_accountability_tombstones.json'];
+  const fileBackups = new Map<string, string | null>();
+
   before(async () => {
+    for (const f of trackedFiles) {
+      const p = path.join(stateDir, f);
+      fileBackups.set(p, fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null);
+    }
+
     // Spin up an ephemeral Express server with the memory routes to verify HTTP endpoints
     const app = express();
     app.use(express.json());
@@ -97,6 +106,15 @@ describe('Larua AI — Production Epistemic Memory Engine Verification Suite', (
 
   after(() => {
     if (server) server.close();
+    for (const [p, backup] of fileBackups.entries()) {
+      try {
+        if (backup !== null) {
+          fs.writeFileSync(p, backup, 'utf8');
+        } else if (fs.existsSync(p)) {
+          fs.unlinkSync(p);
+        }
+      } catch {}
+    }
   });
 
   // ==========================================

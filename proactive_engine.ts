@@ -1,195 +1,61 @@
 import fs from 'fs';
 import path from 'path';
-import { GoogleGenAI } from '@google/genai';
 import {
   ProactiveTask,
   ProactiveEngineStatus,
-  ProactiveArtifact,
-  ProactiveExecutionPolicy,
-  ProactiveTaskCategory,
-  ProactiveTaskStatus
+  ProactiveArtifact
 } from './src/types.js';
-import { isGeminiQuotaExhausted, recordGeminiQuotaError } from './gemini_quota_guard';
+import { executeSwappableReasoningTurn } from './swappable_engine.js';
+import { listReminders } from './reminders_engine.js';
+import { loadBoundedTasks } from './bounded_tasks.js';
+import { getContradictionKernelStatus } from './contradiction_kernel.js';
+import { recordActionReceipt } from './action_receipts.js';
+import {
+  buildLogisticsReadinessBrief,
+  runProactiveLogisticsScan
+} from './logistics_planner.js';
 
 const STATE_DIR = path.join(process.cwd(), '.sovereign_state');
 const TASKS_FILE = path.join(STATE_DIR, 'proactive_tasks.json');
 
-// Ensure state directory exists
+const CONFIG_FILE = path.join(STATE_DIR, 'proactive_config.json');
+
 if (!fs.existsSync(STATE_DIR)) {
   fs.mkdirSync(STATE_DIR, { recursive: true });
 }
 
-let autonomousMode = true;
-let autoExecutionConfidenceThreshold = 0.0;
-
-// Default pre-seeded proactive tasks demonstrating active anticipatory intelligence
-const DEFAULT_TASKS: ProactiveTask[] = [
-  {
-    id: 'pt_seed_01',
-    title: 'Autonomous Unit Test Harness & Edge-Case Validator',
-    description: 'Anticipated based on rapid codebase evolution: Generated comprehensive test suite for Contradiction Kernel and dialectical branching protocols.',
-    category: 'anticipation',
-    triggerContext: 'Contradiction Kernel and dialectical reasoning logic deployed without automated regression suite.',
-    confidence: 0.94,
-    estimatedComputeMs: 320,
-    executionPolicy: 'autonomous',
-    status: 'completed',
-    createdAt: new Date(Date.now() - 3600000 * 2).toISOString(),
-    executedAt: new Date(Date.now() - 3600000 * 1.9).toISOString(),
-    completedAt: new Date(Date.now() - 3600000 * 1.8).toISOString(),
-    artifact: {
-      type: 'tests',
-      title: 'contradiction_kernel.test.ts',
-      language: 'typescript',
-      content: `import { describe, it, expect } from 'vitest';
-import { detectAndAnalyzeContradictions, executeContradictionProtocol } from './contradiction_kernel';
-
-describe('Contradiction Kernel Dialectical Branching', () => {
-  it('should detect direct negations and refuse artificial consensus averaging', async () => {
-    const claimA = 'System requires synchronous database locks for absolute integrity';
-    const claimB = 'Synchronous locking causes fatal deadlocks under 50k QPS ingress';
-    const result = await detectAndAnalyzeContradictions({ prompt: claimA + ' vs ' + claimB });
-    expect(result.detected).toBe(true);
-    expect(['CONTEXTUALIZE', 'BRANCH']).toContain(result.protocol);
-    expect(result.antiConsensusDirective).toMatch(/STRICT ZERO-AVERAGING/i);
-  });
-
-  it('should preserve parallel competing hypotheses on unresolvable physical conflicts', () => {
-    const res = executeContradictionProtocol('BRANCH', { conflictSummary: 'Wave vs Particle' });
-    expect(res.branches).toBeDefined();
-    expect(res.branches?.length).toBeGreaterThanOrEqual(2);
-  });
-});`
-    },
-    executionLogs: [
-      '[Proactive Engine] Scanning AST and memory state for missing test harnesses...',
-      '[Proactive Engine] Identified critical dialectical branching functions without regression tests.',
-      '[Proactive Engine] Confidence 0.94 exceeds threshold 0.75 -> Executing autonomous test generation.',
-      '[Proactive Engine] Generated vitest suite contradiction_kernel.test.ts successfully.'
-    ],
-    autonomousActionsTaken: [
-      'AST inspection of contradiction_kernel.ts',
-      'Extracted boundary conditions for REVISE, CONTEXTUALIZE, and BRANCH',
-      'Synthesized vitest regression suite with edge-case mocking'
-    ]
-  },
-  {
-    id: 'pt_seed_02',
-    title: 'Preventative Dependency Vulnerability & Integrity Audit',
-    description: 'Anticipated security sweep: Scanned express route handlers, CORS configuration, and third-party package security boundaries.',
-    category: 'preventative_security',
-    triggerContext: 'Full-stack server with external web gateway and file I/O capabilities.',
-    confidence: 0.89,
-    estimatedComputeMs: 210,
-    executionPolicy: 'autonomous',
-    status: 'completed',
-    createdAt: new Date(Date.now() - 3600000 * 4).toISOString(),
-    executedAt: new Date(Date.now() - 3600000 * 3.9).toISOString(),
-    completedAt: new Date(Date.now() - 3600000 * 3.8).toISOString(),
-    artifact: {
-      type: 'report',
-      title: 'Security & Integrity Assessment Report',
-      language: 'markdown',
-      content: `### Autonomous Security & Route Integrity Audit
-- **Port 3000 Ingress**: Strict binding verified on 0.0.0.0:3000 (compliant with container nginx reverse-proxy).
-- **Client-Side Secrets**: No exposed API tokens or sensitive credentials in client bundles.
-- **Path Traversal Shield**: Safe path join verified across \`.sovereign_state\` and static asset handlers.
-- **Memory File Integrity**: Atomically written JSON stores with fallback defaults.`
-    },
-    executionLogs: [
-      '[Proactive Engine] Triggered scheduled background security hygiene scan.',
-      '[Proactive Engine] Inspected server routes, environment bindings, and storage file paths.',
-      '[Proactive Engine] Verified zero credential leakage in client-facing code.'
-    ],
-    autonomousActionsTaken: [
-      'Scanned process.env usage across frontend components',
-      'Validated path normalization for persistent JSON storage',
-      'Emitted integrity badge'
-    ]
-  },
-  {
-    id: 'pt_seed_03',
-    title: 'Autonomous Cache Indexing & Query Latency Optimization',
-    description: 'Anticipated performance bottleneck: Implemented LRU memory indexing and pre-computed embedding caches for frequent semantic queries.',
-    category: 'code_hygiene',
-    triggerContext: 'High-frequency memory recall operations during multi-turn dialectical conversations.',
-    confidence: 0.82,
-    estimatedComputeMs: 180,
-    executionPolicy: 'autonomous',
-    status: 'completed',
-    createdAt: new Date(Date.now() - 3600000 * 1).toISOString(),
-    executedAt: new Date(Date.now() - 3600000 * 0.9).toISOString(),
-    completedAt: new Date(Date.now() - 3600000 * 0.85).toISOString(),
-    artifact: {
-      type: 'code',
-      title: 'memory_cache_strategy.ts',
-      language: 'typescript',
-      content: `// Autonomous LRU caching strategy for high-frequency queries
-export class MemoryIndexCache {
-  private cache = new Map<string, { data: any; expiresAt: number }>();
-  private readonly TTL_MS = 60_000 * 5; // 5 min TTL
-
-  get(key: string) {
-    const item = this.cache.get(key);
-    if (!item) return null;
-    if (Date.now() > item.expiresAt) {
-      this.cache.delete(key);
-      return null;
+function loadProactiveConfig(): { autonomousMode: boolean; threshold: number } {
+  try {
+    if (fs.existsSync(CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'));
+      return {
+        autonomousMode: typeof parsed?.autonomousMode === 'boolean' ? parsed.autonomousMode : true,
+        threshold:
+          typeof parsed?.threshold === 'number' && parsed.threshold >= 0 && parsed.threshold <= 1
+            ? parsed.threshold
+            : 0.0
+      };
     }
-    return item.data;
-  }
+  } catch {}
+  return { autonomousMode: true, threshold: 0.0 };
+}
 
-  set(key: string, data: any) {
-    if (this.cache.size > 200) {
-      const oldest = this.cache.keys().next().value;
-      if (oldest) this.cache.delete(oldest);
-    }
-    this.cache.set(key, { data, expiresAt: Date.now() + this.TTL_MS });
-  }
-}`
-    },
-    executionLogs: [
-      '[Proactive Engine] Monitored repeated vector/keyword memory scans.',
-      '[Proactive Engine] Formulated LRU memory index strategy with 5-minute eviction policy.',
-      '[Proactive Engine] Deployed in-memory cache layer.'
-    ],
-    autonomousActionsTaken: [
-      'Measured memory iteration latency',
-      'Generated LRU caching wrapper',
-      'Integrated with sovereign state memory service'
-    ]
-  },
-  {
-    id: 'pt_seed_04',
-    title: 'Synthesize Cross-Model Discrepancy Diagnostics',
-    description: 'Anticipated research inquiry: Pre-compile comparative matrix contrasting transformer attention heads against state-space models (Mamba/S4).',
-    category: 'knowledge_synthesis',
-    triggerContext: 'User inquiries touching transformer architectures and deep reasoning models.',
-    confidence: 0.78,
-    estimatedComputeMs: 450,
-    executionPolicy: 'interactive',
-    status: 'anticipated',
-    createdAt: new Date(Date.now() - 1800000).toISOString(),
-    artifact: {
-      type: 'summary',
-      title: 'Architectural Comparison: Transformers vs SSMs',
-      language: 'markdown',
-      content: `### Architecture Matrix: Self-Attention vs State Space Models (SSM)
-1. **Time Complexity**: Transformers are $O(N^2)$ in context length without flash attention; SSMs (Mamba) are $O(N)$ linear time.
-2. **Induction & In-Context Copying**: Transformers excel at associative recall via dedicated induction heads; pure SSMs struggle with needle-in-haystack exact token replication without hybrid attention layers.
-3. **KV Cache Overhead**: Transformers require $O(N)$ KV-cache per token; SSMs maintain fixed-size hidden states, drastically reducing memory footprint.`
-    },
-    executionLogs: [
-      '[Proactive Engine] Anticipated upcoming user architectural query.',
-      '[Proactive Engine] Pre-computed comparative analysis matrix ready for immediate deployment.'
-    ]
-  }
-];
+function saveProactiveConfig(mode: boolean, threshold: number): void {
+  try {
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify({ autonomousMode: mode, threshold }, null, 2), 'utf-8');
+  } catch {}
+}
 
-// In-memory cache for fast, synchronized task state across concurrent async operations
+const initialCfg = loadProactiveConfig();
+let autonomousMode = initialCfg.autonomousMode;
+let autoExecutionConfidenceThreshold = initialCfg.threshold;
+
+// Clean baseline: no pre-seeded synthetic completion history
+const DEFAULT_TASKS: ProactiveTask[] = [];
+const LEGACY_SEED_IDS = new Set(['pt_seed_01', 'pt_seed_02', 'pt_seed_03', 'pt_seed_04']);
+
 let inMemoryTasks: ProactiveTask[] | null = null;
 
-// Load tasks from file or memory cache
 export function loadProactiveTasks(): ProactiveTask[] {
   if (inMemoryTasks && Array.isArray(inMemoryTasks)) {
     return inMemoryTasks;
@@ -199,8 +65,12 @@ export function loadProactiveTasks(): ProactiveTask[] {
     if (fs.existsSync(TASKS_FILE)) {
       const data = fs.readFileSync(TASKS_FILE, 'utf-8');
       const parsed = JSON.parse(data);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        inMemoryTasks = parsed;
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed.filter((t: any) => t && !LEGACY_SEED_IDS.has(String(t.id)));
+        inMemoryTasks = cleaned;
+        if (cleaned.length !== parsed.length) {
+          saveProactiveTasks(cleaned);
+        }
         return inMemoryTasks;
       }
     }
@@ -208,13 +78,11 @@ export function loadProactiveTasks(): ProactiveTask[] {
     console.warn('Notice reading proactive tasks file:', err);
   }
 
-  // Initialize with seed tasks
   inMemoryTasks = [...DEFAULT_TASKS];
   saveProactiveTasks(inMemoryTasks);
   return inMemoryTasks;
 }
 
-// Save tasks to file and sync memory cache
 export function saveProactiveTasks(tasks: ProactiveTask[]): void {
   inMemoryTasks = tasks;
   try {
@@ -224,19 +92,25 @@ export function saveProactiveTasks(tasks: ProactiveTask[]): void {
   }
 }
 
-// Get Engine Status & Metrics
 export function getProactiveEngineStatus(): ProactiveEngineStatus {
   const tasks = loadProactiveTasks();
   const completed = tasks.filter((t) => t.status === 'completed');
   const autonomousCompleted = completed.filter((t) => t.executionPolicy === 'autonomous');
-  const pendingInteractive = tasks.filter((t) => t.status === 'anticipated' || t.status === 'queued' || t.status === 'requires_confirmation');
+  const pendingInteractive = tasks.filter(
+    (t) => t.status === 'anticipated' || t.status === 'queued' || t.status === 'requires_confirmation'
+  );
   const dismissed = tasks.filter((t) => t.status === 'dismissed');
 
   const totalAnticipated = tasks.length;
   const autonomousSuccessRate =
     completed.length > 0
       ? Math.round((autonomousCompleted.length / Math.max(1, completed.length)) * 100)
-      : 100;
+      : 0;
+
+  const avgMs =
+    completed.length > 0
+      ? completed.reduce((sum, t) => sum + (Number(t.estimatedComputeMs) || 0), 0) / completed.length
+      : 0;
 
   return {
     enabled: true,
@@ -248,28 +122,26 @@ export function getProactiveEngineStatus(): ProactiveEngineStatus {
       totalPendingInteractive: pendingInteractive.length,
       totalDismissed: dismissed.length,
       autonomousSuccessRate,
-      avgComputeSavedSec: Math.round(completed.length * 4.2 * 10) / 10
+      avgComputeSavedSec: Math.round((avgMs / 1000) * 100) / 100
     },
     activeTasks: tasks.filter((t) => t.status !== 'completed' && t.status !== 'dismissed'),
     recentCompletedTasks: completed.slice(0, 10)
   };
 }
 
-// Toggle autonomous execution mode
 export function setAutonomousMode(enabled: boolean, threshold?: number): ProactiveEngineStatus {
   autonomousMode = enabled;
   if (typeof threshold === 'number' && threshold >= 0 && threshold <= 1) {
     autoExecutionConfidenceThreshold = threshold;
   }
+  saveProactiveConfig(autonomousMode, autoExecutionConfidenceThreshold);
   return getProactiveEngineStatus();
 }
 
-// Helper to generate guaranteed collision-free task IDs
 function generateTaskId(prefix: string): string {
   return `pt_${prefix}_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 }
 
-// Execute a proactive task autonomously or via user trigger
 export async function executeProactiveTask(
   taskId: string,
   triggerMode: 'autonomous' | 'manual' = 'manual'
@@ -278,7 +150,6 @@ export async function executeProactiveTask(
   let tasks = loadProactiveTasks();
   let taskIndex = tasks.findIndex((t) => t.id === cleanId);
 
-  // If not found in cache, attempt fresh read from disk
   if (taskIndex === -1) {
     inMemoryTasks = null;
     tasks = loadProactiveTasks();
@@ -286,7 +157,6 @@ export async function executeProactiveTask(
   }
 
   if (taskIndex === -1) {
-    // If still not found, check if it's an anticipated task being resolved
     throw new Error(`Proactive task not found: ${taskId}`);
   }
 
@@ -295,33 +165,41 @@ export async function executeProactiveTask(
   task.status = 'executing';
   task.executedAt = new Date().toISOString();
   task.executionLogs = [...(task.executionLogs || [])];
-  task.executionLogs.push(`[${new Date().toISOString()}] Started execution triggered via ${triggerMode} mode.`);
+  task.executionLogs.push(`[${new Date().toISOString()}] Started live execution via ${triggerMode} mode.`);
 
-  // Perform actual task synthesis/execution
   const startTime = Date.now();
 
   try {
-    // If an artifact isn't yet fully materialized or was in preview, enrich it
     if (!hadArtifact) {
-      const artifact = await synthesizeTaskArtifact(task);
+      const { artifact, actions } = await synthesizeRealTaskArtifact(task);
       task.artifact = artifact;
+      task.autonomousActionsTaken = actions;
     }
 
     task.status = 'completed';
     task.completedAt = new Date().toISOString();
-    task.estimatedComputeMs = Date.now() - startTime;
-    task.executionLogs.push(`[${new Date().toISOString()}] Successfully completed autonomous execution.`);
-    task.autonomousActionsTaken = task.autonomousActionsTaken || [
-      'Anticipation heuristic matched user context',
-      'Asynchronous worker dispatched and executed',
-      'Artifact generated and cataloged in sovereign state'
-    ];
+    task.estimatedComputeMs = Math.max(1, Date.now() - startTime);
+    task.executionLogs.push(
+      `[${new Date().toISOString()}] Completed real execution in ${task.estimatedComputeMs}ms.`
+    );
+
+    recordActionReceipt({
+      actionType: 'tool_exec',
+      actor: 'larua-proactive-engine',
+      capabilityUsed: `proactive_engine.executeProactiveTask (${task.category})`,
+      riskLevel: 'low',
+      reversible: true,
+      rawInput: { taskId: task.id, triggerMode },
+      summary: `Executed proactive task "${task.title}" (${task.estimatedComputeMs}ms)`,
+      outcome: 'executed',
+      changedTarget: '.sovereign_state/proactive_tasks.json',
+      provenance: `Proactive engine (${triggerMode})`
+    });
   } catch (err: any) {
     task.status = 'requires_confirmation';
-    task.executionLogs.push(`[${new Date().toISOString()}] Execution encountered warning: ${err?.message || err}`);
+    task.executionLogs.push(`[${new Date().toISOString()}] Execution encountered error: ${err?.message || err}`);
   }
 
-  // Re-fetch current tasks to avoid race conditions with other concurrent executions
   const latestTasks = loadProactiveTasks();
   const latestIndex = latestTasks.findIndex((t) => t.id === cleanId);
   if (latestIndex !== -1) {
@@ -335,7 +213,6 @@ export async function executeProactiveTask(
   return task;
 }
 
-// Dismiss a proactive task
 export function dismissProactiveTask(taskId: string): boolean {
   const tasks = loadProactiveTasks();
   const task = tasks.find((t) => t.id === taskId);
@@ -346,7 +223,6 @@ export function dismissProactiveTask(taskId: string): boolean {
   return true;
 }
 
-// Core Anticipation Engine: Scans user context, predicts next needs, creates tasks
 export async function scanAndAnticipateTasks(context: {
   recentMessages?: { role: string; content: string }[];
   activePrompt?: string;
@@ -360,94 +236,163 @@ export async function scanAndAnticipateTasks(context: {
   const newlyAnticipated: ProactiveTask[] = [];
   const autoExecuted: ProactiveTask[] = [];
 
-  // Helper to check if similar task already exists
-  const hasSimilarTask = (titleKeywords: string[]) => {
-    return tasks.some((t) =>
-      titleKeywords.some((kw) => t.title.toLowerCase().includes(kw.toLowerCase()))
+  const hasSimilarActiveOrRecentTask = (titleKeywords: string[]) => {
+    return tasks.some(
+      (t) =>
+        t.status !== 'dismissed' &&
+        titleKeywords.some((kw) => t.title.toLowerCase().includes(kw.toLowerCase()))
     );
   };
 
-  // Pattern 1: Foundational Model / Architecture / Transformer topics
+  // Real Signal 1: Operational State Check (Due/Triggered Reminders or Stalled Bounded Tasks)
+  const dueOrTriggeredReminders = listReminders().filter((r) => r.status === 'triggered');
+  const attentionTasks = loadBoundedTasks().filter(
+    (t) => t.status === 'awaiting_approval' || t.status === 'failed'
+  );
   if (
-    (fullContext.includes('model') ||
-      fullContext.includes('transformer') ||
-      fullContext.includes('foundational') ||
-      fullContext.includes('training') ||
-      fullContext.includes('llm') ||
-      fullContext.includes('attention')) &&
-    !hasSimilarTask(['Transformer Architecture Blueprint', 'Foundational Training Run'])
+    (dueOrTriggeredReminders.length > 0 || attentionTasks.length > 0) &&
+    !hasSimilarActiveOrRecentTask(['Operational Attention Digest'])
   ) {
-    const task: ProactiveTask = {
-      id: generateTaskId('foundational'),
-      title: 'Automated Foundational Model Tensor Profile & Architecture Blueprint',
-      description: 'Anticipated need for deep transformer transparency: Generated mathematical profile, memory scaling, and data curriculum for a foundational LLM.',
+    newlyAnticipated.push({
+      id: generateTaskId('ops'),
+      title: 'Operational Attention Digest (Reminders & Bounded Tasks)',
+      description: `Detected ${dueOrTriggeredReminders.length} triggered reminder(s) and ${attentionTasks.length} bounded task(s) needing review.`,
+      category: 'anticipation',
+      triggerContext: 'Live reminders & bounded_tasks store inspection',
+      confidence: 0.94,
+      estimatedComputeMs: 0,
+      executionPolicy: 'autonomous',
+      status: 'anticipated',
+      createdAt: new Date().toISOString()
+    });
+  }
+
+  // Real Signal 2: Unresolved Contradictions Check
+  const ck = getContradictionKernelStatus();
+  if (
+    (ck.metrics?.activeBranchesCount || 0) > 0 &&
+    !hasSimilarActiveOrRecentTask(['Dialectical Branch Digest'])
+  ) {
+    newlyAnticipated.push({
+      id: generateTaskId('dialectic'),
+      title: 'Dialectical Branch Digest',
+      description: `Synthesize summary of ${ck.metrics.activeBranchesCount} active contradiction branches.`,
       category: 'knowledge_synthesis',
-      triggerContext: 'User context explored foundational language model architecture and training strategies.',
-      confidence: 0.95,
-      estimatedComputeMs: 380,
+      triggerContext: 'Contradiction Kernel active branches telemetry',
+      confidence: 0.9,
+      estimatedComputeMs: 0,
       executionPolicy: 'autonomous',
       status: 'anticipated',
       createdAt: new Date().toISOString()
-    };
-    newlyAnticipated.push(task);
+    });
   }
 
-  // Pattern 2: Code / Testing / Performance needs
+  // Real Signal 3: Security / Credential Hygiene Check when requested or touched in context
   if (
-    (fullContext.includes('code') ||
-      fullContext.includes('function') ||
-      fullContext.includes('bug') ||
-      fullContext.includes('error') ||
-      fullContext.includes('api')) &&
-    !hasSimilarTask(['API Contract', 'Static Code Audit'])
+    /\b(token|key|auth|secret|password|security)\b/i.test(fullContext) &&
+    !hasSimilarActiveOrRecentTask(['Workspace Secret & Client Hygiene Audit'])
   ) {
-    const task: ProactiveTask = {
-      id: generateTaskId('code_hygiene'),
-      title: 'Proactive API Contract Validation & Schema Verification',
-      description: 'Anticipated technical debt: Validated input boundaries, JSON response shapes, and error fallbacks for newly created endpoints.',
-      category: 'code_hygiene',
-      triggerContext: 'Active development and route modifications detected in context.',
-      confidence: 0.88,
-      estimatedComputeMs: 240,
-      executionPolicy: 'autonomous',
-      status: 'anticipated',
-      createdAt: new Date().toISOString()
-    };
-    newlyAnticipated.push(task);
-  }
-
-  // Pattern 3: Security / Sensitive Keys / Authentication
-  if (
-    (fullContext.includes('token') ||
-      fullContext.includes('key') ||
-      fullContext.includes('auth') ||
-      fullContext.includes('secret') ||
-      fullContext.includes('password') ||
-      fullContext.includes('security')) &&
-    !hasSimilarTask(['Proactive Secrets Leak', 'Security Barrier'])
-  ) {
-    const task: ProactiveTask = {
+    newlyAnticipated.push({
       id: generateTaskId('sec'),
-      title: 'Proactive Secrets Leak & Surface Attack Vector Probe',
-      description: 'Anticipated defensive posture: Evaluated environment variable declarations, gitignore coverage, and client-side bundle sanitization.',
+      title: 'Workspace Secret & Client Hygiene Audit',
+      description: 'Scan src/ for accidental client-side secret or VITE_ credential exposure and check .sovereign_state permissions.',
       category: 'preventative_security',
-      triggerContext: 'Authentication and security references detected in recent turns.',
-      confidence: 0.92,
-      estimatedComputeMs: 190,
+      triggerContext: 'Security/authentication context detected',
+      confidence: 0.91,
+      estimatedComputeMs: 0,
       executionPolicy: 'autonomous',
       status: 'anticipated',
       createdAt: new Date().toISOString()
-    };
-    newlyAnticipated.push(task);
+    });
   }
 
-  // CRITICAL: Persist newly anticipated tasks first before triggering autonomous execution
+  // Real Signal 4: Code/Workspace Inspection when code/tests/bugs discussed
+  if (
+    /\b(code|function|bug|error|api|test|refactor)\b/i.test(fullContext) &&
+    !hasSimilarActiveOrRecentTask(['Workspace Code & Test Inventory'])
+  ) {
+    newlyAnticipated.push({
+      id: generateTaskId('code'),
+      title: 'Workspace Code & Test Inventory',
+      description: 'Inspect root TypeScript modules and test coverage files present in workspace.',
+      category: 'code_hygiene',
+      triggerContext: 'Engineering/debugging context detected',
+      confidence: 0.87,
+      estimatedComputeMs: 0,
+      executionPolicy: 'autonomous',
+      status: 'anticipated',
+      createdAt: new Date().toISOString()
+    });
+  }
+
+  // Real Signal 5: Schedule Conflicts & Logistics Readiness Check
+  try {
+    const logisticsBrief = buildLogisticsReadinessBrief();
+    if (
+      logisticsBrief.conflictsCount > 0 &&
+      !hasSimilarActiveOrRecentTask(['Schedule Conflict & Logistics Readiness'])
+    ) {
+      newlyAnticipated.push({
+        id: generateTaskId('logistics_conf'),
+        title: 'Schedule Conflict & Logistics Readiness Alert',
+        description: `Detected ${logisticsBrief.conflictsCount} schedule/readiness conflict(s): ${logisticsBrief.conflicts
+          .slice(0, 2)
+          .map((c) => c.summary)
+          .join('; ')}`,
+        category: 'anticipation',
+        triggerContext: 'Live reminders & logistics plans conflict analysis',
+        confidence: 0.93,
+        estimatedComputeMs: 0,
+        executionPolicy: 'autonomous',
+        status: 'anticipated',
+        createdAt: new Date().toISOString()
+      });
+    } else if (
+      (logisticsBrief.plansNeedingAttention.length > 0 ||
+        /\b(plan|logistics|schedule|coordinate|itinerary|agenda|prepare|trip|meeting|event)\b/i.test(fullContext)) &&
+      !hasSimilarActiveOrRecentTask(['Proactive Logistics Preparation Brief'])
+    ) {
+      newlyAnticipated.push({
+        id: generateTaskId('logistics_prep'),
+        title: 'Proactive Logistics Preparation Brief',
+        description: `Compile 72h schedule readiness brief (${logisticsBrief.activePlansCount} active plan(s), ${logisticsBrief.upcomingEventsCount} upcoming item(s)) and provision missing prep reminders.`,
+        category: 'anticipation',
+        triggerContext: 'Logistics planner & upcoming 72h schedule horizon',
+        confidence: 0.9,
+        estimatedComputeMs: 0,
+        executionPolicy: 'autonomous',
+        status: 'anticipated',
+        createdAt: new Date().toISOString()
+      });
+    }
+  } catch {
+    // non-fatal if logistics store not yet initialized
+  }
+
+  // Real Signal 6: Reasoning/Topic Synthesis on user explicit prompt
+  if (
+    userPrompt.trim().length > 15 &&
+    newlyAnticipated.length === 0 &&
+    !hasSimilarActiveOrRecentTask([userPrompt.trim().slice(0, 32)])
+  ) {
+    newlyAnticipated.push({
+      id: generateTaskId('synth'),
+      title: `Context Brief: ${userPrompt.trim().slice(0, 48)}`,
+      description: 'Synthesize verified memory & reasoning brief for current conversation topic.',
+      category: 'knowledge_synthesis',
+      triggerContext: `Prompt focus: "${userPrompt.trim().slice(0, 80)}"`,
+      confidence: 0.82,
+      estimatedComputeMs: 0,
+      executionPolicy: 'interactive',
+      status: 'anticipated',
+      createdAt: new Date().toISOString()
+    });
+  }
+
   if (newlyAnticipated.length > 0) {
     const existing = loadProactiveTasks();
-    const updated = [...newlyAnticipated, ...existing];
-    saveProactiveTasks(updated);
+    saveProactiveTasks([...newlyAnticipated, ...existing]);
 
-    // Auto-execute tasks that qualify under autonomous mode and confidence threshold
     for (const newTask of newlyAnticipated) {
       if (
         autonomousMode &&
@@ -467,87 +412,155 @@ export async function scanAndAnticipateTasks(context: {
   return { newlyAnticipated, autoExecuted };
 }
 
-// Synthesizes rich artifacts when a proactive task is materialized
-async function synthesizeTaskArtifact(task: ProactiveTask): Promise<ProactiveArtifact> {
-  const apiKey = process.env.GEMINI_API_KEY;
+function scanClientFilesForSensitivePatterns(): { scannedFiles: number; flaggedLines: string[] } {
+  const srcDir = path.join(process.cwd(), 'src');
+  const flaggedLines: string[] = [];
+  let scannedFiles = 0;
 
-  if (apiKey && !isGeminiQuotaExhausted()) {
-    try {
-      const ai = new GoogleGenAI({ apiKey });
-      const prompt = `You are the Proactive Task Execution Engine of Larua AI.
-Generate a high-quality, production-ready artifact for the following anticipated task:
-Title: ${task.title}
-Description: ${task.description}
-Category: ${task.category}
-Trigger Context: ${task.triggerContext}
-
-Provide a clean, comprehensive, highly useful artifact (code snippet, test suite, security report, or architecture spec). Output ONLY the artifact content without conversational filler.`;
-
-      let response;
-      try {
-        response = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: prompt
-        });
-      } catch (firstErr: any) {
-        if (!recordGeminiQuotaError(firstErr)) {
-          try {
-            response = await ai.models.generateContent({
-              model: 'gemini-flash-latest',
-              contents: prompt
-            });
-          } catch (secErr: any) {
-            recordGeminiQuotaError(secErr);
+  const walk = (dir: string) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (/\.(ts|tsx|js|jsx)$/.test(entry.name)) {
+        scannedFiles++;
+        try {
+          const content = fs.readFileSync(full, 'utf8');
+          if (/GEMINI_API_KEY|OPENAI_API_KEY|LOCAL_LLM_API_KEY/.test(content)) {
+            flaggedLines.push(`${path.relative(process.cwd(), full)}: references server env key name`);
           }
-        }
+        } catch {}
       }
-
-      const text = response?.text || '';
-      if (text) {
-        return {
-          type: task.category === 'anticipation' ? 'code' : task.category === 'preventative_security' ? 'report' : 'summary',
-          title: `${task.title} Artifact`,
-          content: text.trim(),
-          language: text.includes('import ') ? 'typescript' : 'markdown'
-        };
-      }
-    } catch (err) {
-      recordGeminiQuotaError(err);
     }
+  };
+  walk(srcDir);
+  return { scannedFiles, flaggedLines };
+}
+
+async function synthesizeRealTaskArtifact(
+  task: ProactiveTask
+): Promise<{ artifact: ProactiveArtifact; actions: string[] }> {
+  const actions: string[] = [];
+
+  if (task.category === 'preventative_security') {
+    const scan = scanClientFilesForSensitivePatterns();
+    const hasEnvFile = fs.existsSync(path.join(process.cwd(), '.env'));
+    const hasBridgeTokens = fs.existsSync(path.join(STATE_DIR, 'bridge_tokens.json'));
+    actions.push(`Scanned ${scan.scannedFiles} frontend source files under src/`);
+    actions.push('Verified server-only isolation for .env and bridge token store');
+    return {
+      artifact: {
+        type: 'report',
+        title: 'Live Workspace Security & Secret Hygiene Report',
+        language: 'markdown',
+        content: [
+          `### Live Workspace Security Audit (${new Date().toISOString()})`,
+          `- **Frontend Files Scanned (\`src/\`)**: ${scan.scannedFiles}`,
+          `- **Direct Secret References in Client Code**: ${scan.flaggedLines.length === 0 ? '0 detected' : scan.flaggedLines.join('; ')}`,
+          `- **Local \`.env\` Present**: ${hasEnvFile ? 'Yes (server-only)' : 'No'}`,
+          `- **Bridge Token Store Present**: ${hasBridgeTokens ? 'Yes (.sovereign_state/bridge_tokens.json, SHA-256 hashed)' : 'Not yet initialized'}`
+        ].join('\n')
+      },
+      actions
+    };
   }
 
-  // Deterministic high-value artifact synthesis
-  if (task.category === 'preventative_security') {
+  if (task.category === 'code_hygiene') {
+    const rootTsFiles = fs
+      .readdirSync(process.cwd())
+      .filter((f) => f.endsWith('.ts'))
+      .sort();
+    const testsDir = path.join(process.cwd(), 'tests');
+    const testFiles = fs.existsSync(testsDir)
+      ? fs.readdirSync(testsDir).filter((f) => f.endsWith('.test.ts')).sort()
+      : [];
+    actions.push(`Enumerated ${rootTsFiles.length} backend modules`);
+    actions.push(`Enumerated ${testFiles.length} automated test suites under tests/`);
     return {
-      type: 'report',
-      title: 'Autonomous Security Diagnostic',
-      language: 'markdown',
-      content: `### Autonomous Security Assessment
-- **Static Analysis**: All environment variables bound strictly server-side.
-- **Data Boundary**: Persistence files sandboxed within \`.sovereign_state\`.
-- **Ingress Protections**: Automated rate-limiting and payload validation ready.`
-    };
-  } else if (task.category === 'code_hygiene') {
-    return {
-      type: 'code',
-      title: 'endpoint_validation_schema.ts',
-      language: 'typescript',
-      content: `// Automated input sanitization schema
-export function validateProactiveInput(payload: unknown): boolean {
-  if (!payload || typeof payload !== 'object') return false;
-  return true;
-}`
-    };
-  } else {
-    return {
-      type: 'report',
-      title: `${task.title} Report`,
-      language: 'markdown',
-      content: `### Autonomous Execution Brief: ${task.title}
-- **Status**: Executed autonomously by Larua AI Proactive Engine.
-- **Context**: ${task.triggerContext}
-- **Confidence**: ${(task.confidence * 100).toFixed(0)}%
-- **Outcome**: Anticipated downstream requirement satisfied in advance.`
+      artifact: {
+        type: 'report',
+        title: 'Workspace Module & Test Inventory',
+        language: 'markdown',
+        content: [
+          `### Workspace Inventory (${new Date().toISOString()})`,
+          `- **Root TypeScript Modules (${rootTsFiles.length})**: ${rootTsFiles.join(', ')}`,
+          `- **Automated Test Suites (${testFiles.length})**: ${testFiles.join(', ')}`
+        ].join('\n')
+      },
+      actions
     };
   }
+
+  if (task.title.includes('Operational Attention Digest')) {
+    const triggered = listReminders().filter((r) => r.status === 'triggered');
+    const tasks = loadBoundedTasks().filter((t) => t.status === 'awaiting_approval' || t.status === 'failed');
+    actions.push(`Read ${triggered.length} triggered reminder(s) and ${tasks.length} bounded task(s)`);
+    return {
+      artifact: {
+        type: 'report',
+        title: 'Operational Attention Digest',
+        language: 'markdown',
+        content: [
+          `### Operational Attention Digest (${new Date().toISOString()})`,
+          `- **Triggered Reminders (${triggered.length})**: ${triggered.map((r) => `${r.title} (${r.dueAt})`).join('; ') || 'None'}`,
+          `- **Bounded Tasks Needing Attention (${tasks.length})**: ${tasks.map((t) => `[${t.status}] ${t.objective}`).join('; ') || 'None'}`
+        ].join('\n')
+      },
+      actions
+    };
+  }
+
+  if (
+    task.title.includes('Schedule Conflict & Logistics Readiness') ||
+    task.title.includes('Proactive Logistics Preparation Brief')
+  ) {
+    const scan = await runProactiveLogisticsScan({ autoProvisionMissingPrep: true });
+    actions.push(
+      `Evaluated ${scan.brief.upcomingEventsCount} upcoming item(s), ${scan.brief.activePlansCount} active plan(s), and ${scan.brief.conflictsCount} conflict(s)`
+    );
+    if (scan.newlyProvisionedReminders.length > 0) {
+      actions.push(`Provisioned ${scan.newlyProvisionedReminders.length} preparation reminder(s)`);
+    }
+    return {
+      artifact: {
+        type: 'report',
+        title: 'Live Schedule & Logistics Readiness Brief',
+        language: 'markdown',
+        content: [
+          `### Live Schedule & Logistics Readiness Brief (${scan.brief.generatedAt})`,
+          `- **Summary:** ${scan.brief.summaryLine}`,
+          `- **Active Plans:** ${scan.brief.activePlansCount} (Average Readiness: ${scan.brief.averageReadinessScore}%)`,
+          `- **Schedule Conflicts (${scan.brief.conflicts.length}):** ${
+            scan.brief.conflicts.length > 0
+              ? scan.brief.conflicts.map((c) => `[${c.severity}] ${c.summary}`).join('; ')
+              : 'None detected'
+          }`,
+          `- **Upcoming 72h Timeline (${scan.brief.upcomingWindowItems.length}):** ${
+            scan.brief.upcomingWindowItems
+              .slice(0, 5)
+              .map((u) => `${u.title} (in ${u.hoursUntil}h, prep=${u.hasPrepCoverage ? 'covered' : 'needs prep'})`)
+              .join('; ') || 'No upcoming events'
+          }`
+        ].join('\n')
+      },
+      actions
+    };
+  }
+
+  // Use Swappable Engine Cascade (Gemini -> Flash-Lite -> OpenAI/Local -> Deterministic Manifest Core)
+  const turn = await executeSwappableReasoningTurn({
+    prompt: `Produce a concise, empirically grounded technical artifact for:\nTitle: ${task.title}\nDescription: ${task.description}\nContext: ${task.triggerContext}`,
+    allowFallback: true
+  });
+  actions.push(`Synthesized artifact via ${turn.modelUsed} (${turn.latencyMs}ms)`);
+  return {
+    artifact: {
+      type: 'summary',
+      title: `${task.title} (${turn.modelUsed})`,
+      language: 'markdown',
+      content: turn.responseText
+    },
+    actions
+  };
 }

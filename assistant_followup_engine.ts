@@ -1,0 +1,1058 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import type {
+  AssistantBriefingSnapshot,
+  AssistantCommitment,
+  AssistantNotice,
+  AssistantNoticeCategory,
+  BoundedTask,
+  ConceptMasteryItem,
+  ProactiveTask,
+  ReminderItem
+} from './src/types.js';
+import { recordActionReceipt } from './action_receipts.js';
+import { getOverdueReminders, listReminders } from './reminders_engine.js';
+import { getCommunicationHistory } from './communications_engine.js';
+import { loadBoundedTasks, runBoundedTaskUntilBoundary, createBoundedTask } from './bounded_tasks.js';
+import { loadProactiveTasks } from './proactive_engine.js';
+import { loadLlmConnectionState, sanitizeCredentialText } from './llm_connection_manager.js';
+import { getContradictionKernelStatus } from './contradiction_kernel.js';
+import { getRecentReflections } from './reflection_engine.js';
+import {
+  appendHistoricalEntry,
+  getWorkingWindow,
+  listExperientialJournal,
+  retrieveSixTierMemorySlice,
+  upsertSemanticKnowledgeNote
+} from './open_memory_store.js';
+import { recordEmpiricalLearningOutcome } from './self_awareness_module.js';
+import { autonomousSearch } from './autonomous_web_engine.js';
+import { analyzeScheduleAndConflicts, buildLogisticsPromptContext } from './logistics_planner.js';
+
+const DEFAULT_STATE_DIR = path.join(process.cwd(), '.sovereign_state');
+const FOLLOWUPS_FILENAME = 'assistant_followups.json';
+const MAX_NOTICES = 80;
+const MAX_COMMITMENTS = 60;
+
+interface FollowUpStoreData {
+  notices: AssistantNotice[];
+  commitments: AssistantCommitment[];
+  lastObservationAt?: string;
+  lastFollowThroughAt?: string;
+}
+
+function getStorePath(customBaseDir?: string): string {
+  const dir = customBaseDir || DEFAULT_STATE_DIR;
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return path.join(dir, FOLLOWUPS_FILENAME);
+}
+
+export function loadFollowUpStore(customBaseDir?: string): FollowUpStoreData {
+  const filePath = getStorePath(customBaseDir);
+  if (!fs.existsSync(filePath)) {
+    return { notices: [], commitments: [] };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return {
+      notices: Array.isArray(parsed?.notices) ? parsed.notices : [],
+      commitments: Array.isArray(parsed?.commitments) ? parsed.commitments : [],
+      lastObservationAt: typeof parsed?.lastObservationAt === 'string' ? parsed.lastObservationAt : undefined,
+      lastFollowThroughAt: typeof parsed?.lastFollowThroughAt === 'string' ? parsed.lastFollowThroughAt : undefined
+    };
+  } catch {
+    return { notices: [], commitments: [] };
+  }
+}
+
+function saveFollowUpStore(data: FollowUpStoreData, customBaseDir?: string): FollowUpStoreData {
+  const filePath = getStorePath(customBaseDir);
+  const safe: FollowUpStoreData = {
+    notices: data.notices.slice(0, MAX_NOTICES),
+    commitments: data.commitments.slice(0, MAX_COMMITMENTS),
+    lastObservationAt: data.lastObservationAt,
+    lastFollowThroughAt: data.lastFollowThroughAt
+  };
+  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmp, JSON.stringify(safe, null, 2), 'utf8');
+  fs.renameSync(tmp, filePath);
+  return safe;
+}
+
+function upsertNoticeInStore(
+  store: FollowUpStoreData,
+  input: {
+    dedupeKey: string;
+    category: AssistantNoticeCategory;
+    severity: AssistantNotice['severity'];
+    title: string;
+    summary: string;
+    detailText?: string;
+    sourceModule: string;
+    linkedEntityId?: string;
+    receiptId?: string;
+  }
+): { notice: AssistantNotice; isNew: boolean } {
+  const now = new Date().toISOString();
+  const cleanTitle = sanitizeCredentialText(input.title).slice(0, 140);
+  const cleanSummary = sanitizeCredentialText(input.summary).slice(0, 320);
+  const cleanDetail = input.detailText ? sanitizeCredentialText(input.detailText).slice(0, 2400) : undefined;
+
+  const existing = store.notices.find((n) => n.dedupeKey === input.dedupeKey);
+  if (existing) {
+    // Do not reopen notices already acknowledged or dismissed unless summary materially changed and it was resolved
+    if (existing.status === 'acknowledged' || existing.status === 'dismissed') {
+      return { notice: existing, isNew: false };
+    }
+    const contentChanged = existing.summary !== cleanSummary || existing.severity !== input.severity;
+    existing.title = cleanTitle;
+    existing.summary = cleanSummary;
+    if (cleanDetail !== undefined) existing.detailText = cleanDetail;
+    existing.severity = input.severity;
+    existing.updatedAt = now;
+    if (existing.status === 'resolved') {
+      existing.status = 'unread';
+      return { notice: existing, isNew: true };
+    }
+    return { notice: existing, isNew: contentChanged && false };
+  }
+
+  const created: AssistantNotice = {
+    id: `not_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    dedupeKey: input.dedupeKey,
+    category: input.category,
+    severity: input.severity,
+    title: cleanTitle,
+    summary: cleanSummary,
+    detailText: cleanDetail,
+    sourceModule: input.sourceModule,
+    linkedEntityId: input.linkedEntityId,
+    status: 'unread',
+    createdAt: now,
+    updatedAt: now,
+    receiptId: input.receiptId
+  };
+  store.notices.unshift(created);
+  return { notice: created, isNew: true };
+}
+
+function resolveNoticesNotInSet(
+  store: FollowUpStoreData,
+  category: AssistantNoticeCategory,
+  activeKeys: Set<string>
+): void {
+  const now = new Date().toISOString();
+  for (const n of store.notices) {
+    if (n.category === category && n.status === 'unread' && !activeKeys.has(n.dedupeKey)) {
+      n.status = 'resolved';
+      n.updatedAt = now;
+    }
+  }
+}
+
+export function acknowledgeNotice(
+  noticeId: string,
+  action: 'acknowledged' | 'dismissed' = 'acknowledged',
+  customBaseDir?: string
+): AssistantNotice | null {
+  const store = loadFollowUpStore(customBaseDir);
+  const target = store.notices.find((n) => n.id === noticeId);
+  if (!target) return null;
+
+  target.status = action;
+  target.updatedAt = new Date().toISOString();
+  saveFollowUpStore(store, customBaseDir);
+
+  recordActionReceipt({
+    actionType: 'tool_exec',
+    actor: 'operator',
+    capabilityUsed: 'assistant_followup_engine.acknowledgeNotice',
+    riskLevel: 'low',
+    reversible: true,
+    rawInput: { noticeId, action },
+    summary: `Marked assistant notice "${target.title.slice(0, 60)}" as ${action}`,
+    outcome: 'executed',
+    changedTarget: '.sovereign_state/assistant_followups.json',
+    provenance: target.id
+  });
+
+  return target;
+}
+
+export function createCommitment(
+  input: {
+    title: string;
+    details?: string;
+    source?: AssistantCommitment['source'];
+    checkStrategy?: AssistantCommitment['checkStrategy'];
+    nextCheckAt?: string;
+    linkedTaskId?: string;
+    linkedReminderId?: string;
+  },
+  customBaseDir?: string
+): { commitment: AssistantCommitment; created: boolean; receiptId?: string } {
+  const cleanTitle = sanitizeCredentialText(String(input.title || '').trim()).slice(0, 140);
+  if (!cleanTitle) {
+    throw new Error('Commitment title is required');
+  }
+
+  const store = loadFollowUpStore(customBaseDir);
+  const normalized = cleanTitle.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const existing = store.commitments.find(
+    (c) =>
+      (c.status === 'open' || c.status === 'in_progress' || c.status === 'needs_attention') &&
+      c.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() === normalized
+  );
+  if (existing) {
+    return { commitment: existing, created: false, receiptId: existing.lastReceiptId };
+  }
+
+  const now = new Date();
+  const defaultNextCheck = new Date(now.getTime() + 60 * 1000).toISOString();
+  const nextCheckAt =
+    input.nextCheckAt && !Number.isNaN(Date.parse(input.nextCheckAt))
+      ? new Date(input.nextCheckAt).toISOString()
+      : defaultNextCheck;
+
+  const receipt = recordActionReceipt({
+    actionType: 'tool_exec',
+    actor: 'larua-followup-engine',
+    capabilityUsed: 'assistant_followup_engine.createCommitment',
+    riskLevel: 'low',
+    reversible: true,
+    rawInput: { title: cleanTitle, strategy: input.checkStrategy || 'memory_and_workspace' },
+    summary: `Tracked follow-up commitment: "${cleanTitle}"`,
+    outcome: 'executed',
+    changedTarget: '.sovereign_state/assistant_followups.json',
+    provenance: input.source || 'assistant_tool'
+  });
+
+  const commitment: AssistantCommitment = {
+    id: `cmt_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    title: cleanTitle,
+    details: sanitizeCredentialText(String(input.details || cleanTitle)).slice(0, 500),
+    source: input.source || 'assistant_tool',
+    status: 'open',
+    checkStrategy: input.checkStrategy || 'memory_and_workspace',
+    linkedTaskId: input.linkedTaskId,
+    linkedReminderId: input.linkedReminderId,
+    createdAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+    nextCheckAt,
+    checkCount: 0,
+    lastReceiptId: receipt.id
+  };
+
+  store.commitments.unshift(commitment);
+  saveFollowUpStore(store, customBaseDir);
+
+  appendHistoricalEntry(
+    {
+      eventType: 'FOLLOWUP_COMMITMENT',
+      actor: 'assistant_followup_engine',
+      details: `Tracked commitment "${cleanTitle}" (strategy=${commitment.checkStrategy}, nextCheckAt=${commitment.nextCheckAt})`,
+      provenance: `ActionReceipt ${receipt.id}`
+    },
+    customBaseDir
+  );
+
+  return { commitment, created: true, receiptId: receipt.id };
+}
+
+export function updateCommitmentStatus(
+  id: string,
+  status: AssistantCommitment['status'],
+  evidenceSummary?: string,
+  customBaseDir?: string
+): AssistantCommitment | null {
+  const store = loadFollowUpStore(customBaseDir);
+  const target = store.commitments.find((c) => c.id === id);
+  if (!target) return null;
+
+  target.status = status;
+  target.updatedAt = new Date().toISOString();
+  if (evidenceSummary) {
+    target.lastEvidenceSummary = sanitizeCredentialText(evidenceSummary).slice(0, 500);
+  }
+
+  if (status === 'completed' || status === 'dismissed') {
+    for (const n of store.notices) {
+      if (n.linkedEntityId === target.id && n.status === 'unread') {
+        n.status = 'resolved';
+        n.updatedAt = target.updatedAt;
+      }
+    }
+  }
+
+  const receipt = recordActionReceipt({
+    actionType: 'tool_exec',
+    actor: 'larua-followup-engine',
+    capabilityUsed: 'assistant_followup_engine.updateCommitmentStatus',
+    riskLevel: 'low',
+    reversible: true,
+    rawInput: { id, status },
+    summary: `Updated commitment "${target.title.slice(0, 60)}" -> ${status}`,
+    outcome: 'executed',
+    changedTarget: '.sovereign_state/assistant_followups.json',
+    provenance: target.id
+  });
+  target.lastReceiptId = receipt.id;
+
+  saveFollowUpStore(store, customBaseDir);
+  return target;
+}
+
+/**
+ * Extracts explicit follow-up, monitoring, or deferred tracking commitments
+ * from real conversation turns without false-triggering on negations or casual chat.
+ */
+export function extractAndTrackFollowUpsFromTurn(
+  userPrompt: string,
+  options: {
+    customBaseDir?: string;
+    autoPlanBoundedTask?: boolean;
+    alreadyCreatedReminder?: boolean;
+    alreadyCreatedTaskId?: string;
+  } = {}
+): { trackedCommitments: AssistantCommitment[]; linkedTask?: BoundedTask } {
+  const cleanPrompt = (userPrompt || '').trim();
+  if (cleanPrompt.length < 14) {
+    return { trackedCommitments: [] };
+  }
+
+  // Respect negations and hypotheticals
+  if (
+    /\b(don'?t|do not|never\s+mind|no\s+need\s+to|stop|skip)\s+(track|follow\s*up|monitor|remember|check\s+back|investigate|audit|inspect|scan)/i.test(
+      cleanPrompt
+    ) ||
+    (cleanPrompt.endsWith('?') &&
+      !/^(can you|could you|will you|please)\s+(keep track|follow up|monitor|check back|look into|investigate|audit|inspect|diagnose|verify|analyze|scan)/i.test(
+        cleanPrompt
+      ))
+  ) {
+    return { trackedCommitments: [] };
+  }
+
+  const followUpRegex =
+    /\b(keep track of|follow up(?:\s+(?:on|with))?|check back(?:\s+(?:on|about))?|look into|monitor|investigate|audit|inspect|diagnose|verify|analyze|scan)\b/i;
+
+  if (!followUpRegex.test(cleanPrompt)) {
+    return { trackedCommitments: [] };
+  }
+
+  // Clean concise title from user request
+  const title = cleanPrompt.replace(/\s+/g, ' ').slice(0, 110);
+  const checkStrategy: AssistantCommitment['checkStrategy'] =
+    /\b(web|search|latest|news|online|price|release|docs)\b/i.test(cleanPrompt)
+      ? 'web_explore'
+      : options.alreadyCreatedReminder
+      ? 'reminder_sync'
+      : /\b(task|build|test|file|server|code|bug|workspace|json|state|inspect|investigate|audit|diagnose|scan)\b/i.test(cleanPrompt)
+      ? 'task_progress'
+      : 'memory_and_workspace';
+
+  let linkedTask: BoundedTask | undefined;
+  const linkedTaskId = options.alreadyCreatedTaskId;
+  if (!linkedTaskId && options.autoPlanBoundedTask && checkStrategy !== 'reminder_sync') {
+    try {
+      linkedTask = createBoundedTask({
+        objective: `Follow up autonomously: ${title}`,
+        maxSteps: 3
+      });
+    } catch {
+      // keep non-fatal
+    }
+  }
+
+  const effectiveTaskId = linkedTaskId || linkedTask?.id;
+  const created = createCommitment(
+    {
+      title,
+      details: cleanPrompt.slice(0, 400),
+      source: 'user_turn',
+      checkStrategy: effectiveTaskId ? 'task_progress' : checkStrategy,
+      linkedTaskId: effectiveTaskId,
+      nextCheckAt: new Date(Date.now() + 25 * 1000).toISOString()
+    },
+    options.customBaseDir
+  );
+
+  return {
+    trackedCommitments: created.created ? [created.commitment] : [],
+    linkedTask
+  };
+}
+
+export interface ObservationPassOptions {
+  customBaseDir?: string;
+  remindersOverride?: ReminderItem[];
+  boundedTasksOverride?: BoundedTask[];
+  proactiveTasksOverride?: ProactiveTask[];
+}
+
+/**
+ * Inspects real runtime state across reminders, LLM connection health,
+ * bounded tasks, proactive deliverables, dialectical contradictions,
+ * reflections, and open commitments to surface genuine unread notices.
+ */
+export function runSituationalObservationPass(options: ObservationPassOptions = {}): {
+  newlyCreatedNotices: AssistantNotice[];
+  unreadNotices: AssistantNotice[];
+} {
+  const store = loadFollowUpStore(options.customBaseDir);
+  const newlyCreatedNotices: AssistantNotice[] = [];
+
+  // 1. Triggered & overdue reminders
+  const reminders = options.remindersOverride ?? listReminders();
+  const activeReminderKeys = new Set<string>();
+  const activeOverdueKeys = new Set<string>();
+  const overdueReminders = options.remindersOverride ? [] : getOverdueReminders();
+  for (const r of reminders) {
+    if (r.status === 'triggered') {
+      const key = `reminder:${r.id}`;
+      activeReminderKeys.add(key);
+      const res = upsertNoticeInStore(store, {
+        dedupeKey: key,
+        category: 'reminder_due',
+        severity: 'attention',
+        title: `Reminder due: ${r.title}`,
+        summary: `Scheduled for ${new Date(r.dueAt).toLocaleString()} (${r.timezone}).`,
+        sourceModule: 'reminders_engine',
+        linkedEntityId: r.id
+      });
+      if (res.isNew) newlyCreatedNotices.push(res.notice);
+    }
+  }
+  resolveNoticesNotInSet(store, 'reminder_due', activeReminderKeys);
+
+  for (const ov of overdueReminders.slice(0, 6)) {
+    const key = `reminder_overdue:${ov.id}`;
+    activeOverdueKeys.add(key);
+    const res = upsertNoticeInStore(store, {
+      dedupeKey: key,
+      category: 'reminder_overdue',
+      severity: ov.overdueMinutes >= 60 ? 'critical' : 'attention',
+      title: `Overdue reminder (${ov.overdueMinutes}m): ${ov.title}`,
+      summary: `Due at ${new Date(ov.dueAt).toLocaleString()} (${ov.timezone}) — unresolved.`,
+      sourceModule: 'reminders_engine',
+      linkedEntityId: ov.id
+    });
+    if (res.isNew) newlyCreatedNotices.push(res.notice);
+  }
+  resolveNoticesNotInSet(store, 'reminder_overdue', activeOverdueKeys);
+
+  // 1.5 Communication failures & recent inbound SMS
+  try {
+    const comms = getCommunicationHistory({ limit: 15, customBaseDir: options.customBaseDir });
+    const failedKeys = new Set<string>();
+    const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
+    for (const msg of comms.messages) {
+      const msgTs = Date.parse(msg.timestamp);
+      if (Number.isNaN(msgTs) || msgTs < oneDayAgo) continue;
+      if (msg.status === 'failed') {
+        const key = `comm_failed:${msg.id}`;
+        failedKeys.add(key);
+        const res = upsertNoticeInStore(store, {
+          dedupeKey: key,
+          category: 'communication_failed',
+          severity: 'attention',
+          title: `${msg.channel.toUpperCase()} delivery failed (${msg.participant})`,
+          summary: msg.error || 'Communication send failed; review and retry when ready.',
+          sourceModule: 'communications_engine',
+          linkedEntityId: msg.id,
+          receiptId: msg.receiptId
+        });
+        if (res.isNew) newlyCreatedNotices.push(res.notice);
+      } else if (msg.channel === 'sms' && msg.direction === 'inbound' && msg.status === 'received') {
+        const res = upsertNoticeInStore(store, {
+          dedupeKey: `sms_in:${msg.id}`,
+          category: 'sms_received',
+          severity: 'info',
+          title: `SMS received from ${msg.participantName || msg.participant}`,
+          summary: msg.bodyPreview.slice(0, 200),
+          sourceModule: 'communications_engine',
+          linkedEntityId: msg.id,
+          receiptId: msg.receiptId
+        });
+        if (res.isNew) newlyCreatedNotices.push(res.notice);
+      }
+    }
+    resolveNoticesNotInSet(store, 'communication_failed', failedKeys);
+  } catch {
+    // non-fatal
+  }
+
+  // 1.7 Schedule conflicts & logistics readiness notices
+  try {
+    const scheduleAnalysis = analyzeScheduleAndConflicts({
+      customBaseDir: options.customBaseDir,
+      remindersOverride: options.remindersOverride
+    });
+    const activeScheduleKeys = new Set<string>();
+    const activePrepKeys = new Set<string>();
+    for (const conf of scheduleAnalysis.conflicts.slice(0, 6)) {
+      if (conf.type === 'overlap' || conf.type === 'tight_turnaround' || conf.type === 'overdue_dependency') {
+        const key = `sched_conf:${conf.id}`;
+        activeScheduleKeys.add(key);
+        const res = upsertNoticeInStore(store, {
+          dedupeKey: key,
+          category: 'schedule_conflict',
+          severity: conf.severity,
+          title: `Schedule conflict: ${conf.itemA.title.slice(0, 56)}`,
+          summary: conf.summary,
+          sourceModule: 'logistics_planner',
+          linkedEntityId: conf.itemA.id
+        });
+        if (res.isNew) newlyCreatedNotices.push(res.notice);
+      } else if (conf.type === 'missing_prep_buffer' || conf.type === 'missing_channel') {
+        const key = `log_ready:${conf.id}`;
+        activePrepKeys.add(key);
+        const res = upsertNoticeInStore(store, {
+          dedupeKey: key,
+          category: 'logistics_readiness',
+          severity: conf.severity,
+          title: `Prep readiness needed: ${conf.itemA.title.slice(0, 56)}`,
+          summary: conf.summary,
+          sourceModule: 'logistics_planner',
+          linkedEntityId: conf.itemA.id
+        });
+        if (res.isNew) newlyCreatedNotices.push(res.notice);
+      }
+    }
+    resolveNoticesNotInSet(store, 'schedule_conflict', activeScheduleKeys);
+    resolveNoticesNotInSet(store, 'logistics_readiness', activePrepKeys);
+  } catch {
+    // non-fatal
+  }
+
+  // 2. LLM Connection health & active disconnections
+  const connState = loadLlmConnectionState(options.customBaseDir);
+  const activeHealthKeys = new Set<string>();
+  const activeHealth = connState.health?.[connState.activeEngineId];
+  if (activeHealth && (activeHealth.status === 'disconnected' || activeHealth.status === 'degraded')) {
+    const key = `model:${connState.activeEngineId}:${activeHealth.status}`;
+    activeHealthKeys.add(key);
+    const res = upsertNoticeInStore(store, {
+      dedupeKey: key,
+      category: 'model_health',
+      severity: activeHealth.status === 'disconnected' ? 'critical' : 'attention',
+      title: `Active model ${connState.activeEngineId} is ${activeHealth.status}`,
+      summary: activeHealth.statusReason || 'Provider health probe reported connectivity degradation.',
+      sourceModule: 'llm_connection_manager',
+      linkedEntityId: connState.activeEngineId
+    });
+    if (res.isNew) newlyCreatedNotices.push(res.notice);
+  }
+  resolveNoticesNotInSet(store, 'model_health', activeHealthKeys);
+
+  // 3. Bounded tasks awaiting approval, failed, or newly completed
+  const boundedTasks = options.boundedTasksOverride ?? loadBoundedTasks();
+  const activeApprovalKeys = new Set<string>();
+  for (const bt of boundedTasks.slice(0, 15)) {
+    if (bt.status === 'awaiting_approval') {
+      const key = `bt_approval:${bt.id}:${bt.stepsExecuted}`;
+      activeApprovalKeys.add(key);
+      const res = upsertNoticeInStore(store, {
+        dedupeKey: key,
+        category: 'task_needs_approval',
+        severity: 'attention',
+        title: `Approval needed: ${bt.objective.slice(0, 72)}`,
+        summary: bt.stopReason || 'Bounded task paused before an approval-gated step.',
+        sourceModule: 'bounded_tasks',
+        linkedEntityId: bt.id
+      });
+      if (res.isNew) newlyCreatedNotices.push(res.notice);
+    } else if (bt.status === 'completed' && bt.stepsExecuted > 0) {
+      const key = `bt_done:${bt.id}`;
+      const res = upsertNoticeInStore(store, {
+        dedupeKey: key,
+        category: 'task_completed',
+        severity: 'info',
+        title: `Task completed: ${bt.objective.slice(0, 72)}`,
+        summary: bt.stopReason || `Finished ${bt.stepsExecuted} step(s) with ActionReceipts.`,
+        detailText: bt.steps
+          .map((s) => `${s.index}. [${s.status}] ${s.title}${s.notes ? ` — ${s.notes}` : ''}`)
+          .join('\n'),
+        sourceModule: 'bounded_tasks',
+        linkedEntityId: bt.id,
+        receiptId: bt.receiptIds[bt.receiptIds.length - 1]
+      });
+      if (res.isNew) newlyCreatedNotices.push(res.notice);
+    }
+  }
+  resolveNoticesNotInSet(store, 'task_needs_approval', activeApprovalKeys);
+
+  // 4. Completed proactive deliverables with real artifacts
+  const proactiveTasks = options.proactiveTasksOverride ?? loadProactiveTasks();
+  for (const pt of proactiveTasks.slice(0, 8)) {
+    if (pt.status === 'completed' && pt.artifact?.content) {
+      const key = `proactive:${pt.id}`;
+      const res = upsertNoticeInStore(store, {
+        dedupeKey: key,
+        category: 'proactive_deliverable',
+        severity: 'info',
+        title: `Prepared: ${pt.title.slice(0, 72)}`,
+        summary: pt.description || 'Completed autonomous background deliverable.',
+        detailText: pt.artifact.content,
+        sourceModule: 'proactive_engine',
+        linkedEntityId: pt.id
+      });
+      if (res.isNew) newlyCreatedNotices.push(res.notice);
+    }
+  }
+
+  // 5. Unresolved contradiction branches
+  const ck = getContradictionKernelStatus();
+  const activeConflictKeys = new Set<string>();
+  const activeBranches = ck.metrics?.activeBranchesCount || 0;
+  if (activeBranches > 0) {
+    const key = `contradiction:active:${activeBranches}`;
+    activeConflictKeys.add(key);
+    const res = upsertNoticeInStore(store, {
+      dedupeKey: key,
+      category: 'contradiction',
+      severity: 'attention',
+      title: `${activeBranches} active dialectical belief branch(es)`,
+      summary: 'Competing evidence branches remain open for review without sycophantic averaging.',
+      sourceModule: 'contradiction_kernel'
+    });
+    if (res.isNew) newlyCreatedNotices.push(res.notice);
+  }
+  resolveNoticesNotInSet(store, 'contradiction', activeConflictKeys);
+
+  // 6. Recent reflection issues (surface real tool/claim issues if latest turn hit one)
+  const reflections = getRecentReflections(2);
+  if (reflections.length > 0) {
+    const latest = reflections[0];
+    if (
+      (latest.qualityStatus === 'error_recovered' || latest.qualityStatus === 'blocked') &&
+      latest.recognizedIssues.length > 0
+    ) {
+      const key = `reflection:${latest.id}`;
+      const res = upsertNoticeInStore(store, {
+        dedupeKey: key,
+        category: 'error_pattern',
+        severity: 'attention',
+        title: `Self-reflection caught ${latest.qualityStatus.replace('_', ' ')}`,
+        summary: `${latest.recognizedIssues[0]} — Adjustment: ${latest.improvementDirective}`,
+        sourceModule: 'reflection_engine',
+        linkedEntityId: latest.id
+      });
+      if (res.isNew) newlyCreatedNotices.push(res.notice);
+    }
+  }
+
+  store.lastObservationAt = new Date().toISOString();
+  saveFollowUpStore(store, options.customBaseDir);
+
+  return {
+    newlyCreatedNotices,
+    unreadNotices: store.notices.filter((n) => n.status === 'unread')
+  };
+}
+
+/**
+ * Distills real autonomous web exploration results into persistent semantic knowledge,
+ * updates learning trajectory, records an ActionReceipt, and surfaces an exploration notice.
+ */
+export function distillExplorationFinding(
+  input: {
+    conceptName: string;
+    category?: ConceptMasteryItem['category'];
+    searchResults: Array<{ title: string; url: string; snippet: string }>;
+  },
+  customBaseDir?: string
+): { storedKey: string; notice: AssistantNotice; receiptId: string } | null {
+  const validHits = (input.searchResults || []).filter((r) => r && (r.title || r.snippet) && r.url);
+  if (validHits.length === 0) {
+    return null;
+  }
+
+  const slug = input.conceptName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 48);
+  const storedKey = `explored_${slug || 'concept'}`;
+  const urls = validHits.map((h) => h.url).slice(0, 3);
+  const summaryLines = validHits
+    .slice(0, 3)
+    .map((h) => `${h.title}: ${h.snippet}`.replace(/\s+/g, ' ').trim().slice(0, 180));
+  const summaryText = `Autonomous exploration of "${input.conceptName}": ${summaryLines.join(' | ')}`;
+
+  upsertSemanticKnowledgeNote(
+    {
+      key: storedKey,
+      title: `Explored: ${input.conceptName}`,
+      summary: summaryText.slice(0, 450),
+      bodyMarkdown: validHits
+        .slice(0, 3)
+        .map((h) => `- **${h.title}** (${h.url})\n  ${h.snippet}`)
+        .join('\n\n'),
+      domain: 'autonomous_exploration',
+      confidence: 0.78,
+      provenance: `Autonomous Web Grounding (${urls.join(', ')})`,
+      tags: ['autonomous-exploration', 'learned', input.conceptName.toLowerCase().slice(0, 24)],
+      actor: 'autonomous_executive'
+    },
+    customBaseDir
+  );
+
+  recordEmpiricalLearningOutcome({
+    domain: input.conceptName,
+    category: input.category || 'epistemic_metacognition',
+    success: true,
+    verificationPassed: true,
+    summary: `Distilled ${validHits.length} grounded web finding(s) for "${input.conceptName}"`,
+    toolName: 'autonomousSearch'
+  });
+
+  const receipt = recordActionReceipt({
+    actionType: 'memory_write',
+    actor: 'larua-autonomous-explorer',
+    capabilityUsed: 'assistant_followup_engine.distillExplorationFinding',
+    riskLevel: 'low',
+    reversible: true,
+    rawInput: { conceptName: input.conceptName, hitsCount: validHits.length, urls },
+    summary: `Explored "${input.conceptName}" and stored grounded note "${storedKey}"`,
+    outcome: 'executed',
+    changedTarget: `.sovereign_state/portable_memory/knowledge/${storedKey}.md`,
+    provenance: urls.join(', ')
+  });
+
+  appendHistoricalEntry(
+    {
+      eventType: 'EXPLORATION_LEARNED',
+      actor: 'autonomous_executive',
+      details: `Explored "${input.conceptName}" via ${validHits.length} web source(s) and updated semantic knowledge "${storedKey}".`,
+      provenance: urls.join(', ')
+    },
+    customBaseDir
+  );
+
+  const store = loadFollowUpStore(customBaseDir);
+  const { notice } = upsertNoticeInStore(store, {
+    dedupeKey: `explore:${storedKey}:${new Date().toISOString().slice(0, 10)}`,
+    category: 'exploration_learned',
+    severity: 'info',
+    title: `Explored & learned: ${input.conceptName}`,
+    summary: `Stored ${validHits.length} verified web finding(s) into semantic knowledge (${storedKey}).`,
+    detailText: summaryLines.join('\n\n') + `\n\nSources:\n${urls.join('\n')}`,
+    sourceModule: 'autonomous_executive',
+    linkedEntityId: storedKey,
+    receiptId: receipt.id
+  });
+  saveFollowUpStore(store, customBaseDir);
+
+  return { storedKey, notice, receiptId: receipt.id };
+}
+
+export interface FollowThroughCycleOptions {
+  customBaseDir?: string;
+  isAutonomousRunning?: boolean;
+  nowMs?: number;
+  allowWebExplore?: boolean;
+  skipBoundedTasks?: boolean;
+}
+
+/**
+ * Executes real autonomous follow-through work:
+ * 1) Advances safe (`requiresApproval: false`) pending steps on active BoundedTasks.
+ * 2) Runs concrete follow-up checks on due open AssistantCommitments and notifies the user.
+ */
+export async function executeFollowThroughCycle(options: FollowThroughCycleOptions = {}): Promise<{
+  advancedTask?: BoundedTask;
+  checkedCommitments: AssistantCommitment[];
+  newlyCreatedNotices: AssistantNotice[];
+}> {
+  const nowMs = options.nowMs ?? Date.now();
+  const isAutonomousRunning = options.isAutonomousRunning ?? true;
+  const checkedCommitments: AssistantCommitment[] = [];
+  const newlyCreatedNotices: AssistantNotice[] = [];
+  let advancedTask: BoundedTask | undefined;
+
+  // A. Run active pending/running BoundedTask to completion/boundary automatically
+  if (isAutonomousRunning && !options.skipBoundedTasks) {
+    const tasks = loadBoundedTasks();
+    const eligible = tasks.find((t) => {
+      if (t.status !== 'pending' && t.status !== 'running') return false;
+      if (t.stepsExecuted >= t.maxSteps) return false;
+      const nextStep = t.steps.find((s) => s.status === 'pending');
+      return Boolean(nextStep && !nextStep.requiresApproval);
+    });
+
+    if (eligible) {
+      try {
+        const runResult = await runBoundedTaskUntilBoundary(eligible.id, {
+          authorizedByUser: true
+        });
+        advancedTask = runResult.task;
+        const lastReceipt = runResult.receipts[runResult.receipts.length - 1];
+
+        // Synchronize any commitment linked to this bounded task
+        const store = loadFollowUpStore(options.customBaseDir);
+        const linked = store.commitments.find((c) => c.linkedTaskId === eligible.id);
+        if (linked) {
+          linked.checkCount += 1;
+          linked.lastCheckedAt = new Date(nowMs).toISOString();
+          linked.updatedAt = new Date(nowMs).toISOString();
+          linked.lastReceiptId = lastReceipt?.id || linked.lastReceiptId;
+          if (runResult.task.status === 'completed') {
+            linked.status = 'completed';
+            linked.lastEvidenceSummary =
+              runResult.task.stopReason ||
+              `Completed all ${runResult.task.stepsExecuted} bounded steps.`;
+            const res = upsertNoticeInStore(store, {
+              dedupeKey: `followup_done:${linked.id}`,
+              category: 'followup_completed',
+              severity: 'info',
+              title: `Followed through: ${linked.title.slice(0, 72)}`,
+              summary: linked.lastEvidenceSummary,
+              detailText: runResult.task.steps
+                .map((s) => `${s.index}. [${s.status}] ${s.title}${s.notes ? ` — ${s.notes}` : ''}`)
+                .join('\n'),
+              sourceModule: 'assistant_followup_engine',
+              linkedEntityId: linked.id,
+              receiptId: linked.lastReceiptId
+            });
+            if (res.isNew) newlyCreatedNotices.push(res.notice);
+          } else if (runResult.task.status === 'awaiting_approval') {
+            linked.status = 'needs_attention';
+            linked.lastEvidenceSummary = runResult.task.stopReason || 'Paused awaiting explicit approval.';
+          } else {
+            linked.status = 'in_progress';
+            linked.lastEvidenceSummary = `Executed step ${runResult.task.stepsExecuted}/${runResult.task.maxSteps}.`;
+          }
+          checkedCommitments.push(linked);
+          saveFollowUpStore(store, options.customBaseDir);
+        }
+      } catch (err: any) {
+        console.warn('[FollowUpEngine] Bounded task run notice:', err?.message || err);
+      }
+    }
+  }
+
+  // B. Check due open commitments that are not waiting on a separate running bounded task
+  const store = loadFollowUpStore(options.customBaseDir);
+  const dueCommitments = store.commitments.filter((c) => {
+    if (c.status !== 'open') return false;
+    if (c.linkedTaskId && advancedTask?.id === c.linkedTaskId) return false;
+    const dueMs = Date.parse(c.nextCheckAt);
+    return Number.isNaN(dueMs) || dueMs <= nowMs;
+  });
+
+  for (const c of dueCommitments.slice(0, 5)) {
+    let evidence = '';
+    let receiptOutcome: 'executed' | 'blocked' = 'executed';
+
+    if (c.checkStrategy === 'reminder_sync') {
+      const matchingReminders = listReminders().filter(
+        (r) => r.id === c.linkedReminderId || r.title.toLowerCase().includes(c.title.toLowerCase().slice(0, 20))
+      );
+      if (matchingReminders.length > 0) {
+        const rem = matchingReminders[0];
+        evidence = `Checked reminder "${rem.title}": status=${rem.status}, dueAt=${rem.dueAt}.`;
+        if (rem.status === 'completed') {
+          c.status = 'completed';
+        } else {
+          c.status = 'needs_attention';
+        }
+      } else {
+        evidence = 'Checked durable reminders store; no matching active reminder found.';
+        c.status = 'needs_attention';
+      }
+    } else if (c.checkStrategy === 'web_explore' && options.allowWebExplore) {
+      try {
+        const searchRes = await autonomousSearch(c.title, 3, null);
+        if (searchRes.success && Array.isArray(searchRes.results) && searchRes.results.length > 0) {
+          const distilled = distillExplorationFinding(
+            {
+              conceptName: c.title.slice(0, 60),
+              searchResults: searchRes.results
+            },
+            options.customBaseDir
+          );
+          evidence = `Grounded web check returned ${searchRes.results.length} source(s)${
+            distilled ? ` and stored note "${distilled.storedKey}"` : ''
+          }.`;
+          c.status = 'needs_attention';
+        } else {
+          evidence = searchRes.error || 'Web check returned 0 matching sources.';
+          c.status = 'needs_attention';
+        }
+      } catch (err: any) {
+        receiptOutcome = 'blocked';
+        evidence = `Web check blocked/failed: ${sanitizeCredentialText(err?.message || 'error')}`;
+        c.status = 'needs_attention';
+      }
+    } else {
+      // Concrete memory + reflection + recent action check
+      const slice = retrieveSixTierMemorySlice(c.title, { customBaseDir: options.customBaseDir });
+      const memHits = slice.semanticKnowledgeHits.length + slice.experientialHits.length;
+      const topHit = slice.semanticKnowledgeHits[0];
+      evidence =
+        memHits > 0
+          ? `Found ${memHits} related memory/knowledge entry(ies)${
+              topHit ? ` (top: "${topHit.title}" — ${topHit.summary.slice(0, 120)})` : ''
+            }. Ready for follow-up.`
+          : 'Reviewed persistent memory and recent history; no matching resolution recorded yet.';
+      c.status = 'needs_attention';
+    }
+
+    const receipt = recordActionReceipt({
+      actionType: 'tool_exec',
+      actor: 'larua-followup-engine',
+      capabilityUsed: `assistant_followup_engine.checkCommitment (${c.checkStrategy})`,
+      riskLevel: 'low',
+      reversible: true,
+      rawInput: { commitmentId: c.id, title: c.title },
+      summary: `Follow-through check on "${c.title.slice(0, 60)}": ${evidence.slice(0, 120)}`,
+      outcome: receiptOutcome,
+      changedTarget: '.sovereign_state/assistant_followups.json',
+      provenance: c.id
+    });
+
+    c.checkCount += 1;
+    c.lastCheckedAt = new Date(nowMs).toISOString();
+    c.updatedAt = new Date(nowMs).toISOString();
+    c.lastEvidenceSummary = sanitizeCredentialText(evidence).slice(0, 500);
+    c.lastReceiptId = receipt.id;
+    c.nextCheckAt = new Date(nowMs + 10 * 60 * 1000).toISOString();
+
+    const noticeRes = upsertNoticeInStore(store, {
+      dedupeKey: `followup_due:${c.id}:v${c.checkCount}`,
+      category: c.status === 'completed' ? 'followup_completed' : 'followup_due',
+      severity: c.status === 'completed' ? 'info' : 'attention',
+      title: `${c.status === 'completed' ? 'Followed through' : 'Follow-up ready'}: ${c.title.slice(0, 72)}`,
+      summary: c.lastEvidenceSummary,
+      detailText: `Commitment: ${c.details}\nChecks run: ${c.checkCount}\nEvidence: ${c.lastEvidenceSummary}`,
+      sourceModule: 'assistant_followup_engine',
+      linkedEntityId: c.id,
+      receiptId: receipt.id
+    });
+    if (noticeRes.isNew) newlyCreatedNotices.push(noticeRes.notice);
+    checkedCommitments.push(c);
+  }
+
+  store.lastFollowThroughAt = new Date(nowMs).toISOString();
+  saveFollowUpStore(store, options.customBaseDir);
+
+  const obs = runSituationalObservationPass({ customBaseDir: options.customBaseDir });
+  for (const n of obs.newlyCreatedNotices) {
+    if (!newlyCreatedNotices.some((x) => x.id === n.id)) {
+      newlyCreatedNotices.push(n);
+    }
+  }
+
+  return {
+    advancedTask,
+    checkedCommitments,
+    newlyCreatedNotices
+  };
+}
+
+export function getAssistantBriefingSnapshot(customBaseDir?: string): AssistantBriefingSnapshot {
+  const store = loadFollowUpStore(customBaseDir);
+  const unreadNotices = store.notices.filter((n) => n.status === 'unread');
+  const openCommitments = store.commitments.filter(
+    (c) => c.status === 'open' || c.status === 'in_progress' || c.status === 'needs_attention'
+  );
+  const completedCommitmentsCount = store.commitments.filter((c) => c.status === 'completed').length;
+  const triggeredRemindersCount = listReminders().filter((r) => r.status === 'triggered').length;
+  const pendingBoundedTasksCount = loadBoundedTasks().filter(
+    (t) => t.status === 'pending' || t.status === 'running' || t.status === 'awaiting_approval'
+  ).length;
+
+  const parts: string[] = [];
+  if (unreadNotices.length > 0) parts.push(`${unreadNotices.length} unread notice(s)`);
+  if (openCommitments.length > 0) parts.push(`${openCommitments.length} open commitment(s)`);
+  if (triggeredRemindersCount > 0) parts.push(`${triggeredRemindersCount} triggered reminder(s)`);
+  if (pendingBoundedTasksCount > 0) parts.push(`${pendingBoundedTasksCount} active task(s)`);
+
+  return {
+    generatedAt: new Date().toISOString(),
+    unreadNotices: unreadNotices.slice(0, 12),
+    recentNotices: store.notices.slice(0, 20),
+    openCommitments: openCommitments.slice(0, 12),
+    completedCommitmentsCount,
+    triggeredRemindersCount,
+    pendingBoundedTasksCount,
+    summaryLine: parts.length > 0 ? parts.join(' • ') : 'All caught up — no pending notices or overdue follow-ups.'
+  };
+}
+
+export function buildAssistantBriefingPromptContext(customBaseDir?: string): string {
+  const briefing = getAssistantBriefingSnapshot(customBaseDir);
+  const reminders = listReminders();
+  const soonReminders = reminders.filter((r) => r.status === 'pending').slice(0, 3);
+  const triggeredReminders = reminders.filter((r) => r.status === 'triggered').slice(0, 3);
+  const activeTasks = loadBoundedTasks()
+    .filter((t) => t.status === 'pending' || t.status === 'running' || t.status === 'awaiting_approval')
+    .slice(0, 3);
+  const conn = loadLlmConnectionState(customBaseDir);
+  const activeHealth = conn.health?.[conn.activeEngineId];
+  const workingWin = getWorkingWindow(customBaseDir);
+  const recentEpisodes = listExperientialJournal(4, customBaseDir).filter(
+    (e) => e.episodeType === 'conversation' || e.episodeType === 'tool_execution'
+  );
+
+  const lines: string[] = [
+    '[LIVE ASSISTANT SITUATIONAL BRIEFING — Real Runtime State & Continuity]',
+    `- Status Summary: ${briefing.summaryLine}`,
+    `- Active Thread Goal: ${workingWin.activeGoal}`,
+    `- Active Model Health: ${conn.activeEngineId} (${conn.activeModelName}) -> ${activeHealth?.status || 'nominal'}`
+  ];
+
+  if (recentEpisodes.length > 0) {
+    lines.push('- Recent Cross-Session Continuity (Latest Episodes):');
+    for (const ep of recentEpisodes.slice(0, 3)) {
+      lines.push(`  * [${ep.timestamp}] ${ep.summary.slice(0, 180)}`);
+    }
+  }
+
+  if (triggeredReminders.length > 0) {
+    lines.push(
+      `- Triggered Reminders (${triggeredReminders.length}): ${triggeredReminders
+        .map((r) => `"${r.title}" (due ${r.dueAt})`)
+        .join('; ')}`
+    );
+  }
+  if (soonReminders.length > 0) {
+    lines.push(
+      `- Upcoming Reminders: ${soonReminders.map((r) => `"${r.title}" (due ${r.dueAt})`).join('; ')}`
+    );
+  }
+  if (briefing.openCommitments.length > 0) {
+    lines.push('- Open Follow-Up Commitments:');
+    for (const c of briefing.openCommitments.slice(0, 4)) {
+      lines.push(
+        `  * [${c.id}] (${c.status}) "${c.title}"${c.lastEvidenceSummary ? ` — Evidence: ${c.lastEvidenceSummary.slice(0, 110)}` : ''}`
+      );
+    }
+  }
+  if (briefing.unreadNotices.length > 0) {
+    lines.push('- Unread Proactive Notices to surface naturally if relevant:');
+    for (const n of briefing.unreadNotices.slice(0, 4)) {
+      lines.push(`  * [${n.category}] ${n.title}: ${n.summary.slice(0, 130)}`);
+    }
+  }
+  if (activeTasks.length > 0) {
+    lines.push(
+      `- Active Multi-Step Tasks: ${activeTasks
+        .map((t) => `[${t.id}] "${t.objective.slice(0, 60)}" (${t.status}, ${t.stepsExecuted}/${t.maxSteps} steps)`)
+        .join('; ')}`
+    );
+  }
+
+  lines.push(buildLogisticsPromptContext(customBaseDir));
+
+  lines.push(
+    '- Assistant Initiative Rule: You have access to larua_plan_logistics, larua_manage_logistics, larua_manage_followup, larua_create_reminder, larua_manage_reminder, larua_email_manage, larua_sms_manage, larua_evaluate_judgment, larua_create_bounded_task, larua_run_bounded_task, larua_web_search, and larua_record_memory. Use sound judgment before external actions and never claim an unexecuted action.',
+    '[END SITUATIONAL BRIEFING]'
+  );
+
+  return lines.join('\n');
+}

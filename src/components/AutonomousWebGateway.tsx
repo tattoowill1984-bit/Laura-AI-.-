@@ -17,6 +17,7 @@ import {
   FileText
 } from 'lucide-react';
 import { InternetGatewayStatus, WebBrowseResult, WebSearchResultItem, WebAuditEntry } from '../types';
+import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 
 export function AutonomousWebGateway() {
   const [status, setStatus] = useState<InternetGatewayStatus | null>(null);
@@ -162,7 +163,7 @@ export function AutonomousWebGateway() {
     try {
       const res = await fetch('/api/web/service', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           endpoint: serviceEndpoint.trim(),
           method: serviceMethod

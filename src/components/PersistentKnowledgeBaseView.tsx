@@ -37,6 +37,7 @@ import {
   KnowledgeBaseSearchResult,
   KnowledgeBaseStats
 } from '../types';
+import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 
 interface PersistentKnowledgeBaseViewProps {
   onNavigateToAgenticLayers?: () => void;
@@ -51,6 +52,8 @@ export function PersistentKnowledgeBaseView({ onNavigateToAgenticLayers }: Persi
   const [isLoading, setIsLoading] = useState(false);
   const [isDistilling, setIsDistilling] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Add Item Modal State
   const [showAddModal, setShowAddModal] = useState(false);
@@ -156,41 +159,55 @@ export function PersistentKnowledgeBaseView({ onNavigateToAgenticLayers }: Persi
   };
 
   const handleDeleteItem = async (id: string) => {
-    if (!window.confirm('Delete this item from the persistent knowledge base?')) return;
+    setPendingDeleteId(null);
+    setActionError(null);
     try {
-      const res = await fetch(`/api/knowledge-base/item/${id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/knowledge-base/item/${id}`, {
+        method: 'DELETE',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         setItems(prev => prev.filter(i => i.id !== id));
         fetchOverview();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setActionError(err?.error || `Delete rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
-    } catch (err) {
-      console.error('Delete failed:', err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Delete failed');
     }
   };
 
   const handleTriggerDistillation = async () => {
     setIsDistilling(true);
+    setActionError(null);
     try {
-      await fetch('/api/knowledge-base/distill', {
+      const res = await fetch('/api/knowledge-base/distill', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           prompt: 'Autonomous Epistemic Memory Consolidation',
           responseText: 'Reconciled facts, concepts, and procedural skills into persistent storage.',
           actionsTaken: ['Audited knowledge base items', 'Verified authority rankings', 'Synchronized working memory scratchpad']
         })
       });
-      await fetchOverview();
-    } catch (err) {
-      console.error('Distillation trigger failed:', err);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setActionError(err?.error || `Distillation rejected (HTTP ${res.status}). Owner sign-in may be required.`);
+      } else {
+        await fetchOverview();
+      }
+    } catch (err: any) {
+      setActionError(err?.message || 'Distillation trigger failed');
     } finally {
       setIsDistilling(false);
     }
   };
 
   const handleRunAuthorityTest = async () => {
+    setActionError(null);
     try {
-      const mockItem: KnowledgeBaseItem = {
+      const evaluationCandidate: KnowledgeBaseItem = {
         id: 'test_eval_node',
         category: 'fact',
         key: 'test_item',
@@ -206,8 +223,8 @@ export function PersistentKnowledgeBaseView({ onNavigateToAgenticLayers }: Persi
 
       const res = await fetch('/api/knowledge-base/evaluate-authority', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ item: mockItem, actionContext: 'Execution of proposed operational change' })
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ item: evaluationCandidate, actionContext: 'Execution of proposed operational change' })
       });
 
       if (res.ok) {
@@ -215,9 +232,12 @@ export function PersistentKnowledgeBaseView({ onNavigateToAgenticLayers }: Persi
         if (data.success) {
           setTestEvalResult(data.evaluation);
         }
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setActionError(err?.error || `Authority evaluation failed (HTTP ${res.status}).`);
       }
-    } catch (err) {
-      console.error('Authority test failed:', err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Authority test failed');
     }
   };
 
@@ -226,10 +246,11 @@ export function PersistentKnowledgeBaseView({ onNavigateToAgenticLayers }: Persi
     if (!ingestText.trim()) return;
     setIsIngesting(true);
     setIngestResult(null);
+    setActionError(null);
     try {
       const res = await fetch('/api/knowledge-base/ingest-text', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           rawText: ingestText,
           sourceTitle: ingestTitle || 'Ingested Knowledge Document',
@@ -245,9 +266,12 @@ export function PersistentKnowledgeBaseView({ onNavigateToAgenticLayers }: Persi
           setIngestResult(data.result);
           fetchOverview();
         }
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setActionError(err?.error || `Document ingestion rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
-    } catch (err) {
-      console.error('Document ingestion failed:', err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Document ingestion failed');
     } finally {
       setIsIngesting(false);
     }
@@ -376,7 +400,7 @@ Never execute destructive database operations without verifiable backup confirma
 
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       });
 
@@ -392,9 +416,12 @@ Never execute destructive database operations without verifiable backup confirma
         setProcGoal('');
         setUserTrait('');
         fetchOverview();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setActionError(err?.error || `Save rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
-    } catch (err) {
-      console.error('Save failed:', err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Save failed');
     }
   };
 
@@ -497,6 +524,20 @@ Never execute destructive database operations without verifiable backup confirma
           </button>
         </div>
       </div>
+
+      {/* Action Error Banner */}
+      {actionError && (
+        <div className="p-3 bg-red-950/40 border border-red-500/40 rounded-xl flex items-center justify-between gap-2 text-xs text-red-200">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="px-2 py-0.5 rounded bg-red-500/20 hover:bg-red-500/30 text-[11px] cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* KPI Metrics Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
@@ -624,7 +665,7 @@ Never execute destructive database operations without verifiable backup confirma
               <span className="text-[11px] text-slate-400">Current high-priority goal, subtask checklist, and intermediate scratchpad variables</span>
             </div>
             <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-              Active Context: {workingMemory?.activeContextTokens || 1420} tokens
+              Active Context: {workingMemory?.activeContextTokens ?? 0} tokens
             </span>
           </div>
 
@@ -780,13 +821,33 @@ Never execute destructive database operations without verifiable backup confirma
                     >
                       {copiedId === item.id ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                     </button>
-                    <button
-                      onClick={() => handleDeleteItem(item.id)}
-                      className="p-1 hover:bg-red-500/20 rounded text-slate-400 hover:text-red-400 transition-colors cursor-pointer"
-                      title="Delete item"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {pendingDeleteId === item.id ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteItem(item.id)}
+                          className="px-2 py-0.5 bg-red-600 hover:bg-red-500 text-white rounded text-[10px] font-medium cursor-pointer"
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingDeleteId(null)}
+                          className="px-2 py-0.5 bg-white/10 hover:bg-white/20 text-slate-300 rounded text-[10px] font-medium cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setPendingDeleteId(item.id)}
+                        className="p-1 hover:bg-red-500/20 rounded text-slate-400 hover:text-red-400 transition-colors cursor-pointer"
+                        title="Delete item"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
 

@@ -47,14 +47,14 @@ function buildDefaultKnowledgeBaseSeed(): KnowledgeBaseItem[] {
       id: 'fact_identity_core',
       category: 'fact',
       key: 'identity_engine_profile',
-      statement: 'Larua AI is an autonomous cognitive agent powered by Gemini 3.8, operating with full executive sovereignty, live web search grounding, dialectical arbitration, and proactive task generation.',
+      statement: 'Larua AI is an autonomous cognitive agent powered by Gemini 4 Hydrogen, operating with full executive sovereignty, live web search grounding, dialectical arbitration, and proactive task generation.',
       subject: 'Larua AI',
       predicate: 'is powered by and operates with',
-      object: 'Gemini 3.8 and 6 core cognitive subsystems',
+      object: 'Gemini 4 Hydrogen and 6 core cognitive subsystems',
       confidence: 1.0,
       authorityLevel: 'LEVEL_4_AUTHORITATIVE_USER_MANDATE',
       verificationSource: 'System Core Identity Directive & Configuration',
-      tags: ['identity', 'architecture', 'gemini-3.8', 'sovereign'],
+      tags: ['identity', 'architecture', 'gemini-4-hydrogen', 'sovereign'],
       accessCount: 14,
       lastRecalledAt: now,
       createdAt: now,
@@ -547,14 +547,27 @@ export interface QueryKnowledgeBaseOptions {
   limit?: number;
 }
 
+const KB_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'that', 'this', 'with', 'from', 'have', 'were',
+  'will', 'would', 'there', 'their', 'what', 'when', 'which', 'about',
+  'into', 'then', 'also', 'some', 'could', 'other', 'than', 'only',
+  'how', 'why', 'who', 'where', 'actually', 'really', 'just', 'best',
+  'guess', 'think', 'know', 'does', 'did', 'can', 'should', 'you',
+  'your', 'yours', 'mine', 'ours', 'they', 'them', 'been', 'being',
+  'has', 'had', 'make', 'making', 'creating', 'maintaining', 'working',
+  'real', 'actual', 'okay', 'sure', 'please', 'tell', 'show', 'give',
+  'help', 'are', 'was', 'not', 'but', 'out', 'all', 'any'
+]);
+
 export function queryKnowledgeBase(options: QueryKnowledgeBaseOptions = {}): KnowledgeBaseSearchResult[] {
   const store = loadKnowledgeBase();
   const { query, category = 'all', tags, limit = 20 } = options;
 
   const searchTokens = (query || '')
     .toLowerCase()
+    .replace(/[^\w\s-]/g, ' ')
     .split(/\s+/)
-    .filter(t => t.length > 2);
+    .filter(t => t.length > 2 && !KB_STOP_WORDS.has(t));
 
   const results: KnowledgeBaseSearchResult[] = [];
 
@@ -590,7 +603,11 @@ export function queryKnowledgeBase(options: QueryKnowledgeBaseOptions = {}): Kno
     if (searchTokens.length > 0) {
       let hits = 0;
       for (const token of searchTokens) {
-        if (lowerText.includes(token)) {
+        const matched =
+          token.includes('_') || token.includes('-') || token.length >= 9
+            ? lowerText.includes(token)
+            : new RegExp(`(?:^|[^a-z0-9])${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9])`, 'i').test(lowerText);
+        if (matched) {
           hits += 1;
           matchedKeywords.push(token);
         }
@@ -816,24 +833,33 @@ export function distillInteractionIntoKnowledge(
   actionsTaken?: string[]
 ): void {
   if (!userPrompt) return;
-  const lower = userPrompt.toLowerCase().trim();
+  const trimmed = userPrompt.trim();
+  const lower = trimmed.toLowerCase();
+  const isQuestion =
+    trimmed.endsWith('?') ||
+    /^(what|who|where|when|why|how|do you|did you|can you|could you|would you|will you|are you|is )\b/i.test(lower);
 
-  // 1. Explicit Remember Mandates
-  const rememberMatch = userPrompt.match(/(?:remember(?:\s+that)?|keep in mind(?:\s+that)?|note(?:\s+that)?|don't forget(?:\s+that)?)\s*[:,\s]\s*(.+)/i);
+  // 1. Explicit Remember Mandates (never capture questions like "What do you remember about me?")
+  const rememberMatch = !isQuestion
+    ? trimmed.match(/(?:remember(?:\s+that)?|keep in mind(?:\s+that)?|note(?:\s+that)?|don't forget(?:\s+that)?)\s*[:,\s]\s*(.+)/i)
+    : null;
   if (rememberMatch && rememberMatch[1]) {
     const memoryStatement = rememberMatch[1].trim();
-    const slug = memoryStatement.slice(0, 30).toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/^_+|_+$/g, '');
-    setUserPreferenceMemory(`user_directive_${slug || 'directive'}`, memoryStatement);
+    if (memoryStatement.length >= 6 && !/^about me\??$/i.test(memoryStatement)) {
+      const slug = memoryStatement.slice(0, 30).toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/^_+|_+$/g, '');
+      setUserPreferenceMemory(`user_directive_${slug || 'directive'}`, memoryStatement);
+    }
     return;
   }
 
-  // 2. User Preferences
+  // 2. User Preferences (never capture questions)
   if (
-    lower.includes('my name is ') ||
-    lower.includes('i prefer ') ||
-    lower.includes('i am a ') ||
-    lower.includes('i work on ') ||
-    lower.includes('our stack is ')
+    !isQuestion &&
+    (lower.includes('my name is ') ||
+      lower.includes('i prefer ') ||
+      lower.includes('i am a ') ||
+      lower.includes('i work on ') ||
+      lower.includes('our stack is '))
   ) {
     const slug = lower.slice(0, 25).replace(/[^a-z0-9]/g, '_').replace(/^_+|_+$/g, '');
     setUserPreferenceMemory(`user_pref_${slug}`, userPrompt.trim().slice(0, 200));

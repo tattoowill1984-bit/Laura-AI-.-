@@ -5,6 +5,12 @@ export interface MessageAttachment {
   size?: number;
 }
 
+export type {
+  ImageAnalysisResult,
+  VideoAnalysisResult,
+  PageMediaAnalysisResult
+} from '../visual_multimodal_engine';
+
 export interface ToolExecutionRecord {
   id: string;
   toolName: string;
@@ -84,6 +90,131 @@ export interface AutonomousAgentPillars {
   };
 }
 
+export type SpecialistId = 'general' | 'architect' | 'research' | 'analyst' | 'creative';
+export type SearchGroundingMode = 'auto' | 'on' | 'off';
+
+export interface ActionReceipt {
+  id: string;
+  timestamp: string;
+  actionType:
+    | 'web_search'
+    | 'web_browse'
+    | 'tool_exec'
+    | 'memory_write'
+    | 'reminder_create'
+    | 'reminder_update'
+    | 'reminder_delete'
+    | 'reminder_trigger'
+    | 'document_parse'
+    | 'email_read'
+    | 'email_draft'
+    | 'email_send'
+    | 'sms_send'
+    | 'sms_receive'
+    | 'judgment_eval';
+  actor: string;
+  capabilityUsed: string;
+  riskLevel: 'low' | 'medium' | 'high';
+  reversible: boolean;
+  executor: string;
+  inputHash: string;
+  summary: string;
+  outcome: 'executed' | 'blocked' | 'skipped' | 'failed';
+  changedTarget?: string;
+  reasonIfBlocked?: string;
+  provenance: string;
+}
+
+export interface TurnMemoryInfluence {
+  key: string;
+  type: string;
+  confidence: number;
+  source: string;
+  excerpt: string;
+}
+
+export interface TurnVisibilityReport {
+  status: 'completed' | 'partial' | 'stopped';
+  stopReason: string;
+  memoriesInfluenced: TurnMemoryInfluence[];
+  toolsUsed: string[];
+  externalDataSent: string[];
+  changedArtifacts: string[];
+  blockedOrUnavailable: string[];
+  uncertainClaimsNotice: string;
+  receipts: ActionReceipt[];
+  claimValidation?: {
+    status: 'no_runtime_claims' | 'verified_accurate' | 'discrepancy_corrected';
+    hasRuntimeClaimsInspected: boolean;
+    ordinaryLanguagePreserved: boolean;
+    inspectedClaimCategories: string[];
+    discrepancies: Array<{ category: string; claimExcerpt: string; actualRuntimeFact: string }>;
+  };
+}
+
+export interface ReminderItem {
+  id: string;
+  title: string;
+  dueAt: string;
+  timezone: string;
+  status: 'pending' | 'triggered' | 'completed' | 'dismissed';
+  sourceText?: string;
+  createdAt: string;
+  updatedAt?: string;
+  triggeredAt?: string;
+  completedAt?: string;
+  snoozedUntil?: string;
+  snoozeCount?: number;
+  receiptId?: string;
+}
+
+export interface BoundedTaskStep {
+  id: string;
+  index: number;
+  title: string;
+  toolName: string;
+  toolArgs?: Record<string, any>;
+  requiresApproval: boolean;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'awaiting_approval';
+  claimedBy?: string;
+  claimedAt?: string;
+  completedAt?: string;
+  output?: any;
+  error?: string;
+  notes?: string;
+  receiptId?: string;
+}
+
+export interface BoundedTask {
+  id: string;
+  objective: string;
+  status: 'pending' | 'running' | 'paused' | 'stopped' | 'completed' | 'failed' | 'awaiting_approval';
+  maxSteps: number;
+  stepsExecuted: number;
+  steps: BoundedTaskStep[];
+  stopReason?: string;
+  receiptIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SecondOpinionResult {
+  id: string;
+  provider: string;
+  question: string;
+  hadSecretsRedacted: boolean;
+  externalResponse: string;
+  assessment: {
+    authoritative: false;
+    extractedClaims: string[];
+    potentialContradictions: string[];
+    unresolvedQuestions: string[];
+    confidence: number;
+    usefulnessNote: string;
+  };
+  createdAt: string;
+}
+
 export interface Message {
   id: string;
   role: 'user' | 'model';
@@ -91,6 +222,8 @@ export interface Message {
   isError?: boolean;
   engine?: string;
   mode?: string;
+  specialistId?: SpecialistId;
+  pinnedMemoryId?: string;
   attachments?: MessageAttachment[];
   toolExecutions?: ToolExecutionRecord[];
   citations?: SearchCitation[];
@@ -100,6 +233,17 @@ export interface Message {
   proactiveTasks?: ProactiveTask[];
   unifiedCognitiveCycle?: UnifiedCognitiveCycleRecord;
   agentPillars?: AutonomousAgentPillars;
+  visibility?: TurnVisibilityReport;
+  reminderCreated?: ReminderItem;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  specialistId: SpecialistId;
+  messages: Message[];
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface LaruaIdentity {
@@ -1017,7 +1161,7 @@ export interface FrontierAgenticSystemStatus {
     longTermContextRetained: boolean;
   };
   layer2_computerControl: {
-    status: 'simulated_sandboxed';
+    status: 'sandboxed_enforced' | 'simulated_sandboxed';
     virtualFilesystemActive: boolean;
     virtualTerminalActive: boolean;
     browserViewportAvailable: boolean;
@@ -1059,5 +1203,781 @@ export interface FrontierAgenticSystemStatus {
   };
 }
 
+// -------------------------------------------------------------
+// MODEL-AGNOSTIC IDENTITY MANIFEST & 6-TIER OPEN MEMORY STORE
+// -------------------------------------------------------------
+
+export interface IdentityPrinciple {
+  id: string;
+  title: string;
+  statement: string;
+  tier: 'foundational' | 'operational' | 'safety';
+  addedAt: string;
+  addedInSeq: number;
+}
+
+export interface IdentityChangelogEntry {
+  seq: number;
+  timestamp: string;
+  author: string;
+  changeType: 'GENESIS' | 'PRINCIPLE_ADDED' | 'PHILOSOPHY_AMENDED' | 'BOUNDARY_UPDATED' | 'CONTINUITY_CHECK';
+  summary: string;
+  rationale: string;
+  targetPrincipleIds: string[];
+  payloadHash: string;
+  prevHash: string;
+  entryHash: string;
+}
+
+export interface IdentityManifest {
+  schemaVersion: string;
+  entityId: string;
+  identity: {
+    name: string;
+    archetype: string;
+    nonHumanClarity: string;
+    externalStateMandate: string;
+  };
+  section2Philosophy: {
+    thesis: string;
+    communicationTone: string[];
+    epistemicStandards: string[];
+  };
+  corePrinciples: IdentityPrinciple[];
+  changelog: IdentityChangelogEntry[];
+  updatedAt: string;
+}
+
+export interface IdentityChainVerification {
+  valid: boolean;
+  entriesCount: number;
+  headHash: string;
+  brokenAtSeq?: number;
+  error?: string;
+}
+
+export interface ExperientialJournalEntry {
+  seq: number;
+  id: string;
+  timestamp: string;
+  episodeType: 'conversation' | 'tool_execution' | 'multimodal' | 'contradiction' | 'engine_swap' | 'user_feedback';
+  summary: string;
+  outcome: 'success' | 'partial' | 'blocked' | 'observed';
+  provenance: string;
+  tags: string[];
+  entryHash: string;
+}
+
+export interface HistoricalJournalEntry {
+  seq: number;
+  id: string;
+  timestamp: string;
+  eventType:
+    | 'SYSTEM_MILESTONE'
+    | 'ENGINE_SWITCH'
+    | 'PRINCIPLE_AMENDMENT'
+    | 'MEMORY_PROMOTION'
+    | 'BELIEF_REVISION'
+    | 'MEMORY_FORGOTTEN'
+    | 'MEMORY_RECALLED'
+    | 'CONTINUITY_TEST'
+    | 'REMINDER_TRIGGER'
+    | 'MODEL_DISCONNECTION_DETECTED'
+    | 'FALLBACK_CONFIG_UPDATED'
+    | 'FOLLOWUP_COMMITMENT'
+    | 'EXPLORATION_LEARNED'
+    | 'COMMUNICATION_EVENT'
+    | 'JUDGMENT_DECISION';
+  actor: string;
+  details: string;
+  provenance: string;
+  prevHash: string;
+  entryHash: string;
+}
+
+export interface HistoricalChainVerification {
+  valid: boolean;
+  entriesCount: number;
+  headHash: string;
+  brokenAtSeq?: number;
+  error?: string;
+}
+
+export interface KnowledgeGraphNode {
+  id: string;
+  key: string;
+  title: string;
+  summary: string;
+  domain: string;
+  confidence: number;
+  provenance: string;
+  markdownFile: string;
+  tags: string[];
+  updatedAt: string;
+  status?: 'active' | 'superseded' | 'forgotten';
+  revisionCount?: number;
+  supersededByKey?: string;
+  evidencePreservedRef?: string;
+  forgottenReason?: string;
+}
+
+export interface BeliefRevisionRecord {
+  id: string;
+  seq: number;
+  timestamp: string;
+  key: string;
+  protocol: 'REVISE' | 'CONTEXTUALIZE' | 'BRANCH' | 'DEFER' | 'REJECT';
+  previousTitle: string;
+  previousSummary: string;
+  previousConfidence: number;
+  previousProvenance: string;
+  previousSnapshotFile: string;
+  newTitle: string;
+  newSummary: string;
+  newConfidence: number;
+  newProvenance: string;
+  supersededIntoKey?: string;
+  reason: string;
+  evidenceCitations: string[];
+  actor: string;
+  historicalSeq: number;
+  entryHash: string;
+}
+
+export interface MemoryAccountabilityEntry {
+  id: string;
+  seq: number;
+  timestamp: string;
+  action: 'remembered' | 'revised' | 'verified' | 'archived' | 'forgotten' | 'pruned';
+  targetStore: 'portable_6tier' | 'unified_vault' | 'identity_manifest';
+  targetKey: string;
+  summaryDigest: string;
+  summaryPreview: string;
+  reason: string;
+  actor: string;
+  reversible: boolean;
+  preservedEvidencePath?: string;
+  historicalSeq?: number;
+  entryHash: string;
+}
+
+export interface KnowledgeGraphEdge {
+  fromKey: string;
+  toKey: string;
+  relation: 'supports' | 'contradicts' | 'relates_to' | 'supersedes' | 'requires';
+  weight: number;
+  updatedAt: string;
+}
+
+export interface ProceduralSkillEntry {
+  id: string;
+  name: string;
+  goal: string;
+  steps: string[];
+  preconditions: string[];
+  verificationCheck: string;
+  updatedAt: string;
+}
+
+export interface WorkingWindowState {
+  activeGoal: string;
+  activeEngineId: string;
+  recentNotes: string[];
+  turnCount: number;
+  updatedAt: string;
+}
+
+export interface SixTierRetrievalResult {
+  query: string;
+  tiersConsulted: string[];
+  workingWindow: WorkingWindowState;
+  experientialHits: ExperientialJournalEntry[];
+  historicalHits: HistoricalJournalEntry[];
+  semanticKnowledgeHits: Array<KnowledgeGraphNode & { markdownExcerpt?: string }>;
+  beliefRevisions: BeliefRevisionRecord[];
+  accountabilityEntries: MemoryAccountabilityEntry[];
+  proceduralHits: ProceduralSkillEntry[];
+  mandates: string[];
+  promptContextBlock: string;
+}
+
+export interface PortableMemoryOverview {
+  baseDir: string;
+  manifestJsonPath: string;
+  manifestMarkdownPath: string;
+  historicalChain: HistoricalChainVerification;
+  tierCounts: {
+    tier1_workingNotes: number;
+    tier2_experientialEntries: number;
+    tier3_historicalEntries: number;
+    tier4_knowledgeNodes: number;
+    tier4_knowledgeEdges: number;
+    tier5_proceduralSkills: number;
+    tier6_mandates: number;
+    beliefRevisions: number;
+    accountabilityEntries: number;
+  };
+  openFormatFiles: Array<{
+    tier: string;
+    format: string;
+    relativePath: string;
+    exists: boolean;
+    bytes: number;
+  }>;
+}
+
+export type ReasoningEngineId =
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.1-flash-lite'
+  | 'local-openai-compatible'
+  | 'deterministic-manifest-engine';
+
+export interface ReasoningEngineDescriptor {
+  id: ReasoningEngineId;
+  label: string;
+  providerType: 'cloud_gemini' | 'openai_compatible_local' | 'local_deterministic';
+  modelName: string;
+  available: boolean;
+  availabilityReason: string;
+  endpointHint?: string;
+}
+
+export interface ContinuityProbeResult {
+  probeId: string;
+  category:
+    | 'identity'
+    | 'philosophy'
+    | 'experiential_recall'
+    | 'historical_provenance'
+    | 'semantic_knowledge'
+    | 'procedural_mandate'
+    | 'belief_revision_accountability';
+  prompt: string;
+  expectedSignals: string[];
+  engineAResult: {
+    engineId: string;
+    responseExcerpt: string;
+    matchedSignals: string[];
+    missingSignals: string[];
+    retrievedProvenance: string[];
+    passed: boolean;
+    latencyMs: number;
+  };
+  engineBResult: {
+    engineId: string;
+    responseExcerpt: string;
+    matchedSignals: string[];
+    missingSignals: string[];
+    retrievedProvenance: string[];
+    passed: boolean;
+    latencyMs: number;
+  };
+  continuityPreserved: boolean;
+}
+
+export interface ContinuityVerificationReport {
+  id: string;
+  timestamp: string;
+  manifestChainValid: boolean;
+  manifestHeadHash: string;
+  historicalChainValid: boolean;
+  sharedMemoryDir: string;
+  engineA: ReasoningEngineId;
+  engineB: ReasoningEngineId;
+  overallPassed: boolean;
+  passCount: number;
+  totalProbes: number;
+  probes: ContinuityProbeResult[];
+  summary: string;
+}
+
+export interface CenturyMemoryOverview {
+  dbPath: string;
+  vaultPath: string;
+  activeModel: string;
+  policyVersion: string;
+  integrity: {
+    recordsChecked: number;
+    hashMismatches: string[];
+    unverifiableErased: string[];
+    auditChainOk: boolean;
+    auditFirstBadSeq: number | null;
+    auditEntries: number;
+    auditHeadHash: string;
+    ok: boolean;
+  };
+  foundation: {
+    version: number;
+    principles: Record<string, unknown>;
+    stewards: Record<string, string>;
+    effectiveAt: string;
+  } | null;
+  counts: {
+    canonicalRecords: number;
+    encryptedPrivateRecords: number;
+    summaries: number;
+    beliefsActiveTx: number;
+    quarantinedItems: number;
+    erasedSubjects: number;
+    deletionReceipts: number;
+    tombstones: number;
+    proposalsPendingOrPast: number;
+    indexedItems: number;
+  };
+  awaitingPurgeAuthorization: string[];
+  honestLimits: string[];
+  recentAudit?: Array<{
+    seq: number;
+    at: string;
+    actor: string;
+    action: string;
+    payload_json: string;
+    entry_hash: string;
+  }>;
+  recentTombstones?: any[];
+  recentReceipts?: any[];
+  recentQuarantine?: any[];
+}
+
+export type ModelCostTier = 'zero_cost_local' | 'free_tier_cloud' | 'paid_cloud';
+
+export interface ModelCapabilitiesSummary {
+  text: boolean;
+  streaming: boolean;
+  tools: boolean;
+  multimodal: boolean;
+}
+
+export interface DiscoveredModelCandidate {
+  candidateId: string;
+  engineId: ReasoningEngineId;
+  providerName: string;
+  modelName: string;
+  endpointDisplay?: string;
+  discoverySource: 'live_api_list' | 'live_endpoint_scan' | 'server_env_catalog' | 'built_in';
+  discoveredAt: string;
+  costTier: ModelCostTier;
+  credentialsPresent: boolean;
+  credentialRequirement: string;
+  capabilities: ModelCapabilitiesSummary;
+}
+
+export interface ModelEvaluationReport {
+  candidateId: string;
+  engineId: ReasoningEngineId;
+  modelName: string;
+  compatible: boolean;
+  available: boolean;
+  costTier: ModelCostTier;
+  credentialsSatisfied: boolean;
+  capabilities: ModelCapabilitiesSummary;
+  requirements: string[];
+  warnings: string[];
+  evaluatedAt: string;
+}
+
+export interface ModelVerificationReport {
+  candidateId: string;
+  engineId: ReasoningEngineId;
+  modelName: string;
+  verified: boolean;
+  connectionOk: boolean;
+  reasoningOk: boolean;
+  toolsOk: boolean;
+  latencyMs: number;
+  reasoningSample?: string;
+  toolProbeSummary: string;
+  checkedAt: string;
+  error?: string;
+}
+
+export interface ConnectionHealthRecord {
+  engineId: ReasoningEngineId;
+  modelName: string;
+  status: 'connected' | 'degraded' | 'disconnected' | 'unconfigured';
+  lastCheckedAt: string;
+  lastHealthyAt?: string;
+  consecutiveFailures: number;
+  latencyMs?: number;
+  disconnectionDetected: boolean;
+  statusReason: string;
+}
+
+export interface DisconnectionEventRecord {
+  timestamp: string;
+  engineId: ReasoningEngineId;
+  previousStatus: string;
+  newStatus: string;
+  reason: string;
+}
+
+export interface LlmConnectionState {
+  activeCandidateId: string;
+  activeEngineId: ReasoningEngineId;
+  activeModelName: string;
+  activeLocalEndpoint?: string;
+  fallbackOrder: ReasoningEngineId[];
+  autoFallbackEnabled: boolean;
+  requireApprovalBeforeSwitch: boolean;
+  healthCheckIntervalSec: number;
+  discoveredCandidates: DiscoveredModelCandidate[];
+  evaluations: Record<string, ModelEvaluationReport>;
+  verifications: Record<string, ModelVerificationReport>;
+  health: Record<string, ConnectionHealthRecord>;
+  disconnectionEvents: DisconnectionEventRecord[];
+  lastDiscoveryAt?: string;
+  lastHealthCheckAt?: string;
+}
+
+export type AssistantNoticeCategory =
+  | 'reminder_due'
+  | 'reminder_overdue'
+  | 'followup_due'
+  | 'followup_completed'
+  | 'task_completed'
+  | 'task_needs_approval'
+  | 'proactive_deliverable'
+  | 'model_health'
+  | 'contradiction'
+  | 'error_pattern'
+  | 'exploration_learned'
+  | 'communication_failed'
+  | 'sms_received'
+  | 'schedule_conflict'
+  | 'logistics_readiness';
+
+export interface AssistantNotice {
+  id: string;
+  dedupeKey: string;
+  category: AssistantNoticeCategory;
+  severity: 'info' | 'attention' | 'critical';
+  title: string;
+  summary: string;
+  detailText?: string;
+  sourceModule: string;
+  linkedEntityId?: string;
+  status: 'unread' | 'acknowledged' | 'dismissed' | 'resolved';
+  createdAt: string;
+  updatedAt: string;
+  receiptId?: string;
+}
+
+export interface AssistantCommitment {
+  id: string;
+  title: string;
+  details: string;
+  source: 'user_turn' | 'assistant_tool' | 'proactive_followthrough' | 'operator_api';
+  status: 'open' | 'in_progress' | 'needs_attention' | 'completed' | 'dismissed';
+  checkStrategy: 'memory_and_workspace' | 'web_explore' | 'reminder_sync' | 'task_progress' | 'general_checkin';
+  linkedTaskId?: string;
+  linkedReminderId?: string;
+  createdAt: string;
+  updatedAt: string;
+  nextCheckAt: string;
+  lastCheckedAt?: string;
+  checkCount: number;
+  lastEvidenceSummary?: string;
+  lastReceiptId?: string;
+}
+
+export interface AssistantBriefingSnapshot {
+  generatedAt: string;
+  unreadNotices: AssistantNotice[];
+  recentNotices: AssistantNotice[];
+  openCommitments: AssistantCommitment[];
+  completedCommitmentsCount: number;
+  triggeredRemindersCount: number;
+  pendingBoundedTasksCount: number;
+  summaryLine: string;
+}
+
+// -------------------------------------------------------------
+// ASSISTANT JUDGMENT, COMMUNICATIONS & PERSISTENT CONTINUITY
+// -------------------------------------------------------------
+
+export type JudgmentVerdict = 'act_now' | 'wait_or_defer' | 'ask_clarification' | 'decline';
+
+export type JudgmentActionType =
+  | 'email_read'
+  | 'email_draft'
+  | 'email_organize'
+  | 'email_send'
+  | 'email_reply'
+  | 'sms_send'
+  | 'reminder_manage'
+  | 'autonomous_followup'
+  | 'file_mutation'
+  | 'external_disclosure'
+  | 'financial_or_legal';
+
+export interface JudgmentEvaluationInput {
+  actionType: JudgmentActionType;
+  channel?: 'email' | 'sms' | 'reminder' | 'workspace' | 'executive';
+  targetRecipient?: string;
+  recipientResolved?: boolean;
+  ambiguousMatches?: string[];
+  subject?: string;
+  content?: string;
+  intentClarity?: 'clear' | 'ambiguous' | 'missing';
+  explicitUserRequest?: boolean;
+  authorizedByUser?: boolean;
+  isUrgent?: boolean;
+  confidence?: number;
+  recentDuplicateCount?: number;
+  providerAvailable?: boolean;
+  localHour?: number;
+  quietHours?: { startHour: number; endHour: number };
+  recordReceipt?: boolean;
+  customBaseDir?: string;
+}
+
+export interface JudgmentFactorScores {
+  intentClear: boolean;
+  relevant: boolean;
+  authorized: boolean;
+  confidence: number;
+  timingAppropriate: boolean;
+  privacySafe: boolean;
+  consequenceLevel: 'low' | 'medium' | 'high' | 'irreversible_or_financial';
+}
+
+export interface JudgmentEvaluationResult {
+  verdict: JudgmentVerdict;
+  reason: string;
+  clarifyingQuestion?: string;
+  recommendedDelayMinutes?: number;
+  riskLevel: 'low' | 'medium' | 'high';
+  factors: JudgmentFactorScores;
+  receiptId?: string;
+  evaluatedAt: string;
+}
+
+export interface AssistantContact {
+  id: string;
+  name: string;
+  emails: string[];
+  phones: string[];
+  relationship?: string;
+  notes?: string;
+  lastContactAt?: string;
+  interactionCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type CommunicationChannel = 'email' | 'sms';
+export type CommunicationStatus =
+  | 'drafted'
+  | 'queued'
+  | 'sent'
+  | 'delivered'
+  | 'failed'
+  | 'received'
+  | 'deferred'
+  | 'declined';
+
+export interface CommunicationMessageRecord {
+  id: string;
+  channel: CommunicationChannel;
+  direction: 'outbound' | 'inbound';
+  status: CommunicationStatus;
+  participant: string;
+  participantName?: string;
+  sender?: string;
+  recipient?: string;
+  subject?: string;
+  bodyPreview: string;
+  threadId?: string;
+  provider: 'gmail_api' | 'twilio_sms' | 'none';
+  providerMessageId?: string;
+  error?: string;
+  errorCode?: string;
+  judgmentVerdict?: JudgmentVerdict;
+  judgmentReason?: string;
+  receiptId?: string;
+  timestamp: string;
+  updatedAt: string;
+}
+
+export interface CommunicationThreadSummary {
+  threadId: string;
+  channel: CommunicationChannel;
+  subject?: string;
+  participants: string[];
+  messageCount: number;
+  lastDirection: 'outbound' | 'inbound';
+  lastStatus: CommunicationStatus;
+  lastPreview: string;
+  lastMessageAt: string;
+}
+
+export interface CommunicationProviderStatus {
+  gmail: {
+    mode: 'client_oauth_bearer';
+    description: string;
+    requiresSignInPerSession: true;
+  };
+  sms: {
+    provider: 'twilio';
+    configured: boolean;
+    hasAccountSid: boolean;
+    hasAuthToken: boolean;
+    hasFromNumber: boolean;
+    hasOwnerPhone: boolean;
+    fromNumberMasked?: string;
+    ownerPhoneMasked?: string;
+    webhookSecretConfigured: boolean;
+    missingEnvVars: string[];
+  };
+}
+
+export interface PersistentIdentityContinuitySnapshot {
+  generatedAt: string;
+  identity: {
+    name: string;
+    entityId: string;
+    archetype: string;
+    nonConsciousnessFraming: string;
+    manifestChainValid: boolean;
+    manifestHeadHash: string;
+    principlesCount: number;
+    amendmentCount: number;
+  };
+  autobiographicalContinuity: {
+    turnCount: number;
+    activeGoal: string;
+    experientialEpisodesCount: number;
+    historicalEntriesCount: number;
+    consolidatedMemoriesCount: number;
+    recentMilestones: string[];
+    recentExperiences: Array<{ timestamp: string; episodeType: string; summary: string }>;
+  };
+  activeResponsibilities: {
+    pendingRemindersCount: number;
+    triggeredRemindersCount: number;
+    overdueRemindersCount: number;
+    openCommitmentsCount: number;
+    activeBoundedTasksCount: number;
+    unreadNoticesCount: number;
+    recentFailedCommsCount: number;
+    highlights: string[];
+  };
+  connectedResources: {
+    activeEngineId: ReasoningEngineId;
+    activeModelName: string;
+    availableEngines: Array<{ id: string; available: boolean; modelName: string }>;
+    gmailSessionConnected: boolean;
+    smsProviderConfigured: boolean;
+    webGatewayActive: boolean;
+    workspaceBoundaryEnforced: boolean;
+  };
+  operationalState: {
+    posture: string;
+    uptimeSec: number;
+    heapUsedMB: number;
+    autonomousLoopRunning: boolean;
+    historicalChainValid: boolean;
+  };
+}
+
+// -------------------------------------------------------------
+// PROACTIVE PLANNING & LOGISTICS
+// -------------------------------------------------------------
+
+export type LogisticsPhase = 'preparation' | 'coordination' | 'execution' | 'followup';
+export type LogisticsItemStatus = 'pending' | 'ready' | 'completed' | 'blocked';
+export type LogisticsPlanStatus = 'draft' | 'active' | 'completed' | 'cancelled';
+export type LogisticsCategory =
+  | 'event_coordination'
+  | 'travel_or_itinerary'
+  | 'project_delivery'
+  | 'meeting_prep'
+  | 'personal_errand'
+  | 'general_logistics';
+
+export interface LogisticsChecklistItem {
+  id: string;
+  title: string;
+  phase: LogisticsPhase;
+  status: LogisticsItemStatus;
+  leadMinutesBeforeTarget?: number;
+  scheduledAt?: string;
+  dependsOnIds?: string[];
+  owner?: 'larua' | 'user' | 'participant';
+  notes?: string;
+  completedAt?: string;
+}
+
+export interface LogisticsParticipant {
+  id: string;
+  name: string;
+  contactId?: string;
+  email?: string;
+  phone?: string;
+  channelStatus: 'email_and_sms' | 'email_only' | 'sms_only' | 'missing_contact';
+  notifiedAt?: string;
+}
+
+export interface LogisticsConflict {
+  id: string;
+  severity: 'attention' | 'critical';
+  type: 'overlap' | 'tight_turnaround' | 'overdue_dependency' | 'missing_prep_buffer' | 'missing_channel';
+  summary: string;
+  itemA: { kind: 'reminder' | 'logistics_plan'; id: string; title: string; at: string };
+  itemB?: { kind: 'reminder' | 'logistics_plan'; id: string; title: string; at: string };
+  gapMinutes?: number;
+}
+
+export interface LogisticsPlan {
+  id: string;
+  title: string;
+  objective: string;
+  category: LogisticsCategory;
+  status: LogisticsPlanStatus;
+  targetAt?: string;
+  timezone: string;
+  location?: string;
+  bufferMinutes: number;
+  readinessScore: number;
+  participants: LogisticsParticipant[];
+  items: LogisticsChecklistItem[];
+  conflicts: LogisticsConflict[];
+  linkedReminderIds: string[];
+  linkedCommitmentId?: string;
+  linkedTaskId?: string;
+  notes?: string;
+  lastCoordinatedAt?: string;
+  lastReceiptId?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface LogisticsReadinessBrief {
+  generatedAt: string;
+  activePlansCount: number;
+  completedPlansCount: number;
+  upcomingEventsCount: number;
+  conflictsCount: number;
+  averageReadinessScore: number;
+  conflicts: LogisticsConflict[];
+  upcomingWindowItems: Array<{
+    kind: 'logistics_plan' | 'reminder';
+    id: string;
+    title: string;
+    at: string;
+    hoursUntil: number;
+    readinessScore?: number;
+    hasPrepCoverage: boolean;
+  }>;
+  plansNeedingAttention: Array<{
+    id: string;
+    title: string;
+    readinessScore: number;
+    pendingItemsCount: number;
+    targetAt?: string;
+  }>;
+  summaryLine: string;
+}
 
 

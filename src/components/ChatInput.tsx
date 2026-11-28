@@ -1,5 +1,15 @@
-import { useState, useRef, useEffect } from 'react';
-import { Paperclip, X, ArrowUp, FileText, FileCode } from 'lucide-react';
+import { useState, useRef, useEffect, useCallback } from 'react';
+import {
+  Paperclip,
+  X,
+  ArrowUp,
+  FileText,
+  FileCode,
+  AlertCircle,
+  Camera,
+  Mic,
+  MicOff
+} from 'lucide-react';
 import { cn } from '../lib/utils';
 import { MessageAttachment } from '../types';
 
@@ -8,16 +18,22 @@ interface ChatInputProps {
   isLoading: boolean;
   insertedText?: string | null;
   onClearInsertedText?: () => void;
+  droppedBatch?: { id: number; files: File[] } | null;
+  onDroppedBatchHandled?: () => void;
 }
 
 interface AttachmentFile {
-  file: File;
+  file?: File;
   name: string;
   mimeType: string;
   base64: string;
   size: number;
   preview?: string;
+  objectUrl?: string;
 }
+
+const MAX_SINGLE_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_TOTAL_RAW_BYTES = 10.5 * 1024 * 1024;
 
 function getEffectiveMimeType(file: File): string {
   if (file.type && file.type !== 'application/octet-stream') {
@@ -41,6 +57,10 @@ function getEffectiveMimeType(file: File): string {
     case 'jpg': case 'jpeg': return 'image/jpeg';
     case 'webp': return 'image/webp';
     case 'gif': return 'image/gif';
+    case 'mp3': return 'audio/mpeg';
+    case 'wav': return 'audio/wav';
+    case 'mp4': return 'video/mp4';
+    case 'webm': return 'video/webm';
     case 'doc': case 'docx': return 'application/msword';
     default: return file.type || 'text/plain';
   }
@@ -52,12 +72,63 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function ChatInput({ onSend, isLoading, insertedText, onClearInsertedText }: ChatInputProps) {
+export function ChatInput({
+  onSend,
+  isLoading,
+  insertedText,
+  onClearInsertedText,
+  droppedBatch,
+  onDroppedBatchHandled
+}: ChatInputProps) {
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<AttachmentFile[]>([]);
+  const [fileError, setFileError] = useState<string | null>(null);
+
+  const [showCameraModal, setShowCameraModal] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+
+  const [isListening, setIsListening] = useState(false);
+  const recognitionRef = useRef<any>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const activeObjectUrlsRef = useRef<Set<string>>(new Set());
+  const attachmentsRef = useRef<AttachmentFile[]>(attachments);
+  const lastDroppedBatchIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
+
+  const stopCameraStream = useCallback(() => {
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+      cameraStreamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    const urls = activeObjectUrlsRef.current;
+    return () => {
+      stopCameraStream();
+      urls.forEach((url) => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {}
+      });
+      urls.clear();
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {}
+      }
+    };
+  }, [stopCameraStream]);
 
   useEffect(() => {
     if (insertedText) {
@@ -67,18 +138,131 @@ export function ChatInput({ onSend, isLoading, insertedText, onClearInsertedText
     }
   }, [insertedText, onClearInsertedText]);
 
+  const handleOpenCamera = async () => {
+    setCameraError(null);
+    setFileError(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setFileError('Camera access requires browser permission.');
+      return;
+    }
+    setShowCameraModal(true);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      cameraStreamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+      }
+    } catch (err: any) {
+      setCameraError(err?.message || 'Camera permission was declined or unavailable.');
+    }
+  };
+
+  const handleCaptureCameraFrame = () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setCameraError('Camera is not ready yet.');
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/png');
+    const base64 = dataUrl.split(',')[1] || '';
+    const estimatedBytes = Math.round((base64.length * 3) / 4);
+
+    stopCameraStream();
+    setShowCameraModal(false);
+
+    setAttachments((prev) => [
+      ...prev,
+      {
+        name: `photo_${Date.now()}.png`,
+        mimeType: 'image/png',
+        base64,
+        size: estimatedBytes,
+        preview: dataUrl
+      }
+    ]);
+  };
+
+  const handleCloseCamera = () => {
+    stopCameraStream();
+    setShowCameraModal(false);
+    setCameraError(null);
+  };
+
+  const handleToggleVoice = () => {
+    setFileError(null);
+    if (isListening && recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {}
+      setIsListening(false);
+      return;
+    }
+
+    const SpeechRecognitionCtor =
+      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRecognitionCtor) {
+      setFileError('Voice input is not supported in this browser.');
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecognitionCtor();
+      recognition.continuous = false;
+      recognition.interimResults = false;
+      recognition.lang = navigator.language || 'en-US';
+      recognition.onresult = (event: any) => {
+        const transcript = Array.from(event.results || [])
+          .map((r: any) => r[0]?.transcript || '')
+          .join(' ')
+          .trim();
+        if (transcript) {
+          setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+        }
+      };
+      recognition.onerror = (event: any) => {
+        setFileError(`Voice input unavailable: ${event?.error || 'permission denied'}`);
+        setIsListening(false);
+      };
+      recognition.onend = () => {
+        setIsListening(false);
+      };
+      recognitionRef.current = recognition;
+      setIsListening(true);
+      recognition.start();
+    } catch (err: any) {
+      setFileError(err?.message || 'Unable to start voice input.');
+      setIsListening(false);
+    }
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
     if ((input.trim() || attachments.length > 0) && !isLoading) {
       onSend(
-        input, 
-        attachments.length > 0 
-          ? attachments.map(a => ({ mimeType: a.mimeType, data: a.base64, name: a.name, size: a.size })) 
+        input,
+        attachments.length > 0
+          ? attachments.map((a) => ({ mimeType: a.mimeType, data: a.base64, name: a.name, size: a.size }))
           : undefined
       );
+      attachments.forEach((a) => {
+        if (a.objectUrl) {
+          try {
+            URL.revokeObjectURL(a.objectUrl);
+          } catch {}
+          activeObjectUrlsRef.current.delete(a.objectUrl);
+        }
+      });
       setInput('');
       setAttachments([]);
+      setFileError(null);
     }
   };
 
@@ -89,64 +273,214 @@ export function ChatInput({ onSend, isLoading, insertedText, onClearInsertedText
     }
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    files.forEach(file => {
+  const appendFiles = useCallback((files: File[]) => {
+    setFileError(null);
+    let runningTotal = attachmentsRef.current.reduce((sum, a) => sum + a.size, 0);
+
+    files.forEach((file) => {
+      if (!file) return;
+      if (file.size === 0) {
+        setFileError(`"${file.name || 'File'}" is empty (0 bytes).`);
+        return;
+      }
+      if (file.size > MAX_SINGLE_FILE_BYTES) {
+        setFileError(`"${file.name}" (${formatFileSize(file.size)}) exceeds the 10 MB file limit.`);
+        return;
+      }
+      if (runningTotal + file.size > MAX_TOTAL_RAW_BYTES) {
+        setFileError(`Adding "${file.name}" exceeds the 10.5 MB limit for a single message.`);
+        return;
+      }
+      runningTotal += file.size;
+
       const mimeType = getEffectiveMimeType(file);
       const reader = new FileReader();
       reader.onload = (event) => {
-        const result = event.target?.result as string;
-        const base64Data = result ? result.split(',')[1] || '' : '';
-        setAttachments(prev => [...prev, {
-          file,
-          name: file.name,
-          mimeType,
-          base64: base64Data,
-          size: file.size,
-          preview: mimeType.startsWith('image/') ? result : undefined
-        }]);
+        try {
+          const result = typeof event.target?.result === 'string' ? event.target.result : '';
+          const base64Data = result.includes(',') ? result.split(',')[1] || '' : '';
+          if (!base64Data) {
+            setFileError(`Could not encode "${file.name}".`);
+            return;
+          }
+          const previewUrl = mimeType.startsWith('image/') ? result : undefined;
+          setAttachments((prev) => {
+            const next = [
+              ...prev,
+              {
+                file,
+                name: file.name,
+                mimeType,
+                base64: base64Data,
+                size: file.size,
+                preview: previewUrl
+              }
+            ];
+            attachmentsRef.current = next;
+            return next;
+          });
+        } catch {
+          setFileError(`Could not read "${file.name}".`);
+        }
       };
-      reader.readAsDataURL(file);
+      reader.onerror = () => {
+        setFileError(`Could not read "${file.name}".`);
+      };
+      try {
+        reader.readAsDataURL(file);
+      } catch {
+        setFileError(`Could not read "${file.name}".`);
+      }
     });
-    if (fileInputRef.current) fileInputRef.current.value = '';
+  }, []);
+
+  useEffect(() => {
+    if (
+      droppedBatch &&
+      droppedBatch.files.length > 0 &&
+      lastDroppedBatchIdRef.current !== droppedBatch.id
+    ) {
+      lastDroppedBatchIdRef.current = droppedBatch.id;
+      appendFiles(droppedBatch.files);
+      onDroppedBatchHandled?.();
+    }
+  }, [droppedBatch, appendFiles, onDroppedBatchHandled]);
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    e.stopPropagation();
+    const files = Array.from(e.target.files || []);
+    e.currentTarget.value = '';
+    if (files.length > 0) {
+      appendFiles(files);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const pastedFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) pastedFiles.push(file);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      appendFiles(pastedFiles);
+    }
   };
 
   const removeAttachment = (index: number) => {
-    setAttachments(prev => prev.filter((_, i) => i !== index));
+    setAttachments((prev) => {
+      const target = prev[index];
+      if (target?.objectUrl) {
+        try {
+          URL.revokeObjectURL(target.objectUrl);
+        } catch {}
+        activeObjectUrlsRef.current.delete(target.objectUrl);
+      }
+      return prev.filter((_, i) => i !== index);
+    });
+    setFileError(null);
   };
 
+  const canSend = (input.trim().length > 0 || attachments.length > 0) && !isLoading;
+
   return (
-    <div className="w-full">
-      <form 
+    <div className="w-full space-y-2">
+      {fileError && (
+        <div className="flex items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-red-950/50 border border-red-500/30 text-xs text-red-200">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            <span className="truncate">{fileError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFileError(null)}
+            className="text-red-300 hover:text-white cursor-pointer p-1"
+            aria-label="Dismiss error"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {showCameraModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="bg-[#16181F] border border-white/10 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold text-white">Take Photo</span>
+              <button
+                type="button"
+                onClick={handleCloseCamera}
+                className="p-2 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                aria-label="Close camera"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {cameraError ? (
+              <div className="p-4 rounded-xl bg-red-950/40 border border-red-500/30 text-xs text-red-200">
+                {cameraError}
+              </div>
+            ) : (
+              <div className="rounded-xl overflow-hidden bg-black border border-white/10 aspect-video flex items-center justify-center">
+                <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover" />
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={handleCloseCamera}
+                className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-medium cursor-pointer whitespace-nowrap"
+              >
+                Cancel
+              </button>
+              {!cameraError && (
+                <button
+                  type="button"
+                  onClick={handleCaptureCameraFrame}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+                >
+                  Attach Photo
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <form
         onSubmit={handleSubmit}
-        className="relative flex flex-col w-full bg-[#16161A] border border-white/10 rounded-2xl transition-all focus-within:border-purple-500/50 shadow-xl overflow-hidden"
+        className="relative flex flex-col w-full bg-[#16181F] border border-white/10 rounded-2xl transition-colors focus-within:border-white/25 shadow-lg overflow-hidden"
       >
         {attachments.length > 0 && (
-          <div className="flex flex-wrap gap-2 p-3 border-b border-white/10 bg-black/40">
+          <div className="flex flex-wrap gap-2 px-4 pt-3 pb-2 border-b border-white/8">
             {attachments.map((att, i) => (
-              <div key={i} className="relative group rounded-lg border border-white/15 overflow-hidden bg-[#121215] flex items-center pr-2 pl-1.5 py-1 gap-2 max-w-[200px]">
+              <div
+                key={i}
+                className="rounded-xl border border-white/12 bg-[#111319] flex items-center pr-2 pl-2 py-1.5 gap-2 max-w-[220px]"
+              >
                 {att.mimeType.startsWith('image/') ? (
-                  <img src={att.preview} alt="preview" className="h-8 w-8 object-cover rounded" />
-                ) : att.mimeType.includes('code') || att.mimeType.includes('json') || att.name.match(/\.(ts|tsx|js|jsx|py|json|html|css)$/i) ? (
-                  <div className="h-8 w-8 rounded bg-blue-500/20 text-blue-400 flex items-center justify-center shrink-0">
-                    <FileCode className="w-4 h-4" />
-                  </div>
+                  <img src={att.preview} alt={att.name} className="h-7 w-7 object-cover rounded" />
+                ) : att.mimeType.includes('code') ||
+                  att.mimeType.includes('json') ||
+                  att.name.match(/\.(ts|tsx|js|jsx|py|json|html|css)$/i) ? (
+                  <FileCode className="w-4 h-4 text-sky-400 shrink-0" />
                 ) : (
-                  <div className="h-8 w-8 rounded bg-purple-500/20 text-purple-400 flex items-center justify-center shrink-0">
-                    <FileText className="w-4 h-4" />
-                  </div>
+                  <FileText className="w-4 h-4 text-slate-300 shrink-0" />
                 )}
-                
+
                 <div className="flex flex-col min-w-0 flex-1">
-                  <span className="text-xs text-white font-medium truncate" title={att.name}>{att.name}</span>
-                  <span className="text-[10px] text-slate-400">{formatFileSize(att.size)}</span>
+                  <span className="text-xs text-slate-100 font-medium truncate">{att.name}</span>
+                  <span className="text-[11px] text-slate-400 tabular-nums">{formatFileSize(att.size)}</span>
                 </div>
 
-                <button 
-                  type="button" 
-                  onClick={() => removeAttachment(i)} 
+                <button
+                  type="button"
+                  onClick={() => removeAttachment(i)}
                   className="p-1 hover:bg-white/10 rounded text-slate-400 hover:text-white transition-colors cursor-pointer"
-                  title="Remove attachment"
+                  aria-label={`Remove ${att.name}`}
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -155,45 +489,78 @@ export function ChatInput({ onSend, isLoading, insertedText, onClearInsertedText
           </div>
         )}
 
-        <div className="flex items-center px-4 py-2.5">
+        <div className="flex items-end gap-2 px-4 py-2.5">
           <textarea
             ref={textareaRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Ask anything or request any task..."
-            className="w-full max-h-36 min-h-[44px] py-2 px-1 bg-transparent border-none focus:outline-none resize-none overflow-y-auto text-slate-100 text-sm placeholder:text-slate-500 leading-relaxed"
+            onPaste={handlePaste}
+            placeholder="Message Larua..."
+            aria-label="Message Larua"
+            className="w-full max-h-40 min-h-[44px] py-2 bg-transparent border-none focus:outline-none resize-none overflow-y-auto text-slate-100 text-[15px] placeholder:text-slate-500 leading-relaxed"
             rows={1}
             disabled={isLoading}
           />
-          
-          <div className="flex items-center gap-1.5 ml-2">
-            <input 
-              type="file" 
-              ref={fileInputRef} 
-              onChange={handleFileChange} 
-              className="hidden" 
-              multiple 
+
+          <div className="flex items-center gap-1 pb-0.5 shrink-0">
+            <input
+              type="file"
+              ref={fileInputRef}
+              onClick={(e) => {
+                e.stopPropagation();
+                e.currentTarget.value = '';
+              }}
+              onChange={handleFileChange}
+              className="hidden"
+              multiple
             />
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-white/5 transition-colors cursor-pointer"
+              onClick={handleToggleVoice}
               disabled={isLoading}
-              title="Attach documents, code, images, or files"
+              className={cn(
+                'min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60',
+                isListening
+                  ? 'bg-red-500/20 text-red-300 border border-red-500/40'
+                  : 'text-slate-400 hover:text-slate-100 hover:bg-white/8'
+              )}
+              title={isListening ? 'Stop voice input' : 'Speak'}
+              aria-label={isListening ? 'Stop voice input' : 'Voice input'}
+            >
+              {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenCamera}
+              disabled={isLoading}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-slate-100 rounded-xl hover:bg-white/8 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60"
+              title="Take photo"
+              aria-label="Take photo"
+            >
+              <Camera className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-slate-100 rounded-xl hover:bg-white/8 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60"
+              disabled={isLoading}
+              title="Attach file"
+              aria-label="Attach file"
             >
               <Paperclip className="w-4 h-4" />
             </button>
             <button
               type="submit"
-              disabled={(!input.trim() && attachments.length === 0) || isLoading}
+              disabled={!canSend}
               className={cn(
-                "p-2.5 rounded-xl flex items-center justify-center transition-all cursor-pointer",
-                (input.trim() || attachments.length > 0) && !isLoading 
-                  ? "bg-purple-600 text-white hover:bg-purple-500 shadow-md shadow-purple-600/20 active:scale-95" 
-                  : "bg-white/5 text-slate-600 cursor-not-allowed"
+                'min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60',
+                canSend
+                  ? 'bg-indigo-600 text-white hover:bg-indigo-500 cursor-pointer'
+                  : 'bg-white/6 text-slate-600 cursor-not-allowed'
               )}
               title="Send message"
+              aria-label="Send message"
             >
               <ArrowUp className="w-4 h-4" />
             </button>

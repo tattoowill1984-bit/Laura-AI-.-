@@ -26,6 +26,7 @@ import {
   ProactiveTaskCategory,
   ProactiveArtifact
 } from '../types';
+import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 
 export function ProactiveTaskEngineView() {
   const [status, setStatus] = useState<ProactiveEngineStatus | null>(null);
@@ -37,6 +38,7 @@ export function ProactiveTaskEngineView() {
   const [copiedArtifact, setCopiedArtifact] = useState(false);
   const [customPrompt, setCustomPrompt] = useState('');
   const [scanning, setScanning] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const fetchStatus = async () => {
     try {
@@ -62,80 +64,88 @@ export function ProactiveTaskEngineView() {
 
   const handleToggleAutonomous = async () => {
     if (!status) return;
+    setActionError(null);
     try {
       const res = await fetch('/api/proactive/mode', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ enabled: !status.autonomousMode })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) {
-          setStatus(data.status);
-        }
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setStatus(data.status);
+      } else {
+        setActionError(data?.error || `Mode update rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
-    } catch (err) {
-      console.error('Error toggling autonomous mode:', err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Error toggling autonomous mode');
     }
   };
 
   const handleExecuteTask = async (taskId: string) => {
     setActionLoading(taskId);
+    setActionError(null);
     try {
       const res = await fetch('/api/proactive/execute', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ taskId, mode: 'manual' })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) {
-          setStatus(data.status);
-          if (data.task?.artifact) {
-            setSelectedArtifact({ task: data.task, artifact: data.task.artifact });
-          }
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setStatus(data.status);
+        if (data.task?.artifact) {
+          setSelectedArtifact({ task: data.task, artifact: data.task.artifact });
         }
+      } else {
+        setActionError(data?.error || `Execution rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
-    } catch (err) {
-      console.error('Error executing proactive task:', err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Error executing proactive task');
     } finally {
       setActionLoading(null);
     }
   };
 
   const handleDismissTask = async (taskId: string) => {
+    setActionError(null);
     try {
       const res = await fetch('/api/proactive/dismiss', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ taskId })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.status) setStatus(data.status);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.status) {
+        setStatus(data.status);
+      } else if (!res.ok) {
+        setActionError(data?.error || `Dismiss rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
-    } catch (err) {
-      console.error('Error dismissing task:', err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Error dismissing task');
     }
   };
 
   const handleManualScan = async () => {
     setScanning(true);
+    setActionError(null);
     try {
       const res = await fetch('/api/proactive/anticipate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           prompt: customPrompt || 'Analyze project state for missing edge cases and potential security or performance bottlenecks'
         })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.status) setStatus(data.status);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.status) {
+        setStatus(data.status);
         setCustomPrompt('');
+      } else if (!res.ok) {
+        setActionError(data?.error || `Anticipation scan rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
-    } catch (err) {
-      console.error('Error running manual anticipation scan:', err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Error running manual anticipation scan');
     } finally {
       setScanning(false);
     }
@@ -247,26 +257,39 @@ export function ProactiveTaskEngineView() {
               Success Rate
             </span>
             <span className="text-lg font-bold text-emerald-400 font-mono">
-              {status?.metrics.autonomousSuccessRate ?? 100}%
+              {status?.metrics.autonomousSuccessRate ?? 0}%
             </span>
           </div>
 
           <div className="px-3 py-2 rounded-xl bg-white/5 border border-white/5">
             <span className="text-[10px] text-slate-400 block uppercase tracking-wider font-semibold">
-              Compute Saved
+              Avg Execution (s)
             </span>
             <span className="text-lg font-bold text-cyan-400 font-mono">
-              ~{status?.metrics.avgComputeSavedSec ?? 0}s
+              {status?.metrics.avgComputeSavedSec ?? 0}s
             </span>
           </div>
         </div>
       </div>
 
+      {actionError && (
+        <div className="p-3 bg-red-950/40 border border-red-500/40 rounded-xl flex items-center justify-between gap-2 text-xs text-red-200">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="px-2 py-0.5 rounded bg-red-500/20 hover:bg-red-500/30 text-[11px] cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Manual Need Anticipation Bar */}
       <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 flex flex-col sm:flex-row items-center gap-2.5">
         <div className="flex items-center gap-2 text-xs text-purple-300 shrink-0">
           <Sliders className="w-4 h-4" />
-          <span className="font-semibold">Simulate Need Horizon:</span>
+          <span className="font-semibold">Task Anticipation Context:</span>
         </div>
         <input
           type="text"

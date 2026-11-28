@@ -1,5 +1,3 @@
-import { GoogleGenAI } from '@google/genai';
-import { isGeminiQuotaExhausted, recordGeminiQuotaError } from './gemini_quota_guard.js';
 import {
   LLMArchitectureSpec,
   FoundationalRunResult,
@@ -9,9 +7,10 @@ import {
   TrainingStrategySpec,
   TokenPredictionCandidate
 } from './src/types.js';
+import { executeSwappableReasoningTurn } from './swappable_engine.js';
 
 // ============================================================================
-// 1. Foundational Architecture Specification
+// 1. Foundational Architecture Specification (Reference Blueprint)
 // ============================================================================
 
 export const FOUNDATIONAL_ARCHITECTURE: LLMArchitectureSpec = {
@@ -20,18 +19,18 @@ export const FOUNDATIONAL_ARCHITECTURE: LLMArchitectureSpec = {
   totalParametersFormatted: '8.03 Billion (Dense)',
   totalParametersRaw: 8030000000,
   vocabSize: 128256,
-  dModel: 4096, // Hidden representation dimension
-  nLayers: 32, // Transformer block depth
-  nHeads: 32, // Query attention heads (dHead = 128)
-  nKvHeads: 8, // Key-Value heads (Grouped Query Attention 4:1 ratio)
-  dFfn: 14336, // Intermediate SwiGLU MLP dimension (approx 3.5 * dModel)
-  maxContextTokens: 131072, // 128K context window
-  normType: 'RMSNorm', // Pre-RMSNorm with learnable scaling
-  activation: 'SwiGLU', // Gated linear unit for expressive representation
-  posEncoding: 'RoPE', // Rotary Position Embeddings with YaRN theta = 500,000
-  quantizationPrecision: 'BF16', // Brain Floating Point 16-bit / FP8 inference
-  kvCacheMemoryPerTokenBytes: 131072, // 2 * nLayers * nKvHeads * dHead * 2 bytes = 128 KB per token
-  computeTFLOPsPerToken: 16.06 // 2 * P = ~16 TFLOPs per token
+  dModel: 4096,
+  nLayers: 32,
+  nHeads: 32,
+  nKvHeads: 8,
+  dFfn: 14336,
+  maxContextTokens: 131072,
+  normType: 'RMSNorm',
+  activation: 'SwiGLU',
+  posEncoding: 'RoPE',
+  quantizationPrecision: 'BF16',
+  kvCacheMemoryPerTokenBytes: 131072,
+  computeTFLOPsPerToken: 16.06
 };
 
 // ============================================================================
@@ -120,12 +119,12 @@ export const TRAINING_STRATEGY: TrainingStrategySpec = {
     gpuModel: 'NVIDIA H100 80GB HBM3 (3.35 PFLOPS FP8 Tensor Core compute per GPU)',
     gpuCount: 1024,
     parallelismScheme: {
-      tensorParallel: 2, // Within node across 8 NVLink GPUs
-      pipelineParallel: 1, // Single-stage for 8B parameter footprint
+      tensorParallel: 2,
+      pipelineParallel: 1,
       dataParallelZeRO: 'ZeRO-3 / PyTorch FSDP (Fully Sharded Data Parallel) across nodes',
-      contextParallel: 4 // For 128k context distributed ring-attention
+      contextParallel: 4
     },
-    mfuEfficiencyPercentage: 54.8 // Model FLOPs Utilization (achieved with FlashAttention-3 + Megatron-Core)
+    mfuEfficiencyPercentage: 54.8
   },
   alignmentPipeline: {
     sft: {
@@ -147,58 +146,88 @@ export const TRAINING_STRATEGY: TrainingStrategySpec = {
 };
 
 // ============================================================================
-// 4. Runnable Foundational LLM Simulation Engine
+// 4. Deterministic Lexical & Sequence Inspection Helpers (Zero Math.random)
 // ============================================================================
 
-// Helper to calculate softmax with temperature
 function softmax(logits: number[], temperature = 0.7): number[] {
-  const safeTemp = Math.max(0.01, temperature);
+  const safeTemp = Math.max(0.05, temperature);
   const scaled = logits.map((l) => l / safeTemp);
   const max = Math.max(...scaled);
   const exps = scaled.map((x) => Math.exp(x - max));
-  const sum = exps.reduce((acc, val) => acc + val, 0);
+  const sum = exps.reduce((acc, val) => acc + val, 0) || 1;
   return exps.map((val) => val / sum);
 }
 
-// Generate realistic attention matrix for visualization
-function generateAttentionMatrix(tokens: string[], headType: 'induction' | 'syntax' | 'reasoning' | 'general'): number[][] {
+function shannonEntropy(probs: number[]): number {
+  let h = 0;
+  for (const p of probs) {
+    if (p > 0) {
+      h -= p * Math.log2(p);
+    }
+  }
+  return Math.round(h * 100) / 100;
+}
+
+function stableTokenId(token: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < token.length; i++) {
+    hash ^= token.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return Math.abs(hash) % FOUNDATIONAL_ARCHITECTURE.vocabSize;
+}
+
+function generateDeterministicAttentionMatrix(
+  tokens: string[],
+  headType: 'induction' | 'syntax' | 'reasoning' | 'general'
+): number[][] {
   const n = tokens.length;
   const matrix: number[][] = [];
 
   for (let i = 0; i < n; i++) {
     const row: number[] = new Array(n).fill(0);
-    // Causal mask: can only attend to j <= i
+    const curLower = (tokens[i] || '').toLowerCase();
     let sum = 0;
     for (let j = 0; j <= i; j++) {
-      let weight = 0.1;
-      // Head specific inductive biases
-      if (headType === 'induction' && j > 0 && tokens[j - 1] === tokens[i]) {
-        weight += 2.5; // Induction copying
-      } else if (headType === 'syntax' && (j === i - 1 || j === 0)) {
-        weight += 1.8; // Previous token and BOS token
+      const prevToken = (tokens[j] || '').toLowerCase();
+      let weight = 0.12;
+      if (headType === 'induction') {
+        if (j > 0 && prevToken === curLower) weight += 2.6;
+        else if (j > 0 && (tokens[j - 1] || '').toLowerCase() === curLower) weight += 1.4;
+        else weight += 0.2 / (1 + (i - j));
+      } else if (headType === 'syntax') {
+        if (j === i - 1) weight += 2.1;
+        else if (j === 0) weight += 0.9;
+        else if (/^[.,!?;:()]$/.test(tokens[j] || '')) weight += 0.7;
       } else if (headType === 'reasoning') {
-        // Reasoning attends heavily to premises and numbers
-        if (tokens[j].match(/\d+/) || tokens[j].match(/(if|then|therefore|because|equals|so|thus|implies)/i)) {
-          weight += 2.2;
+        if (/\d+/.test(prevToken) || /^(if|then|therefore|because|equals|so|thus|implies|must|not|verified)$/.test(prevToken)) {
+          weight += 2.4;
         } else {
-          weight += Math.random() * 0.5;
+          weight += curLower.length > 3 && prevToken.includes(curLower.slice(0, 3)) ? 0.9 : 0.15;
         }
       } else {
-        weight += (i - j < 3 ? 1.5 : 0.3) + Math.random() * 0.4;
+        const distanceDecay = Math.exp(-0.35 * (i - j));
+        const lexicalOverlap = curLower.length >= 3 && prevToken.startsWith(curLower.slice(0, 2)) ? 0.5 : 0;
+        weight += distanceDecay * 1.4 + lexicalOverlap;
       }
       row[j] = weight;
       sum += weight;
     }
-    // Normalize row
+    let normalizedSum = 0;
     for (let j = 0; j <= i; j++) {
-      row[j] = Math.round((row[j] / (sum || 1)) * 100) / 100;
+      if (j === i) {
+        row[j] = Math.max(0, Math.round((1 - normalizedSum) * 100) / 100);
+      } else {
+        row[j] = Math.round((row[j] / (sum || 1)) * 100) / 100;
+        normalizedSum += row[j];
+      }
     }
     matrix.push(row);
   }
   return matrix;
 }
 
-// Execute Foundational Model Inference
+// Execute Real Inference via Swappable Reasoning Cascade + Deterministic Structural Trace
 export async function runFoundationalInference(
   prompt: string,
   options: {
@@ -210,166 +239,159 @@ export async function runFoundationalInference(
 ): Promise<FoundationalRunResult> {
   const startTime = Date.now();
   const temperature = options.temperature ?? 0.7;
-  const maxTokens = options.maxTokens ?? 16;
+  const maxTokens = Math.max(1, options.maxTokens ?? 16);
   const mode = options.mode || 'reasoning';
 
-  // Try real generation with Gemini if available, or generate a high-fidelity foundational token stream
-  let generatedText = '';
-  let reasoningTrace: string[] = [];
-  const apiKey = process.env.GEMINI_API_KEY;
+  const modeDirective =
+    mode === 'reasoning'
+      ? 'Outline explicit step-by-step reasoning and verify premises before stating your conclusion.'
+      : mode === 'understanding'
+      ? 'Extract core entities, invariants, dependencies, and semantic structure cleanly.'
+      : 'Produce a concise, empirically grounded continuation.';
 
-  if (apiKey && !isGeminiQuotaExhausted()) {
-    try {
-      const ai = new GoogleGenAI({ apiKey });
-      const systemInstruction = `You are the Foundational LLM Engine of Laura AI.
-You execute autoregressive next-token prediction, deep semantic understanding, and step-by-step reasoning.
-Respond to the user prompt concisely and with transparent mathematical/logical clarity.
-If in 'reasoning' mode, explicitly outline your step-by-step chain of thought before the final conclusion.`;
+  const turnResult = await executeSwappableReasoningTurn({
+    prompt: `${modeDirective}\n\nPrompt: ${prompt}`,
+    allowFallback: true
+  });
 
-      let response;
-      try {
-        response = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: prompt,
-          config: {
-            systemInstruction,
-            temperature
-          }
-        });
-      } catch (firstErr: any) {
-        if (!recordGeminiQuotaError(firstErr)) {
-          try {
-            response = await ai.models.generateContent({
-              model: 'gemini-flash-latest',
-              contents: prompt,
-              config: {
-                systemInstruction,
-                temperature
-              }
-            });
-          } catch (secErr: any) {
-            recordGeminiQuotaError(secErr);
-          }
-        }
-      }
+  const generatedText =
+    (turnResult.responseText || '').trim() ||
+    `Deterministic fallback summary for "${prompt}" via ${turnResult.modelUsed}.`;
 
-      generatedText = response?.text || '';
-    } catch (e) {
-      recordGeminiQuotaError(e);
+  const nonSpaceTokens = generatedText.split(/(\s+|[.,!?;:()])/).filter((w) => w.trim().length > 0);
+  const words = nonSpaceTokens.length > 0 ? nonSpaceTokens : [generatedText];
+
+  // Build empirical frequency distribution from observed prompt + response tokens
+  const vocabFreq = new Map<string, number>();
+  for (const tok of `${prompt} ${generatedText}`.split(/\s+/).filter(Boolean)) {
+    const clean = tok.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (clean.length > 0) {
+      vocabFreq.set(clean, (vocabFreq.get(clean) || 0) + 1);
     }
   }
+  const rankedBackgroundTokens = Array.from(vocabFreq.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([t]) => t);
 
-  // If no Gemini or empty response, provide realistic foundational generation
-  if (!generatedText) {
-    if (mode === 'reasoning') {
-      reasoningTrace = [
-        'Step 1 [Premise Analysis]: Parse input token embeddings through RoPE rotary coordinates.',
-        'Step 2 [Self-Attention Induction]: Query heads activate on key predicates and quantitative constraints.',
-        'Step 3 [SwiGLU Non-linear Inference]: Synthesize intermediate mathematical relationships in layer 16-24.',
-        'Step 4 [Causal Conclusion]: Sample next-token probability distribution with low entropy.'
-      ];
-      generatedText = `Based on first-principles reasoning from input "${prompt}": The logical entailment holds strictly under verified boundary constraints. Every premise has been traced across attention heads without predictive collapse.`;
-    } else if (mode === 'understanding') {
-      reasoningTrace = [
-        'Embedding Projection: Tokens mapped into 4,096-dimensional latent semantic space.',
-        'Rotary Embedding: Position indices assigned with theta base 500,000 for long-range fidelity.',
-        'Semantic Representation: Core semantic clusters formed around functional entities.'
-      ];
-      generatedText = `Semantic analysis of "${prompt}": Core semantic intent centers on structural verification, contextual dependencies, and algorithmic validation.`;
-    } else {
-      generatedText = `Autoregressive continuation for "${prompt}": Systematic execution reveals optimal state transitions across all monitored parameters.`;
-    }
-  }
-
-  // Tokenize generated response into simulated subwords for transformer inspection
-  const words = generatedText.split(/(\s+|[.,!?;:()])/).filter((w) => w.length > 0);
   const forwardSteps: TransformerForwardStep[] = [];
   let cumulativeEntropy = 0;
 
-  // Generate the forward pass telemetry for the first N tokens
   const sampleStepsCount = Math.min(words.length, maxTokens);
   for (let step = 0; step < sampleStepsCount; step++) {
     const currentWord = words[step];
     const nextWord = step + 1 < words.length ? words[step + 1] : '</s>';
 
-    // Simulated top candidate distribution
-    const topCandidates: TokenPredictionCandidate[] = [
-      { token: nextWord, tokenId: 1000 + step * 3, logit: 14.2 - step * 0.1, prob: 0.72, rank: 1 },
-      { token: currentWord.length > 2 ? currentWord + 'ed' : 'the', tokenId: 2000 + step, logit: 11.5, prob: 0.14, rank: 2 },
-      { token: 'in', tokenId: 3000 + step, logit: 9.8, prob: 0.08, rank: 3 },
-      { token: 'and', tokenId: 4000 + step, logit: 8.4, prob: 0.04, rank: 4 },
-      { token: 'of', tokenId: 5000 + step, logit: 7.1, prob: 0.02, rank: 5 }
-    ];
+    const altCandidates = rankedBackgroundTokens.filter((t) => t !== nextWord && t !== currentWord).slice(0, 4);
+    while (altCandidates.length < 4) {
+      const defaults = ['therefore', 'context', 'verified', 'state'];
+      const candidate = defaults[altCandidates.length];
+      if (!altCandidates.includes(candidate)) altCandidates.push(candidate);
+      else altCandidates.push(`tok_${altCandidates.length}`);
+    }
 
-    const entropy = Math.round((0.45 + Math.random() * 0.35) * 100) / 100;
+    const rawScores = [
+      3.4,
+      1.6 + Math.min(0.8, (vocabFreq.get(altCandidates[0]) || 0) * 0.15),
+      1.1 + Math.min(0.6, (vocabFreq.get(altCandidates[1]) || 0) * 0.1),
+      0.6,
+      0.2
+    ];
+    const probs = softmax(rawScores, temperature);
+    const entropy = shannonEntropy(probs);
     cumulativeEntropy += entropy;
+
+    const topCandidates: TokenPredictionCandidate[] = [nextWord, ...altCandidates].map((tok, idx) => ({
+      token: tok,
+      tokenId: stableTokenId(tok),
+      logit: Math.round(rawScores[idx] * 100) / 100,
+      prob: Math.round(probs[idx] * 1000) / 1000,
+      rank: idx + 1
+    }));
+
+    const windowSlice = words.slice(0, step + 1);
+    const attRaw = windowSlice.map((_, idx) => (idx === step ? 2.2 : idx === 0 ? 1.1 : Math.exp(-0.4 * (step - idx))));
+    const attSum = attRaw.reduce((a, b) => a + b, 0) || 1;
 
     forwardSteps.push({
       step: step + 1,
       inputToken: currentWord,
       predictedToken: nextWord,
-      probability: 0.72,
+      probability: topCandidates[0].prob,
       entropy,
       topCandidates,
-      attentionFocus: words.slice(0, step + 1).map((w, idx) => ({
+      attentionFocus: windowSlice.map((w, idx) => ({
         token: w,
-        weight: Math.round((idx === step ? 0.45 : idx === 0 ? 0.25 : 0.3 / Math.max(1, step)) * 100) / 100
+        weight: Math.round((attRaw[idx] / attSum) * 100) / 100
       })),
       layerActivations: [
-        { layer: 1, rmsNormMean: 1.02, attentionSparsity: 0.24, swigluPeak: 3.4 },
-        { layer: 8, rmsNormMean: 1.15, attentionSparsity: 0.52, swigluPeak: 6.8 },
-        { layer: 16, rmsNormMean: 1.34, attentionSparsity: 0.68, swigluPeak: 12.1 },
-        { layer: 24, rmsNormMean: 1.62, attentionSparsity: 0.79, swigluPeak: 18.5 },
-        { layer: 32, rmsNormMean: 1.95, attentionSparsity: 0.88, swigluPeak: 24.3 }
+        {
+          layer: 1,
+          rmsNormMean: Math.round((1 + currentWord.length * 0.03) * 100) / 100,
+          attentionSparsity: Math.round((1 / (step + 1)) * 100) / 100,
+          swigluPeak: Math.round((2.4 + currentWord.length * 0.25) * 100) / 100
+        },
+        {
+          layer: 16,
+          rmsNormMean: Math.round((1.2 + (step + 1) * 0.02) * 100) / 100,
+          attentionSparsity: Math.round((Math.min(0.95, 0.35 + step * 0.03)) * 100) / 100,
+          swigluPeak: Math.round((6.0 + entropy * 2.2) * 100) / 100
+        },
+        {
+          layer: 32,
+          rmsNormMean: Math.round((1.4 + probs[0] * 0.5) * 100) / 100,
+          attentionSparsity: Math.round((Math.min(0.98, 0.5 + (1 - probs[0]) * 0.4)) * 100) / 100,
+          swigluPeak: Math.round((10.5 + probs[0] * 4.0) * 100) / 100
+        }
       ]
     });
   }
 
-  // Generate 4 specialized Attention Head Matrices for visualization
   const tokenSlice = words.slice(0, 8);
   const attentionHeads: AttentionHeadMatrix[] = [
     {
       headIndex: 0,
-      headName: 'Head 0: Induction & Copying Head',
-      specialization: 'Detects repetitive token patterns and retrieves previously matched entities from context (In-Context Learning).',
-      weights: generateAttentionMatrix(tokenSlice, 'induction'),
+      headName: 'Head 0: Induction & Repetition Linker (Structural)',
+      specialization: 'Measures exact and predecessor token recurrences across the emitted sequence.',
+      weights: generateDeterministicAttentionMatrix(tokenSlice, 'induction'),
       tokens: tokenSlice
     },
     {
       headIndex: 4,
-      headName: 'Head 4: Syntactic & Positional Linker',
-      specialization: 'Binds immediate predecessors, punctuation, and clause boundaries to maintain grammatical coherence.',
-      weights: generateAttentionMatrix(tokenSlice, 'syntax'),
+      headName: 'Head 4: Adjacent & Delimiter Linker (Structural)',
+      specialization: 'Weights immediate predecessors, punctuation boundaries, and sequence origin.',
+      weights: generateDeterministicAttentionMatrix(tokenSlice, 'syntax'),
       tokens: tokenSlice
     },
     {
       headIndex: 12,
-      headName: 'Head 12: Multi-Step Reasoning Router',
-      specialization: 'Routes attention to quantitative operators, causal assertions, and core problem constraints.',
-      weights: generateAttentionMatrix(tokenSlice, 'reasoning'),
+      headName: 'Head 12: Logical & Quantitative Anchor (Structural)',
+      specialization: 'Highlights numeric constraints, causal connectives, and lexical stem matches.',
+      weights: generateDeterministicAttentionMatrix(tokenSlice, 'reasoning'),
       tokens: tokenSlice
     },
     {
       headIndex: 28,
-      headName: 'Head 28: Global Semantic Integrator',
-      specialization: 'Aggregates broad semantic context across the entire sequence prior to the final unembedding projection.',
-      weights: generateAttentionMatrix(tokenSlice, 'general'),
+      headName: 'Head 28: Recency-Weighted Context Envelope (Structural)',
+      specialization: 'Applies exponential recency decay over observed context tokens.',
+      weights: generateDeterministicAttentionMatrix(tokenSlice, 'general'),
       tokens: tokenSlice
     }
   ];
 
-  const executionTimeMs = Date.now() - startTime;
-  const avgEntropy = sampleStepsCount > 0 ? Math.round((cumulativeEntropy / sampleStepsCount) * 100) / 100 : 0.5;
+  const executionTimeMs = Math.max(1, Date.now() - startTime);
+  const avgEntropy = sampleStepsCount > 0 ? Math.round((cumulativeEntropy / sampleStepsCount) * 100) / 100 : 0;
+
+  const reasoningTrace = [
+    `Engine Dispatched: ${turnResult.modelUsed} (requested=${turnResult.engineId}, fallback=${turnResult.usedFallback ? 'yes' : 'no'})`,
+    `Cascade Path: ${(turnResult.fallbackChain || [turnResult.engineId]).join(' -> ')}`,
+    `Context Retrieval: ${turnResult.retrieval.experientialHits.length} experiential, ${turnResult.retrieval.semanticKnowledgeHits.length} semantic, ${turnResult.retrieval.proceduralHits.length} procedural hits`,
+    `Observed Output Inspection: ${words.length} lexical tokens (${sampleStepsCount} inspected steps, mean lexical entropy ${avgEntropy} bits, ${executionTimeMs}ms elapsed)`
+  ];
 
   return {
     prompt,
     generatedText,
-    reasoningTrace: reasoningTrace.length > 0 ? reasoningTrace : [
-      'Tokenized sequence into subwords with vocabulary index mapping.',
-      'Computed Q, K, V projections across 32 attention blocks with Grouped Query Attention (GQA).',
-      'Applied RMSNorm normalization and SwiGLU non-linear gating.',
-      'Projected final hidden state through unembedding matrix to sample next-token logits.'
-    ],
+    reasoningTrace,
     forwardSteps,
     attentionHeads,
     tokensGenerated: sampleStepsCount,

@@ -28,8 +28,11 @@ import {
   SelfCorrectionTestResult,
   GovernanceMatrixDecision,
   FrontierAgenticSystemStatus,
-  ProgrammaticToolStep
+  ProgrammaticToolStep,
+  BoundedTask,
+  ActionReceipt
 } from '../types';
+import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 
 interface FrontierAgenticSuiteViewProps {
   onNavigateToKnowledgeBase?: () => void;
@@ -63,11 +66,24 @@ export function FrontierAgenticSuiteView({ onNavigateToKnowledgeBase }: Frontier
   const [govAction, setGovAction] = useState('Delete database backup file');
   const [govResource, setGovResource] = useState('169.254.169.254/metadata');
   const [govDecision, setGovDecision] = useState<GovernanceMatrixDecision | null>(null);
+  const [layerError, setLayerError] = useState<string | null>(null);
+  const [recentTasks, setRecentTasks] = useState<BoundedTask[]>([]);
+  const [recentReceipts, setRecentReceipts] = useState<ActionReceipt[]>([]);
 
   useEffect(() => {
-    fetch('/api/agentic-layers/status')
+    fetch('/api/agentic-layers/status', { headers: getLaruaAuthHeaders() })
       .then(r => r.json())
       .then(d => { if (d.success) setSystemStatus(d.status); })
+      .catch(() => {});
+
+    fetch('/api/tasks', { headers: getLaruaAuthHeaders() })
+      .then(r => r.json())
+      .then(d => { if (Array.isArray(d.tasks)) setRecentTasks(d.tasks); })
+      .catch(() => {});
+
+    fetch('/api/receipts?limit=8', { headers: getLaruaAuthHeaders() })
+      .then(r => r.json())
+      .then(d => { if (Array.isArray(d.receipts)) setRecentReceipts(d.receipts); })
       .catch(() => {});
 
     // Initial tool search
@@ -79,7 +95,7 @@ export function FrontierAgenticSuiteView({ onNavigateToKnowledgeBase }: Frontier
     try {
       const res = await fetch('/api/agentic-layers/tool-search', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ query: q, maxResults: 6 })
       });
       if (res.ok) {
@@ -93,16 +109,21 @@ export function FrontierAgenticSuiteView({ onNavigateToKnowledgeBase }: Frontier
 
   const handleRunProgrammatic = async () => {
     setIsExecutingProgrammatic(true);
+    setLayerError(null);
     try {
       const res = await fetch('/api/agentic-layers/programmatic-exec', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ taskGoal: programmaticTask })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) setProgrammaticResult(data.result);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setProgrammaticResult(data.result);
+      } else {
+        setLayerError(data?.error || `Programmatic execution rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
+    } catch (err: any) {
+      setLayerError(err?.message || 'Programmatic execution failed');
     } finally {
       setIsExecutingProgrammatic(false);
     }
@@ -110,16 +131,21 @@ export function FrontierAgenticSuiteView({ onNavigateToKnowledgeBase }: Frontier
 
   const handleRunSwarm = async () => {
     setIsExecutingSwarm(true);
+    setLayerError(null);
     try {
       const res = await fetch('/api/agentic-layers/run-multiagent', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ objective: multiAgentObjective })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) setMultiAgentRun(data.result);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setMultiAgentRun(data.result);
+      } else {
+        setLayerError(data?.error || `Multi-agent swarm rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
+    } catch (err: any) {
+      setLayerError(err?.message || 'Multi-agent swarm failed');
     } finally {
       setIsExecutingSwarm(false);
     }
@@ -127,40 +153,50 @@ export function FrontierAgenticSuiteView({ onNavigateToKnowledgeBase }: Frontier
 
   const handleRunSelfCorrection = async () => {
     setIsTestingCorrection(true);
+    setLayerError(null);
     try {
       const res = await fetch('/api/agentic-layers/self-correct-test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ scenario: testScenario })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) setSelfCorrectionRun(data.result);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setSelfCorrectionRun(data.result);
+      } else {
+        setLayerError(data?.error || `Self-correction test rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
+    } catch (err: any) {
+      setLayerError(err?.message || 'Self-correction execution failed');
     } finally {
       setIsTestingCorrection(false);
     }
   };
 
   const handleEvaluateGovernance = async () => {
+    setLayerError(null);
     try {
       const res = await fetch('/api/agentic-layers/evaluate-governance', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ actionDescription: govAction, targetResource: govResource })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) setGovDecision(data.decision);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setGovDecision(data.decision);
+      } else {
+        setLayerError(data?.error || `Governance check failed (HTTP ${res.status}).`);
       }
-    } catch {}
+    } catch (err: any) {
+      setLayerError(err?.message || 'Governance check failed');
+    }
   };
 
   const layersList = [
-    { num: 1, title: 'Long-Horizon Work', icon: Brain, subtitle: 'Autonomous hours/days horizon execution' },
-    { num: 2, title: 'Computer Control', icon: Terminal, subtitle: 'Virtual desktop, shell & filesystem' },
+    { num: 1, title: 'Long-Horizon Work', icon: Brain, subtitle: 'Autonomous multi-step task checkpoints' },
+    { num: 2, title: 'Computer Control', icon: Terminal, subtitle: 'Sandboxed workspace & receipts' },
     { num: 3, title: 'Tool Ecosystem', icon: Layers, subtitle: 'Dynamic registry with on-demand Tool Search' },
-    { num: 4, title: 'Programmatic Tools', icon: Code2, subtitle: 'Code-based tool orchestration (3.8x faster)' },
+    { num: 4, title: 'Programmatic Tools', icon: Code2, subtitle: 'Code-based batch tool orchestration' },
     { num: 5, title: 'Multi-Agent Swarm', icon: Users, subtitle: 'Researcher + Engineer + Critic + Lead' },
     { num: 6, title: 'Self-Correction Loop', icon: RotateCcw, subtitle: 'Plan -> Test -> Fail -> Diagnose -> Auto-Fix' },
     { num: 7, title: 'Layered Memory', icon: Activity, subtitle: 'Epistemic Authority: Memory vs Authorization' },
@@ -226,6 +262,18 @@ export function FrontierAgenticSuiteView({ onNavigateToKnowledgeBase }: Frontier
 
       {/* ACTIVE LAYER CONTENT PANEL */}
       <div className="p-4 sm:p-5 bg-[#14141A] border border-white/10 rounded-2xl space-y-4">
+        {layerError && (
+          <div className="p-3 bg-red-950/40 border border-red-500/40 rounded-xl flex items-center justify-between gap-2 text-xs text-red-200">
+            <span>{layerError}</span>
+            <button
+              type="button"
+              onClick={() => setLayerError(null)}
+              className="px-2 py-0.5 rounded bg-red-500/20 hover:bg-red-500/30 text-[11px] cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         
         {/* LAYER 1: LONG-HORIZON AUTONOMOUS WORK */}
         {activeLayer === 1 && (
@@ -237,49 +285,56 @@ export function FrontierAgenticSuiteView({ onNavigateToKnowledgeBase }: Frontier
                   Layer 1: Long-Horizon Autonomous Work
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Takes a high-level goal, formulates multi-step execution graphs, saves checkpoints, and works continuously without prompting for every move.
+                  Tracks live multi-step bounded tasks, checkpoints, and step verification outcomes.
                 </p>
               </div>
               <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-purple-500/10 text-purple-300 border border-purple-500/20">
-                24/7 Background Pulse Active
+                {systemStatus?.layer1_longHorizon?.checkpointsSaved ?? recentTasks.length} Checkpoint(s)
               </span>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
               <div className="p-3 bg-white/5 border border-white/10 rounded-xl space-y-1">
-                <span className="text-[10px] text-slate-500 font-semibold uppercase">Chatbot Workflow (Legacy)</span>
-                <p className="text-slate-300 font-mono text-[11px]">&gt; "Here's some code. Please copy-paste it."</p>
-                <span className="text-[10px] text-red-400 block pt-1">Requires human prompting at every micro-step</span>
+                <span className="text-[10px] text-slate-400 font-semibold uppercase">Horizon Status</span>
+                <p className="text-slate-200 font-mono text-[11px]">
+                  {systemStatus?.layer1_longHorizon?.status || 'operational'} ({systemStatus?.layer1_longHorizon?.activeTaskHours ?? 0}h uptime)
+                </p>
+                <span className="text-[10px] text-slate-400 block pt-1">
+                  Checkpoints saved: {systemStatus?.layer1_longHorizon?.checkpointsSaved ?? 0}
+                </span>
               </div>
               <div className="p-3 bg-purple-500/10 border border-purple-500/30 rounded-xl space-y-1 md:col-span-2">
-                <span className="text-[10px] text-purple-300 font-semibold uppercase">Frontier Agentic Execution (Larua)</span>
+                <span className="text-[10px] text-purple-300 font-semibold uppercase">Last Recorded Execution Summary</span>
                 <p className="text-slate-200 font-mono text-[11px] leading-relaxed">
-                  &gt; "I inspected repo → found bug → updated 3 files → ran tests → diagnosed failing assertion → patched root cause → verified 100% pass → committed deliverable."
+                  {recentTasks[0]?.stopReason || recentTasks[0]?.objective || 'No bounded tasks recorded yet. Create a bounded task in Operations or chat to track live checkpoints.'}
                 </p>
-                <span className="text-[10px] text-emerald-400 block pt-1">Autonomous multi-step execution without stalling</span>
+                <span className="text-[10px] text-emerald-400 block pt-1">
+                  Real checkpoint tracking backed by persistent bounded task store
+                </span>
               </div>
             </div>
 
             <div className="p-3.5 bg-[#0E0E12] border border-white/5 rounded-xl space-y-2">
-              <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">AUTONOMOUS CHECKPOINT TRAJECTORY</span>
-              <div className="space-y-2">
-                {[
-                  { step: 1, title: 'Formulate Objective & Constraints', status: 'completed', time: 'T+0s' },
-                  { step: 2, title: 'Dynamic Tool Search & Workspace Inspection', status: 'completed', time: 'T+140ms' },
-                  { step: 3, title: 'Multi-Agent Subtask Delegation (Researcher + Engineer)', status: 'completed', time: 'T+310ms' },
-                  { step: 4, title: 'Programmatic Batch Execution & Test Runner', status: 'completed', time: 'T+620ms' },
-                  { step: 5, title: 'Self-Correction Loop on Failed Assertions', status: 'completed', time: 'T+840ms' },
-                  { step: 6, title: 'Epistemic Knowledge Distillation & Final Delivery', status: 'completed', time: 'T+990ms' }
-                ].map(s => (
-                  <div key={s.step} className="p-2 bg-white/5 rounded-lg flex items-center justify-between text-xs font-mono">
-                    <div className="flex items-center gap-2">
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                      <span className="text-slate-200">Step {s.step}: {s.title}</span>
+              <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">LIVE BOUNDED TASK CHECKPOINTS</span>
+              {recentTasks.length === 0 ? (
+                <p className="text-xs text-slate-500 font-mono">
+                  No bounded tasks logged yet. Ask Larua to run a multi-step plan or create one in Bounded Operations.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {recentTasks.slice(0, 5).map((task) => (
+                    <div key={task.id} className="p-2 bg-white/5 rounded-lg flex items-center justify-between text-xs font-mono">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <CheckCircle2 className={`w-3.5 h-3.5 shrink-0 ${task.status === 'completed' ? 'text-emerald-400' : 'text-amber-400'}`} />
+                        <span className="text-slate-200 truncate">{task.objective}</span>
+                      </div>
+                      <span className="text-[10px] text-slate-400 shrink-0 ml-2">
+                        {task.status} ({task.steps?.filter(s => s.status === 'completed').length || 0}/{task.steps?.length || 0})
+                      </span>
                     </div>
-                    <span className="text-[10px] text-slate-500">{s.time}</span>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -291,39 +346,49 @@ export function FrontierAgenticSuiteView({ onNavigateToKnowledgeBase }: Frontier
               <div>
                 <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                   <Terminal className="w-4 h-4 text-cyan-400" />
-                  Layer 2: Actual Computer & Environment Control
+                  Layer 2: Sandboxed Workspace & Action Control
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Operates software environments: reads/modifies files, executes virtual terminal commands, navigates web views, and handles unexpected runtime errors.
+                  Enforced containment boundary: safe workspace file reads, isolated VM self-correction checks, SSRF-guarded browsing, and cryptographic action receipts.
                 </p>
               </div>
               <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-cyan-500/10 text-cyan-300 border border-cyan-500/20">
-                Sandboxed V8 Workspace
+                {systemStatus?.layer2_computerControl?.status || 'sandboxed_enforced'}
               </span>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <div className="p-3.5 bg-[#0E0E12] border border-white/5 rounded-xl space-y-1 font-mono text-xs">
-                <span className="text-[10px] text-cyan-400 uppercase font-semibold block">VIRTUAL FILESYSTEM</span>
-                <p className="text-slate-300">/workspace (Sandboxed)</p>
+                <span className="text-[10px] text-cyan-400 uppercase font-semibold block">ALLOWED CAPABILITIES</span>
+                <p className="text-slate-300">Workspace containment active</p>
                 <div className="pt-2 text-[11px] text-slate-400 space-y-1">
-                  <div>📁 /src/components</div>
-                  <div>📁 /.sovereign_state</div>
-                  <div>📄 server.ts</div>
-                  <div>📄 persistent_knowledge_base.ts</div>
-                  <div>📄 package.json</div>
+                  <div>• Virtual FS: {systemStatus?.layer2_computerControl?.virtualFilesystemActive ? 'Active (Scoped)' : 'Restricted'}</div>
+                  <div>• Isolated VM Runner: {systemStatus?.layer2_computerControl?.virtualTerminalActive ? 'Active (node:vm)' : 'Standby'}</div>
+                  <div>• SSRF Web Gateway: {systemStatus?.layer2_computerControl?.browserViewportAvailable ? 'Active' : 'Unavailable'}</div>
                 </div>
               </div>
 
-              <div className="p-3.5 bg-[#0E0E12] border border-white/5 rounded-xl space-y-1 font-mono text-xs md:col-span-2">
-                <span className="text-[10px] text-emerald-400 uppercase font-semibold block">VIRTUAL SHELL & RUNTIME STREAM</span>
-                <div className="p-2 bg-black/60 rounded text-[11px] text-emerald-300 space-y-1 overflow-x-auto">
-                  <p>$ node --test ./tests/rate_limiter.test.ts</p>
-                  <p className="text-slate-400">&gt; Running 4 test suites against candidate algorithm...</p>
-                  <p className="text-emerald-400">✔ Pass: should allow requests within window (14ms)</p>
-                  <p className="text-emerald-400">✔ Pass: should reject requests exceeding quota (8ms)</p>
-                  <p className="text-cyan-300">Total: 4 passed, 0 failed. Execution complete.</p>
-                </div>
+              <div className="p-3.5 bg-[#0E0E12] border border-white/5 rounded-xl space-y-1.5 font-mono text-xs md:col-span-2">
+                <span className="text-[10px] text-emerald-400 uppercase font-semibold block">LIVE ACTION RECEIPTS STREAM</span>
+                {recentReceipts.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">No action receipts recorded yet.</p>
+                ) : (
+                  <div className="p-2 bg-black/60 rounded text-[11px] space-y-1.5 overflow-x-auto">
+                    {recentReceipts.slice(0, 6).map((r) => (
+                      <div key={r.id} className="flex items-center justify-between gap-2 text-slate-300">
+                        <span className="truncate">
+                          <span className={r.outcome === 'failed' || r.outcome === 'blocked' ? 'text-red-400' : 'text-emerald-400'}>
+                            [{r.outcome.toUpperCase()}]
+                          </span>{' '}
+                          {r.actionType}: {r.summary}
+                        </span>
+                        <span className="text-[10px] text-slate-500 shrink-0">
+                          {new Date(r.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -403,7 +468,7 @@ export function FrontierAgenticSuiteView({ onNavigateToKnowledgeBase }: Frontier
                 </p>
               </div>
               <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
-                3.8x Latency Reduction
+                {programmaticResult?.computeEfficiencyGain || systemStatus?.layer4_programmaticToolUse?.reductionFactorVsSingleTurn || 'Measured per batch run'}
               </span>
             </div>
 

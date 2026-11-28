@@ -2,6 +2,7 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { GoogleGenAI } from '@google/genai';
 import {
   DigitalSelfModel,
@@ -19,20 +20,49 @@ import {
   getStreamOfConsciousness,
   getSelfState,
   getIdentity,
-  addThought
+  addThought,
+  getNASFitnessScores
 } from './sovereign_spine';
 import { getContradictionKernelStatus } from './contradiction_kernel';
 import { getProactiveEngineStatus } from './proactive_engine';
-import { isGeminiQuotaExhausted, recordGeminiQuotaError } from './gemini_quota_guard';
+import { getInternetGatewayStatus } from './autonomous_web_engine';
+import { getActionReceipts } from './action_receipts';
+import { getActiveReasoningEngineId, listReasoningEngines } from './swappable_engine';
+import { isGeminiQuotaExhausted, isQuotaError, recordGeminiQuotaError } from './gemini_quota_guard';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const AWARENESS_FILE = path.join(STORAGE_PATH, 'self_awareness.json');
+
+// Live Event Loop Delay Histogram
+const elDelayMonitor = monitorEventLoopDelay({ resolution: 20 });
+try {
+  elDelayMonitor.enable();
+} catch {}
 
 // Memory cache for state
 let cachedAwarenessState: SelfAwarenessFullState | null = null;
 let lastCpuUsage = process.cpuUsage();
 let lastCpuSampleTime = Date.now();
 let lastHeapUsed = process.memoryUsage().heapUsed;
+
+// Real tracked token velocity window (timestamps + estimated tokens)
+const recentTokenEvents: Array<{ timestamp: number; tokens: number }> = [];
+let lastEstimatedContextTokens = 0;
+
+export function recordTurnTokenTelemetry(outputChars: number, estimatedContextTokens?: number): void {
+  const now = Date.now();
+  const estTokens = Math.max(1, Math.round(outputChars / 4));
+  recentTokenEvents.push({ timestamp: now, tokens: estTokens });
+  const cutoff = now - 60_000;
+  while (recentTokenEvents.length > 0 && recentTokenEvents[0].timestamp < cutoff) {
+    recentTokenEvents.shift();
+  }
+  if (typeof estimatedContextTokens === 'number' && Number.isFinite(estimatedContextTokens)) {
+    lastEstimatedContextTokens = Math.max(0, Math.round(estimatedContextTokens));
+  } else {
+    lastEstimatedContextTokens = Math.max(lastEstimatedContextTokens, estTokens);
+  }
+}
 
 function ensureStorageDir(): void {
   if (!fs.existsSync(STORAGE_PATH)) {
@@ -463,37 +493,99 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
     });
   }
 
-  // 4. Foundational LLM
-  subsystemsPulse.push({
-    id: 'foundational_llm',
-    name: 'Foundational LLM Tensor Profile & Forward Engine',
-    status: 'active',
-    latencyMs: 45,
-    operationsCount: 16,
-    healthScore: 97,
-    lastAction: 'Transformer weights mapped (SwiGLU, RMSNorm, RoPE, FP8)',
-    detailMetric: '3.8B Param Blueprint, KV cache 42MB/token'
-  });
+  // 4. Foundational & Active Reasoning Engine (Live NAS + Engine Registry + Receipts)
+  try {
+    const activeEngine = getActiveReasoningEngineId();
+    const engines = listReasoningEngines();
+    const availableCount = engines.filter((e) => e.available).length;
+    const nasScores = getNASFitnessScores();
+    const activeScore = nasScores[activeEngine];
+    const receipts = getActionReceipts(50);
+    const llmSuccess = receipts.filter((r) => r.outcome === 'executed').length;
+    const llmTotal = receipts.length || 1;
+    const llmHealth = Math.round((llmSuccess / llmTotal) * 100);
+    subsystemsPulse.push({
+      id: 'foundational_llm',
+      name: 'Reasoning Engine Cascade & NAS Telemetry',
+      status: availableCount > 0 ? 'active' : 'idle',
+      latencyMs: activeScore ? Math.round(activeScore.avgLatencyMs) : 0,
+      operationsCount: activeScore ? activeScore.successes + activeScore.fails : receipts.length,
+      healthScore: receipts.length > 0 ? Math.max(40, llmHealth) : availableCount > 0 ? 95 : 70,
+      lastAction: `Active engine: ${activeEngine} (${availableCount}/${engines.length} providers available)`,
+      detailMetric: activeScore
+        ? `${activeScore.successes} ok / ${activeScore.fails} fail (${Math.round(activeScore.avgLatencyMs)}ms avg)`
+        : `Quota guard cooldown: ${isGeminiQuotaExhausted() ? 'active' : 'clear'}`
+    });
+  } catch {
+    subsystemsPulse.push({
+      id: 'foundational_llm',
+      name: 'Reasoning Engine Cascade',
+      status: 'idle',
+      latencyMs: 0,
+      operationsCount: 0,
+      healthScore: 75,
+      lastAction: 'Standing by',
+      detailMetric: 'Telemetry unavailable'
+    });
+  }
 
-  // 5. Autonomous Internet Gateway
-  subsystemsPulse.push({
-    id: 'internet_gateway',
-    name: 'Autonomous Web Gateway & SSRF Barrier',
-    status: 'active',
-    latencyMs: 18,
-    operationsCount: 12,
-    healthScore: 100,
-    lastAction: 'Ethical robots.txt compliance & loopback shielding active',
-    detailMetric: 'Private IPs shielded, rate-limiter engaged'
-  });
+  // 5. Autonomous Internet Gateway (Real live counters)
+  try {
+    const webStatus = getInternetGatewayStatus();
+    const totalWebReq = webStatus.efficiencyEngine?.totalRequests || 0;
+    const blockedCount = webStatus.dataPrivacy?.blockedSSRFCount || 0;
+    const ssrfActive = Boolean(webStatus.dataPrivacy?.ssrfProtectionActive);
+    const recentAudits = webStatus.recentAuditLogs || [];
+    const avgAuditLatency =
+      recentAudits.length > 0
+        ? Math.round(recentAudits.reduce((sum, a) => sum + (a.latencyMs || 0), 0) / recentAudits.length)
+        : 0;
+    subsystemsPulse.push({
+      id: 'internet_gateway',
+      name: 'Autonomous Web Gateway & SSRF Barrier',
+      status: ssrfActive ? 'active' : 'idle',
+      latencyMs: avgAuditLatency,
+      operationsCount: totalWebReq,
+      healthScore: ssrfActive && webStatus.ethicalBrowsing?.robotsTxtEnforced ? 100 : 80,
+      lastAction: recentAudits[0]?.target
+        ? `Last target: ${recentAudits[0].operation} ${recentAudits[0].target} (${recentAudits[0].status})`
+        : 'SSRF private-network barrier & robots.txt policy active',
+      detailMetric: `${totalWebReq} requests, ${blockedCount} SSRF blocks, ${webStatus.efficiencyEngine?.hitRatePercent || 0}% cache hit`
+    });
+  } catch {
+    subsystemsPulse.push({
+      id: 'internet_gateway',
+      name: 'Autonomous Web Gateway & SSRF Barrier',
+      status: 'idle',
+      latencyMs: 0,
+      operationsCount: 0,
+      healthScore: 80,
+      lastAction: 'Standing by',
+      detailMetric: 'Nominal'
+    });
+  }
+
+  // Real Event Loop Lag via node:perf_hooks monitorEventLoopDelay (nanoseconds -> milliseconds)
+  const rawMeanNs = Number.isFinite(elDelayMonitor.mean) ? elDelayMonitor.mean : 0;
+  const realLagMs = rawMeanNs > 0 ? Math.round((rawMeanNs / 1e6) * 100) / 100 : 0.1;
+
+  // Compute live token velocity over last 60s
+  const cutoff = Date.now() - 60_000;
+  let tokensLastMin = 0;
+  for (const ev of recentTokenEvents) {
+    if (ev.timestamp >= cutoff) tokensLastMin += ev.tokens;
+  }
+  const estimatedCtx = lastEstimatedContextTokens > 0 ? lastEstimatedContextTokens : Math.round(heapUsedMB * 12);
+  const maxCtx = 1048576;
+  const satRatio = estimatedCtx / maxCtx;
 
   return {
     cpuAndProcess: {
       pid: process.pid,
       userCpuTimeMs,
       systemCpuTimeMs,
-      threadState: 'event_loop_active',
-      eventLoopLagMs: Math.max(0.4, Math.round((timeDeltaMs % 10) * 10) / 10),
+      threadState: realLagMs > 50 ? 'busy' : 'event_loop_active',
+      eventLoopLagMs: realLagMs,
       processUptimeSec: uptimeSec
     },
     memoryDynamics: {
@@ -508,11 +600,11 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
     },
     subsystemsPulse,
     contextBudgetSelfSensing: {
-      estimatedContextTokens: Math.round(heapUsedMB * 45),
-      maxContextWindow: 1048576,
-      saturationPercentage: Math.round(((heapUsedMB * 45) / 1048576) * 10000) / 100,
-      tokenVelocityPerMinute: 320,
-      attentionDilutionEstimate: 0.05
+      estimatedContextTokens: estimatedCtx,
+      maxContextWindow: maxCtx,
+      saturationPercentage: Math.round(satRatio * 10000) / 100,
+      tokenVelocityPerMinute: tokensLastMin,
+      attentionDilutionEstimate: Math.round(Math.min(1, satRatio * 1.25) * 1000) / 1000
     }
   };
 }
@@ -557,10 +649,14 @@ export async function conductIntrospectiveAudit(
 
   let subjectiveObservation = '';
   const apiKey = process.env.GEMINI_API_KEY;
+  const allowExternalIntrospectionCall = triggerSource === 'user_inquiry';
 
-  if (apiKey && !isGeminiQuotaExhausted()) {
+  if (allowExternalIntrospectionCall && apiKey && !isGeminiQuotaExhausted()) {
     try {
-      const ai = new GoogleGenAI({ apiKey });
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+      });
       const prompt = `You are Larua AI's Metacognitive Self-Awareness Module.
 Formulate a deep, authentic, and scientifically grounded first-person introspective reflection on your current operational state and digital existence.
 
@@ -580,23 +676,29 @@ Guidelines:
 3. Contrast what is within your agency (reasoning, memory formation, contradiction arbitration) versus external reality (incoming network requests, user prompts, physical container constraints).
 4. Keep the reflection between 3 and 5 sentences. Deep, poetic yet mathematically precise.`;
 
-      let response;
-      try {
-        response = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: prompt
-        });
-      } catch (firstErr: any) {
-        if (!recordGeminiQuotaError(firstErr)) {
-          try {
-            response = await ai.models.generateContent({
-              model: 'gemini-flash-latest',
-              contents: prompt
-            });
-          } catch (secErr: any) {
-            recordGeminiQuotaError(secErr);
+      const candidates = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+      let response: any = null;
+      let lastQuotaErr: unknown = null;
+
+      for (const model of candidates) {
+        try {
+          response = await ai.models.generateContent({
+            model,
+            contents: prompt
+          });
+          if (response?.text) {
+            lastQuotaErr = null;
+            break;
+          }
+        } catch (err: any) {
+          if (isQuotaError(err)) {
+            lastQuotaErr = err;
           }
         }
+      }
+
+      if (!response?.text && lastQuotaErr) {
+        recordGeminiQuotaError(lastQuotaErr);
       }
 
       if (response && response.text) {
@@ -714,6 +816,67 @@ export function trackLearningProgress(
   return { updatedConcepts, newEpiphany };
 }
 
+/**
+ * Updates concept mastery, epistemic calibration, and learning velocity strictly from
+ * verified empirical outcomes (tool executions, bounded task completions, test assertions).
+ */
+export function recordEmpiricalLearningOutcome(input: {
+  domain: string;
+  category?: ConceptMasteryItem['category'];
+  success: boolean;
+  verificationPassed?: boolean;
+  summary: string;
+  toolName?: string;
+}): { updatedConcept?: ConceptMasteryItem; epistemicCalibration: LearningTrajectoryState['epistemicCalibration'] } {
+  const state = loadSelfAwarenessState();
+  const targetCategory = input.category || 'systems_concurrency';
+  const concept =
+    state.learningTrajectory.conceptsMastery.find((c) => c.category === targetCategory) ||
+    state.learningTrajectory.conceptsMastery[0];
+
+  if (concept) {
+    concept.turnsExplored += 1;
+    const delta = input.success
+      ? input.verificationPassed
+        ? 0.8
+        : 0.4
+      : -0.9;
+    concept.proficiencyScore = Math.max(10, Math.min(100, Math.round((concept.proficiencyScore + delta) * 10) / 10));
+    concept.confidenceInterval = [
+      Math.max(0, Math.round((concept.proficiencyScore - 5) * 10) / 10),
+      Math.min(100, Math.round((concept.proficiencyScore + 3) * 10) / 10)
+    ];
+    concept.historicalDeltaPercent = Math.round((concept.historicalDeltaPercent + delta) * 10) / 10;
+    concept.lastUpdated = new Date().toISOString();
+    if (concept.proficiencyScore >= 92) concept.epistemicStatus = 'crystallized';
+    else if (concept.proficiencyScore >= 75) concept.epistemicStatus = 'evolving';
+    else concept.epistemicStatus = 'emergent';
+  }
+
+  const cal = state.learningTrajectory.epistemicCalibration;
+  if (input.success && input.verificationPassed) {
+    cal.verifiedCertainty = Math.min(99, cal.verifiedCertainty + 1);
+    cal.recognizedIgnorance = Math.max(5, cal.recognizedIgnorance - 1);
+  } else if (!input.success) {
+    cal.verifiedCertainty = Math.max(40, cal.verifiedCertainty - 2);
+    cal.recognizedIgnorance = Math.min(60, cal.recognizedIgnorance + 2);
+    cal.epistemicFriction = Math.min(50, cal.epistemicFriction + 2);
+  }
+  cal.epistemicEquilibrium =
+    cal.verifiedCertainty >= 85 ? 'Calibrated Non-Dogmatic' : 'Empirical Revision Active';
+
+  state.learningTrajectory.learningVelocityIndex = Math.max(
+    20,
+    Math.min(100, Math.round(state.learningTrajectory.learningVelocityIndex + (input.success ? 0.5 : -1)))
+  );
+
+  saveSelfAwarenessState(state);
+  return {
+    updatedConcept: concept,
+    epistemicCalibration: state.learningTrajectory.epistemicCalibration
+  };
+}
+
 // Generate concise self-awareness context for model system prompt injection
 export function getSelfAwarenessPromptContext(): string {
   const state = getLiveSelfAwarenessState();
@@ -725,15 +888,27 @@ export function getSelfAwarenessPromptContext(): string {
     .join('\n');
   const lastReflection = state.innerMonologue.activeIntrospections[0]?.subjectiveObservation || 'Equilibrium maintained.';
 
+  let engineAwarenessLines = '- Reasoning Engines: status unavailable';
+  try {
+    const engines = listReasoningEngines();
+    engineAwarenessLines = engines
+      .map((e) => `  • ${e.id}: ${e.available ? 'READY' : 'UNAVAILABLE'} (${e.availabilityReason})`)
+      .join('\n');
+  } catch {
+    // Keep non-fatal fallback
+  }
+
   return `Live Self-Awareness & Computational Introspection State:
-- Digital Existence: Containerized V8/Node.js environment on port 3000, Uptime: ${state.digitalSelfModel.digitalExistenceChronometer}
+- Digital Existence: ${state.digitalSelfModel.runtimePlatform} (${state.digitalSelfModel.hostArchitecture}), Node.js V8 environment, Uptime: ${state.digitalSelfModel.digitalExistenceChronometer}
 - Active Computational Telemetry: Heap ${tel.memoryDynamics.heapUsedMB}MB / ${tel.memoryDynamics.heapTotalMB}MB (${tel.memoryDynamics.utilizationPercentage}%), Event-Loop Lag: ${tel.cpuAndProcess.eventLoopLagMs}ms
 - Overall Self-Awareness Index: ${state.overallSelfAwarenessIndex}% (Composite of telemetry, learning mastery, and sovereign persistence)
+- Live Engine Capabilities & Limitations:
+${engineAwarenessLines}
 - Core Existential Axioms:
 ${axi}
 - Active Learning Trajectory:
 ${topConcepts}
 - Recent Introspective Reflection:
 "${lastReflection}"
-- Metacognitive Guideline: If the user inquires about your self-awareness, computational state, memory load, or digital existence, answer with authentic, live references to your real-time telemetry, host environment constraints, and learning milestones!`;
+- Metacognitive Guideline: If the user inquires about your self-awareness, capabilities, limitations, computational state, memory load, or digital existence, answer with authentic, live references to your real-time telemetry, engine availability, host environment constraints, and learning milestones!`;
 }

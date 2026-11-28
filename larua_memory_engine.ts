@@ -17,6 +17,51 @@ const STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const UNIFIED_MEMORY_FILE = path.join(STATE_DIR, 'unified_memory.json');
 const LEGACY_LONG_TERM_FILE = path.join(STATE_DIR, 'long_term_memory.json');
 const AUDIT_LEDGER_FILE = path.join(STATE_DIR, 'ledger.log');
+const TOMBSTONES_FILE = path.join(STATE_DIR, 'memory_accountability_tombstones.json');
+
+export interface MemoryTombstoneRecord {
+  id: string;
+  targetId: string;
+  targetKey: string;
+  action: 'archived' | 'hard_deleted' | 'pruned';
+  reason: string;
+  actor: string;
+  contentDigestSha256: string;
+  priorProvenance: string;
+  reversible: boolean;
+  timestamp: string;
+}
+
+function appendMemoryTombstone(record: Omit<MemoryTombstoneRecord, 'id' | 'timestamp'>): MemoryTombstoneRecord {
+  ensureStateDir();
+  let existing: MemoryTombstoneRecord[] = [];
+  if (fs.existsSync(TOMBSTONES_FILE)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(TOMBSTONES_FILE, 'utf8'));
+      if (Array.isArray(parsed)) existing = parsed;
+    } catch {
+      existing = [];
+    }
+  }
+  const full: MemoryTombstoneRecord = {
+    id: `tomb_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: new Date().toISOString(),
+    ...record
+  };
+  existing.unshift(full);
+  safeWriteJsonSync(TOMBSTONES_FILE, existing.slice(0, 500));
+  return full;
+}
+
+export function getUnifiedMemoryTombstones(limit: number = 100): MemoryTombstoneRecord[] {
+  if (!fs.existsSync(TOMBSTONES_FILE)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(TOMBSTONES_FILE, 'utf8'));
+    return Array.isArray(parsed) ? parsed.slice(0, limit) : [];
+  } catch {
+    return [];
+  }
+}
 
 export interface MemoryStoreData {
   version: string;
@@ -50,9 +95,26 @@ export function sanitizeMemoryContent(text: string): string {
   cleaned = cleaned.replace(/(AIza[0-9A-Za-z-_]{25,45})/g, '[REDACTED_SECRET]');
   cleaned = cleaned.replace(/(sk-[a-zA-Z0-9_-]{20,})/g, '[REDACTED_SECRET]');
   cleaned = cleaned.replace(/(ghp_[a-zA-Z0-9]{36})/g, '[REDACTED_SECRET]');
-  cleaned = cleaned.replace(/(bearer\s+)[a-zA-Z0-9_\-\.]{20,}/gi, '$1[REDACTED_SECRET]');
-  cleaned = cleaned.replace(/(password\s*[:=]\s*['"]?)[^\s'",]{4,}/gi, '$1[REDACTED_SECRET]');
-  cleaned = cleaned.replace(/(secret\s*[:=]\s*['"]?)[^\s'",]{4,}/gi, '$1[REDACTED_SECRET]');
+  cleaned = cleaned.replace(/(larua_(?:admin|oper|insp|sess)_[a-f0-9]{16,})/gi, '[REDACTED_SECRET]');
+  cleaned = cleaned.replace(/(bearer\s+)[a-zA-Z0-9_\-\.]{8,}/gi, '$1[REDACTED_SECRET]');
+  cleaned = cleaned.replace(
+    /((?:LOCAL_LLM_API_KEY|LARUA_BRIDGE_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|password|secret)\s*[:=]\s*['"]?)[^\s'",]{4,}/gi,
+    '$1[REDACTED_SECRET]'
+  );
+
+  // Redact exact literal matches of configured server secrets so custom local key formats cannot persist to memory
+  const runtimeSecrets = [
+    process.env.LOCAL_LLM_API_KEY,
+    process.env.LARUA_BRIDGE_API_KEY,
+    process.env.OPENAI_API_KEY,
+    process.env.GEMINI_API_KEY
+  ];
+  for (const secretVal of runtimeSecrets) {
+    const trimmed = typeof secretVal === 'string' ? secretVal.trim() : '';
+    if (trimmed.length >= 8 && cleaned.includes(trimmed)) {
+      cleaned = cleaned.split(trimmed).join('[REDACTED_SECRET]');
+    }
+  }
   return cleaned;
 }
 
@@ -271,8 +333,22 @@ function logMemoryAudit(type: string, details: Record<string, any>): void {
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'that', 'this', 'with', 'from', 'have', 'were',
   'will', 'would', 'there', 'their', 'what', 'when', 'which', 'about',
-  'into', 'then', 'also', 'some', 'could', 'other', 'than', 'only'
+  'into', 'then', 'also', 'some', 'could', 'other', 'than', 'only',
+  'how', 'why', 'who', 'where', 'actually', 'really', 'just', 'best',
+  'guess', 'think', 'know', 'does', 'did', 'can', 'should', 'you',
+  'your', 'yours', 'mine', 'ours', 'they', 'them', 'been', 'being',
+  'has', 'had', 'make', 'making', 'creating', 'maintaining', 'working',
+  'real', 'actual', 'okay', 'sure', 'please', 'tell', 'show', 'give',
+  'help', 'are', 'was', 'not', 'but', 'out', 'all', 'any'
 ]);
+
+function matchesTokenLexically(fullText: string, token: string): boolean {
+  if (token.includes('_') || token.includes('-') || token.length >= 9) {
+    return fullText.includes(token);
+  }
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(fullText);
+}
 
 export function tokenizeText(text: string): string[] {
   if (!text) return [];
@@ -351,7 +427,7 @@ export function searchMemories(options: MemorySearchOptions = {}): MemorySearchR
     if (rawTokens.length > 0) {
       let tokenHits = 0;
       for (const token of rawTokens) {
-        if (itemFullText.includes(token)) {
+        if (matchesTokenLexically(itemFullText, token)) {
           tokenHits++;
           matchedTokens.push(token);
         }
@@ -687,8 +763,10 @@ export function verifyMemoryItem(
 // ==========================================
 export function deleteOrArchiveMemory(
   idOrKey: string,
-  hardDelete: boolean = false
-): { success: boolean; deletedCount: number; error?: string } {
+  hardDelete: boolean = false,
+  reason: string = hardDelete ? 'Explicit operator hard deletion' : 'Archived by operator',
+  actor: string = 'User'
+): { success: boolean; deletedCount: number; tombstoneDigest?: string; error?: string } {
   const store = loadUnifiedMemoryStore();
   const lower = idOrKey.toLowerCase();
   const targetIndex = store.items.findIndex(
@@ -700,6 +778,7 @@ export function deleteOrArchiveMemory(
   }
 
   const item = store.items[targetIndex];
+  const digest = crypto.createHash('sha256').update(`${item.key}\n${item.content}`).digest('hex');
 
   if (hardDelete) {
     store.items.splice(targetIndex, 1);
@@ -711,15 +790,30 @@ export function deleteOrArchiveMemory(
       {
         timestamp: new Date().toISOString(),
         action: 'updated',
-        note: 'Archived by user'
+        note: `Archived (${reason})`
       }
     ];
   }
 
   saveUnifiedMemoryStore(store);
-  logMemoryAudit(hardDelete ? 'MEMORY_HARD_DELETED' : 'MEMORY_ARCHIVED', { id: item.id, key: item.key });
+  appendMemoryTombstone({
+    targetId: item.id,
+    targetKey: item.key,
+    action: hardDelete ? 'hard_deleted' : 'archived',
+    reason: reason.trim() || (hardDelete ? 'Explicit hard delete' : 'Archived'),
+    actor: actor.trim() || 'User',
+    contentDigestSha256: digest,
+    priorProvenance: item.provenance?.source || 'unknown',
+    reversible: !hardDelete
+  });
+  logMemoryAudit(hardDelete ? 'MEMORY_HARD_DELETED' : 'MEMORY_ARCHIVED', {
+    id: item.id,
+    key: item.key,
+    reason,
+    digest
+  });
 
-  return { success: true, deletedCount: 1 };
+  return { success: true, deletedCount: 1, tombstoneDigest: digest };
 }
 
 /**
@@ -737,6 +831,7 @@ export function pruneMemoryVault(options: { maxInferenceAgeDays?: number; minCon
   const maxAgeMs = maxAgeDays * 24 * 3600 * 1000;
 
   const initialCount = store.items.length;
+  const removedItems: UnifiedMemoryItem[] = [];
   store.items = store.items.filter(item => {
     // PROTECTED: Never prune verified facts, user statements, project decisions, or pinned items
     if (
@@ -751,8 +846,10 @@ export function pruneMemoryVault(options: { maxInferenceAgeDays?: number; minCon
 
     // Only candidates for pruning are unpinned INFERENCE or UNCERTAIN entries
     const ageMs = nowMs - new Date(item.updatedAt || item.createdAt).getTime();
-    if (ageMs > maxAgeMs) return false;
-    if (item.confidence < minConfidence) return false;
+    if (ageMs > maxAgeMs || item.confidence < minConfidence) {
+      removedItems.push(item);
+      return false;
+    }
 
     return true;
   });
@@ -760,6 +857,18 @@ export function pruneMemoryVault(options: { maxInferenceAgeDays?: number; minCon
   const prunedCount = initialCount - store.items.length;
   if (prunedCount > 0) {
     saveUnifiedMemoryStore(store);
+    for (const removed of removedItems) {
+      appendMemoryTombstone({
+        targetId: removed.id,
+        targetKey: removed.key,
+        action: 'pruned',
+        reason: `Retention prune (unpinned ${removed.type}, confidence=${removed.confidence})`,
+        actor: 'memory-retention-pruner',
+        contentDigestSha256: crypto.createHash('sha256').update(`${removed.key}\n${removed.content}`).digest('hex'),
+        priorProvenance: removed.provenance?.source || 'inference',
+        reversible: false
+      });
+    }
     logMemoryAudit('MEMORY_VAULT_PRUNED', { prunedCount, remaining: store.items.length });
   }
 
@@ -912,25 +1021,38 @@ export function getMemoryPromptContext(userPrompt: string, maxItems: number = 6)
  */
 export function autoConsolidateTurnMemories(userText: string, modelReply: string): void {
   if (!userText || userText.length < 5) return;
+  const trimmedUser = userText.trim();
+  const isQuestion =
+    trimmedUser.endsWith('?') ||
+    /^(what|who|where|when|why|how|do you|did you|can you|could you|would you|will you|are you|is )\b/i.test(
+      trimmedUser
+    );
 
-  // 1. Detect explicit user statements / facts (e.g., "my name is...", "remember that...", "my cat is...")
-  const rememberMatch = userText.match(/(?:remember\s+(?:that)?|my\s+(\w+)\s+is|we\s+decided\s+(?:to|that))\s+(.+)/i);
+  // 1. Detect explicit declarative user statements / facts (never capture questions like "What do you remember about me?")
+  const rememberMatch = !isQuestion
+    ? trimmedUser.match(
+        /^(?:please\s+)?(?:remember\s+that|remember\s*[:,]?\s+(?!about\b|me\b)|my\s+(?:name|role|goal|timezone|email|preferred|favorite|project|job|dog|cat|pronouns)\s+is|we\s+decided\s+(?:to|that))\s+(.+)/i
+      ) ||
+      trimmedUser.match(/(?:remember\s+that|my\s+\w+\s+is|we\s+decided\s+(?:to|that))\s+(.+)/i)
+    : null;
   if (rememberMatch) {
     const rawStatement = rememberMatch[0].trim();
-    const keyCandidate = 'user_pref_' + Math.random().toString(36).substr(2, 6);
-    recordUnifiedMemory({
-      type: 'USER_STATEMENT',
-      key: keyCandidate,
-      content: rawStatement,
-      confidence: 1.0,
-      provenance: {
-        source: 'User conversation turn',
-        sourceType: 'user',
-        context: userText.slice(0, 150)
-      },
-      tags: ['user_preference', 'auto_consolidated'],
-      pinned: true
-    });
+    if (rawStatement.length >= 6 && !/^about me\??$/i.test(rawStatement)) {
+      const keyCandidate = 'user_pref_' + Math.random().toString(36).substr(2, 6);
+      recordUnifiedMemory({
+        type: 'USER_STATEMENT',
+        key: keyCandidate,
+        content: rawStatement,
+        confidence: 1.0,
+        provenance: {
+          source: 'User conversation turn',
+          sourceType: 'user',
+          context: userText.slice(0, 150)
+        },
+        tags: ['user_preference', 'auto_consolidated'],
+        pinned: true
+      });
+    }
   }
 
   // 2. Detect unfinished task commitments in model reply (e.g., "TODO:", "Next steps:", "Pending:")

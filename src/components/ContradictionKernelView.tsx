@@ -23,6 +23,7 @@ import {
   ContradictionItem,
   ContradictionProtocol
 } from '../types';
+import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 
 export function ContradictionKernelView() {
   const [status, setStatus] = useState<ContradictionKernelStatus | null>(null);
@@ -77,7 +78,7 @@ export function ContradictionKernelView() {
     try {
       const res = await fetch('/api/contradictions/analyze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           claimA: claimA.trim(),
           claimB: claimB.trim(),
@@ -132,7 +133,7 @@ export function ContradictionKernelView() {
 
       const res = await fetch('/api/contradictions/resolve', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           id: activeAnalysisItem.id,
           protocol,

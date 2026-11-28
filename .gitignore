@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+.sovereign_state/
+.memory.json
+logs/

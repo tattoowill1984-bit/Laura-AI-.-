@@ -49,6 +49,17 @@ import {
   getStreamOfConsciousness,
   distillPostTrainingInsights
 } from './sovereign_spine.js';
+import { verifyIdentityManifestChain } from './identity_manifest.js';
+import { verifyHistoricalJournalChain } from './open_memory_store.js';
+import { getActionReceipts } from './action_receipts.js';
+import { getDefenseState } from './ransomware_defense_engine.js';
+import { runReminderMonitorTick } from './reminders_engine.js';
+import { listReasoningEngines } from './swappable_engine.js';
+import {
+  distillExplorationFinding,
+  executeFollowThroughCycle
+} from './assistant_followup_engine.js';
+import { runProactiveLogisticsScan } from './logistics_planner.js';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const EXECUTIVE_FILE = path.join(STORAGE_PATH, 'executive_state.json');
@@ -125,14 +136,21 @@ export function getUnifiedExecutiveState(): UnifiedExecutiveState {
   const foundational = FOUNDATIONAL_ARCHITECTURE;
   const sovereignMemories = getLongTermMemory();
 
-  // Calculate composite health score across all 6 subsystems
+  // Calculate composite health score across all 6 subsystems from live state
   const heap = awareness.computationalTelemetry.memoryDynamics;
   const heapHealth = heap.gcPressureStatus === 'nominal' ? 100 : heap.gcPressureStatus === 'elevated' ? 85 : 60;
   const contradictionHealth = contradiction.enabled ? 98 : 70;
-  const proactiveHealth = proactive.metrics.autonomousSuccessRate >= 80 ? 96 : 85;
+  const proactiveHealth = proactive.metrics.totalAnticipated === 0 ? 95 : Math.max(70, proactive.metrics.autonomousSuccessRate);
   const webHealth = web.ethicalBrowsing.robotsTxtEnforced && web.dataPrivacy.ssrfProtectionActive ? 99 : 80;
-  const foundationalHealth = 95;
-  const sovereignHealth = Math.min(100, Math.max(70, 80 + sovereignMemories.length * 2));
+  const enginesAvailable = listReasoningEngines().filter((e) => e.available).length;
+  const foundationalHealth = Math.min(100, 75 + enginesAvailable * 6);
+  const manifestValid = verifyIdentityManifestChain().valid;
+  const journalValid = verifyHistoricalJournalChain().valid;
+  const defenseActive = getDefenseState().canaryIntact;
+  const sovereignHealth =
+    manifestValid && journalValid && defenseActive
+      ? Math.min(100, Math.max(75, 80 + sovereignMemories.length))
+      : 55;
 
   const compositeHealth = Math.round(
     (heapHealth + contradictionHealth + proactiveHealth + webHealth + foundationalHealth + sovereignHealth) / 6
@@ -321,14 +339,32 @@ export async function executeAutonomousBackgroundPulse(
       c => c.epistemicStatus === 'emergent' && c.proficiencyScore < 65
     );
 
-    if (data.isAutonomousRunning && emergentConcepts.length > 0 && Math.random() < 0.3) {
+    let explorationStoredKey: string | undefined;
+    if (data.isAutonomousRunning && emergentConcepts.length > 0 && cycleNumber % 5 === 0) {
       const targetConcept = emergentConcepts[0];
       try {
-        await autonomousSearch(targetConcept.conceptName, 2, aiClient || null);
+        const searchRes = await autonomousSearch(targetConcept.conceptName, 2, aiClient || null);
         webEngaged = true;
-        actionsTaken.push(`Autonomous curiosity crawl conducted on: "${targetConcept.conceptName}"`);
-      } catch (searchErr) {
-        // Silently handled
+        if (searchRes.success && Array.isArray(searchRes.results) && searchRes.results.length > 0) {
+          const distilled = distillExplorationFinding({
+            conceptName: targetConcept.conceptName,
+            category: targetConcept.category,
+            searchResults: searchRes.results
+          });
+          if (distilled) {
+            explorationStoredKey = distilled.storedKey;
+            executiveEvents.emit('assistant_notice', [distilled.notice]);
+            actionsTaken.push(
+              `Explored "${targetConcept.conceptName}" and learned into semantic note "${distilled.storedKey}"`
+            );
+          } else {
+            actionsTaken.push(`Scheduled epistemic search conducted on: "${targetConcept.conceptName}"`);
+          }
+        } else {
+          actionsTaken.push(`Scheduled epistemic search conducted on: "${targetConcept.conceptName}"`);
+        }
+      } catch {
+        // Handled cleanly
       }
     } else {
       actionsTaken.push(`Internet gateway verified: SSRF containment and robots.txt filter nominal`);
@@ -340,10 +376,12 @@ export async function executeAutonomousBackgroundPulse(
       subsystem: 'Autonomous Web Gateway',
       status: 'completed',
       latencyMs: Date.now() - s3Start,
-      details: webEngaged
+      details: explorationStoredKey
+        ? `Explored & distilled grounded web findings into "${explorationStoredKey}"`
+        : webEngaged
         ? `Autonomously explored live web index for conceptual grounding`
         : `SSRF barriers active, 0 security leaks, ${webStatus.efficiencyEngine.hitRatePercent}% cache hit rate`,
-      data: { webEngaged, totalRequests: webStatus.efficiencyEngine.totalRequests }
+      data: { webEngaged, explorationStoredKey, totalRequests: webStatus.efficiencyEngine.totalRequests }
     });
 
     // -------------------------------------------------------------
@@ -366,6 +404,15 @@ export async function executeAutonomousBackgroundPulse(
     // STAGE 5: PROACTIVE ANTICIPATION & TASK EXECUTION
     // -------------------------------------------------------------
     const s5Start = Date.now();
+    if (data.isAutonomousRunning) {
+      try {
+        await scanAndAnticipateTasks({
+          activeMemories: getLongTermMemory().map((m) => ({ key: m.key, content: m.content }))
+        });
+      } catch (scanErr) {
+        console.warn('[AutonomousExecutive] Proactive anticipation scan notice:', scanErr);
+      }
+    }
     const allTasks = loadProactiveTasks();
     const pendingEligible = allTasks.filter(
       t => (t.status === 'anticipated' || t.status === 'queued')
@@ -382,19 +429,61 @@ export async function executeAutonomousBackgroundPulse(
       } catch (pErr) {
         console.warn('[AutonomousExecutive] Task execution warning:', pErr);
       }
-    } else {
-      actionsTaken.push('Proactive queue evaluated: all critical anticipatory tasks up to date');
+    }
+
+    let followThroughSummary = '';
+    try {
+      const ft = await executeFollowThroughCycle({
+        isAutonomousRunning: data.isAutonomousRunning,
+        allowWebExplore: data.isAutonomousRunning
+      });
+      if (ft.advancedTask) {
+        executedTaskCount += 1;
+        actionsTaken.push(
+          `Followed through on bounded task "${ft.advancedTask.objective.slice(0, 50)}" (${ft.advancedTask.status}, ${ft.advancedTask.stepsExecuted}/${ft.advancedTask.maxSteps} steps)`
+        );
+      }
+      if (ft.checkedCommitments.length > 0) {
+        actionsTaken.push(`Checked ${ft.checkedCommitments.length} open follow-up commitment(s)`);
+      }
+      if (ft.newlyCreatedNotices.length > 0) {
+        executiveEvents.emit('assistant_notice', ft.newlyCreatedNotices);
+        followThroughSummary = `${ft.newlyCreatedNotices.length} new notice(s) surfaced`;
+      }
+    } catch (ftErr) {
+      console.warn('[AutonomousExecutive] Follow-through warning:', ftErr);
+    }
+
+    if (data.isAutonomousRunning) {
+      try {
+        const logScan = await runProactiveLogisticsScan({ autoProvisionMissingPrep: true });
+        if (logScan.autoActionsTaken.length > 0) {
+          executedTaskCount += logScan.autoActionsTaken.length;
+          actionsTaken.push(...logScan.autoActionsTaken);
+        }
+        if (logScan.brief.conflictsCount > 0) {
+          actionsTaken.push(
+            `Logistics monitor flagged ${logScan.brief.conflictsCount} schedule/readiness conflict(s)`
+          );
+        }
+      } catch (logErr) {
+        console.warn('[AutonomousExecutive] Proactive logistics scan warning:', logErr);
+      }
+    }
+
+    if (executedTaskCount === 0 && !followThroughSummary) {
+      actionsTaken.push('Proactive queue & follow-through commitments up to date');
     }
 
     stages.push({
       stageKey: 'proactive_anticipation',
-      label: 'Anticipatory Task Dispatch & Artifact Execution',
+      label: 'Anticipatory Task Dispatch & Follow-Through',
       subsystem: 'Proactive Task Engine',
       status: 'completed',
       latencyMs: Date.now() - s5Start,
       details: executedTaskCount > 0
-        ? `Materialized 1 anticipated deliverable into sovereign storage`
-        : `Anticipation active (${allTasks.filter(t => t.status === 'completed').length} completed total)`,
+        ? `Executed ${executedTaskCount} autonomous proactive/bounded step(s)${followThroughSummary ? ` (${followThroughSummary})` : ''}`
+        : followThroughSummary || `Anticipation & follow-through active (${allTasks.filter(t => t.status === 'completed').length} completed total)`,
       data: { executedCount: executedTaskCount }
     });
 
@@ -411,6 +500,15 @@ export async function executeAutonomousBackgroundPulse(
     } catch (auditErr) {
       console.warn('[AutonomousExecutive] Introspective audit warning:', auditErr);
     }
+
+    // Check due reminders cleanly on each background pulse
+    try {
+      const remTick = runReminderMonitorTick(Date.now());
+      if (remTick.newlyTriggered.length > 0) {
+        executiveEvents.emit('reminders_triggered', remTick.newlyTriggered);
+        actionsTaken.push(`Triggered ${remTick.newlyTriggered.length} due reminder(s)`);
+      }
+    } catch {}
 
     // Feed a thought to the stream of consciousness
     addThought(
@@ -429,6 +527,28 @@ export async function executeAutonomousBackgroundPulse(
     });
     actionsTaken.push(`Consolidated introspective telemetry into Sovereign Spine`);
 
+    // Compute live cryptographic & operational integrity score
+    const manifestValid = verifyIdentityManifestChain().valid;
+    const journalValid = verifyHistoricalJournalChain().valid;
+    const defenseState = getDefenseState();
+    const recentReceipts = getActionReceipts(25);
+    const failedReceipts = recentReceipts.filter((r) => r.outcome === 'failed').length;
+    const receiptSuccessRate = recentReceipts.length > 0
+      ? (recentReceipts.length - failedReceipts) / recentReceipts.length
+      : 1;
+    const liveIntegrityScore = Math.max(
+      0,
+      Math.min(
+        100,
+        Math.round(
+          (manifestValid ? 35 : 0) +
+            (journalValid ? 35 : 0) +
+            (defenseState.canaryIntact && !defenseState.containmentActive ? 20 : 5) +
+            receiptSuccessRate * 10
+        )
+      )
+    );
+
     // Create the full cycle record
     const cycleRecord: UnifiedCognitiveCycleRecord = {
       id: `ucc_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
@@ -437,7 +557,7 @@ export async function executeAutonomousBackgroundPulse(
       trigger,
       totalLatencyMs: Date.now() - startTime,
       stages,
-      overallIntegrityScore: 99,
+      overallIntegrityScore: liveIntegrityScore,
       actionsTaken,
       dialecticalProtocolApplied: protocolApplied,
       webGroundingEngaged: webEngaged,

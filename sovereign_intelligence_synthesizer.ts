@@ -1,28 +1,370 @@
-// sovereign_intelligence_synthesizer.ts - Resilient Local Intelligence Synthesis Engine
-// Generates rich, authoritative, context-aware responses with zero external network dependencies,
-// eliminating timeout errors and providing instant 100% uptime intelligence.
+// sovereign_intelligence_synthesizer.ts - Built-In Conversational & Epistemic Synthesizer
+// Enables Larua to converse naturally, manage memory, inspect plain-text attachments,
+// summarize fetched public webpages, resolve tensions honestly, and stay seamless across fallbacks.
 
+import { queryKnowledgeBase } from './persistent_knowledge_base.js';
+import { getLongTermMemory } from './sovereign_spine.js';
+import { searchMemories } from './larua_memory_engine.js';
+import { getWorkingWindow, retrieveSixTierMemorySlice } from './open_memory_store.js';
+import { getCenturyMemorySystem, nowUtcTs } from './century_memory.js';
+import { detectAndAnalyzeContradictions } from './contradiction_kernel.js';
+import { buildTemporalSnapshot } from './temporal_context.js';
+import { getRecentReflections } from './reflection_engine.js';
+import { getActiveReasoningEngineId, listReasoningEngines } from './swappable_engine.js';
 import {
-  queryKnowledgeBase,
-  getKnowledgeBaseStats
-} from './persistent_knowledge_base';
-import {
-  loadProactiveTasks
-} from './proactive_engine';
-import {
-  getLiveSelfAwarenessState
-} from './self_awareness_module';
+  getLastGeminiProviderStatus,
+  getQuotaRemainingCooldownSec,
+  isGeminiQuotaExhausted,
+  type ClassifiedProviderError
+} from './gemini_quota_guard.js';
+import { loadLlmConnectionState } from './llm_connection_manager.js';
+import { getAssistantBriefingSnapshot } from './assistant_followup_engine.js';
+import { listReminders, getOverdueReminders } from './reminders_engine.js';
+import { loadBoundedTasks } from './bounded_tasks.js';
+import { dispatchCompanionChatTool } from './larua_control_bridge.js';
+import { recordActionReceipt } from './action_receipts.js';
+import { buildPersistentIdentityContinuitySnapshot } from './assistant_continuity_snapshot.js';
+import type { ActionReceipt } from './src/types.js';
+
+export interface SovereignBrowseSummary {
+  url: string;
+  title: string;
+  readingTimeMinutes: number;
+  keyPoints: string[];
+  extractedText: string;
+}
+
+export interface SovereignAttachmentSummary {
+  name?: string;
+  mimeType: string;
+  data: string;
+  size?: number;
+}
 
 export interface SovereignSynthesisContext {
   history?: Array<{ role: string; content: string }>;
   systemInstruction?: string;
   userEmail?: string;
   activeDomain?: string;
+  attachments?: SovereignAttachmentSummary[];
+  browseData?: SovereignBrowseSummary | null;
+  createdReminder?: { id: string; title: string; dueAt: string; timezone: string } | null;
+  savedMemories?: Array<{ key: string; content: string }>;
+  authorizedByUser?: boolean;
+  googleAccessToken?: string;
+  onToolExecuted?: (event: {
+    toolName: string;
+    args: Record<string, unknown>;
+    result: { success: boolean; data?: any; error?: string };
+    receipt: ActionReceipt;
+  }) => void;
+  diagnosticContext?: {
+    requestedEngine?: string;
+    activeModelName?: string;
+    failures?: ClassifiedProviderError[];
+    openAiConfigured?: boolean;
+    autoFallbackEnabled?: boolean;
+    customBaseDir?: string;
+  };
+}
+
+interface DeterministicRouteMatch {
+  toolName: string;
+  args: Record<string, unknown>;
+}
+
+function normalizeConversationalPrefix(prompt: string): string {
+  let current = (prompt || '').trim();
+  for (let i = 0; i < 3; i++) {
+    const next = current
+      .replace(/^(?:hey\s+larua|larua)[,:\s]+/i, '')
+      .replace(/^(?:can\s+you|could\s+you|would\s+you|will\s+you)\s+/i, '')
+      .replace(/^(?:please|kindly|just|go\s+ahead\s+and|i\s+need\s+you\s+to|i\s+want\s+you\s+to)\s+/i, '')
+      .trim();
+    if (next === current) break;
+    current = next;
+  }
+  return current.replace(/[?!.]+$/g, '').trim();
+}
+
+function matchDeterministicToolIntent(prompt: string): DeterministicRouteMatch | null {
+  const rawTrimmed = (prompt || '').trim();
+  if (!rawTrimmed) return null;
+  const trimmed = normalizeConversationalPrefix(rawTrimmed);
+  if (!trimmed) return null;
+
+  // 1. Directory listing
+  const dirCmdMatch = trimmed.match(/^(?:list|ls)(?:\s+(?:files(?:\s+in)?|dir(?:ectory)?))?(?:\s+([^\s]+))?$/i);
+  const showDirMatch = trimmed.match(/^show\s+(?:files(?:\s+in)?|dir(?:ectory)?)(?:\s+([^\s]+))?$/i);
+  const dirMatch = dirCmdMatch || showDirMatch;
+  if (dirMatch) {
+    return { toolName: 'larua_list_directory', args: { path: dirMatch[1] || '.' } };
+  }
+
+  // 2. File inspection (skip URLs so Section 2 web browse handles them)
+  const fileMatch = trimmed.match(/^(?:inspect|read|open|cat|view)\s+(?:file\s+)?([^\s]+)$/i);
+  if (fileMatch && !/^https?:\/\//i.test(fileMatch[1])) {
+    return { toolName: 'larua_inspect_file', args: { path: fileMatch[1] } };
+  }
+
+  // 3. Health & Diagnostics
+  if (/^(?:check\s+health|health\s+check|system\s+health|check\s+engine\s+health)$/i.test(trimmed)) {
+    return { toolName: 'larua_get_health', args: {} };
+  }
+  if (/^(?:run\s+(?:system\s+)?diagnostics|system\s+status|diagnostics)$/i.test(trimmed)) {
+    return { toolName: 'larua_get_diagnostics', args: {} };
+  }
+
+  // 4. Reminders, Follow-ups, Communications, Memory, Tool Search & Web Search
+  if (/^(?:list|show|check)\s+overdue\s+reminders$/i.test(trimmed)) {
+    return { toolName: 'larua_manage_reminder', args: { action: 'list_overdue' } };
+  }
+  if (/^(?:list|show|check)\s+(?:my\s+)?reminders$/i.test(trimmed)) {
+    return { toolName: 'larua_list_reminders', args: {} };
+  }
+  const snoozeRemMatch = trimmed.match(/^snooze\s+reminder\s+([a-zA-Z0-9_-]+)(?:\s+(?:for\s+)?(\d+)\s*(?:m|min|mins|minutes?)?)?$/i);
+  if (snoozeRemMatch) {
+    return {
+      toolName: 'larua_manage_reminder',
+      args: { action: 'snooze', id: snoozeRemMatch[1], snoozeMinutes: snoozeRemMatch[2] ? Number(snoozeRemMatch[2]) : 15 }
+    };
+  }
+  const completeRemMatch = trimmed.match(/^(?:complete|finish|done)\s+reminder\s+([a-zA-Z0-9_-]+)$/i);
+  if (completeRemMatch) {
+    return { toolName: 'larua_manage_reminder', args: { action: 'complete', id: completeRemMatch[1] } };
+  }
+  const dismissRemMatch = trimmed.match(/^dismiss\s+reminder\s+([a-zA-Z0-9_-]+)$/i);
+  if (dismissRemMatch) {
+    return { toolName: 'larua_manage_reminder', args: { action: 'dismiss', id: dismissRemMatch[1] } };
+  }
+  const deleteRemMatch = trimmed.match(/^(?:delete|remove)\s+reminder\s+([a-zA-Z0-9_-]+)$/i);
+  if (deleteRemMatch) {
+    return { toolName: 'larua_manage_reminder', args: { action: 'delete', id: deleteRemMatch[1] } };
+  }
+
+  if (/^(?:list|show|check)\s+(?:open\s+)?(?:follow-?ups|commitments|assistant\s+briefing)$/i.test(trimmed)) {
+    return { toolName: 'larua_manage_followup', args: { action: 'list_followups' } };
+  }
+  const completeCommitMatch = trimmed.match(/^(?:complete|finish|resolve)\s+(?:commitment|follow-?up)\s+([a-zA-Z0-9_-]+)$/i);
+  if (completeCommitMatch) {
+    return {
+      toolName: 'larua_manage_followup',
+      args: { action: 'complete_commitment', commitmentId: completeCommitMatch[1], evidenceSummary: 'Completed via user command' }
+    };
+  }
+  const createCommitMatch = trimmed.match(/^(?:track|create)\s+(?:follow-?up|commitment)(?:\s+(?:for|on|to))?\s+(.+)$/i);
+  if (createCommitMatch && createCommitMatch[1].trim()) {
+    return {
+      toolName: 'larua_manage_followup',
+      args: { action: 'create_commitment', title: createCommitMatch[1].trim(), checkStrategy: 'memory_and_workspace' }
+    };
+  }
+
+  // 4.5 Proactive Planning & Logistics
+  if (/^(?:check|scan|show)\s+(?:schedule\s+conflicts?|conflicts?|buffer\s+conflicts?)$/i.test(trimmed)) {
+    return { toolName: 'larua_manage_logistics', args: { action: 'check_conflicts' } };
+  }
+  if (/^(?:check\s+)?(?:logistics\s+readiness|schedule\s+readiness|readiness\s+brief|run\s+logistics\s+scan)$/i.test(trimmed)) {
+    return { toolName: 'larua_manage_logistics', args: { action: 'scan' } };
+  }
+  if (/^(?:list|show|check)\s+(?:my\s+)?logistics\s+plans?$/i.test(trimmed)) {
+    return { toolName: 'larua_manage_logistics', args: { action: 'list' } };
+  }
+  const coordPlanMatch = trimmed.match(/^coordinate\s+(?:logistics\s+)?plan\s+([a-zA-Z0-9_-]+)$/i);
+  if (coordPlanMatch) {
+    return { toolName: 'larua_manage_logistics', args: { action: 'coordinate', planId: coordPlanMatch[1] } };
+  }
+  const planLogisticsMatch = trimmed.match(/^(?:plan\s+logistics(?:\s+for)?|organize\s+logistics(?:\s+for)?|prepare\s+logistics(?:\s+for)?)\s+(.+)$/i);
+  if (planLogisticsMatch && planLogisticsMatch[1].trim()) {
+    return {
+      toolName: 'larua_plan_logistics',
+      args: { title: planLogisticsMatch[1].trim(), objective: planLogisticsMatch[1].trim(), autoProvisionReminders: true }
+    };
+  }
+
+  const memSearchMatch = trimmed.match(/^(?:search|query)\s+(?:my\s+)?memory\s+(?:for\s+)?(.+)$/i);
+  if (memSearchMatch && memSearchMatch[1].trim()) {
+    return { toolName: 'larua_search_memory', args: { query: memSearchMatch[1].trim(), limit: 8 } };
+  }
+
+  if (/^(?:sms|twilio)\s+status$/i.test(trimmed)) {
+    return { toolName: 'larua_sms_manage', args: { action: 'status' } };
+  }
+  if (/^(?:sms|text)\s+history$/i.test(trimmed)) {
+    return { toolName: 'larua_sms_manage', args: { action: 'history' } };
+  }
+  const smsSendMatch = rawTrimmed.match(/^(?:(?:hey\s+)?larua[,:\s]+)?(?:can you\s+|please\s+)?(?:send\s+(?:an?\s+)?(?:sms|text)|text)\s+(?:to\s+)?([^\s:]+)\s*:\s*([\s\S]+)$/i);
+  if (smsSendMatch && smsSendMatch[1] && smsSendMatch[2].trim()) {
+    return { toolName: 'larua_sms_manage', args: { action: 'send', to: smsSendMatch[1].trim(), body: smsSendMatch[2].trim() } };
+  }
+  if (/^(?:list|show)\s+contacts$/i.test(trimmed)) {
+    return { toolName: 'larua_sms_manage', args: { action: 'contacts' } };
+  }
+  if (/^(?:email|gmail)\s+history$/i.test(trimmed)) {
+    return { toolName: 'larua_email_manage', args: { action: 'history' } };
+  }
+  if (/^(?:check|list|read)\s+(?:my\s+)?(?:latest\s+|unread\s+|recent\s+)?(?:email|emails|inbox|gmail)$/i.test(trimmed)) {
+    return { toolName: 'larua_email_manage', args: { action: 'list', maxResults: 10 } };
+  }
+  const emailSearchMatch = trimmed.match(/^search\s+(?:my\s+)?(?:email|emails|gmail)\s+(?:for\s+)?(.+)$/i);
+  if (emailSearchMatch && emailSearchMatch[1].trim()) {
+    return { toolName: 'larua_email_manage', args: { action: 'search', query: emailSearchMatch[1].trim(), maxResults: 10 } };
+  }
+  const emailSendMatch = rawTrimmed.match(/^(?:(?:hey\s+)?larua[,:\s]+)?(?:can you\s+|please\s+)?(send|draft)\s+(?:an?\s+)?email\s+to\s+([^\s]+)\s+subject\s+([^:]+)\s*:\s*([\s\S]+)$/i);
+  if (emailSendMatch) {
+    return {
+      toolName: 'larua_email_manage',
+      args: {
+        action: emailSendMatch[1].toLowerCase() === 'draft' ? 'draft' : 'send',
+        to: emailSendMatch[2].trim(),
+        subject: emailSendMatch[3].trim(),
+        body: emailSendMatch[4].trim()
+      }
+    };
+  }
+  const searchToolsMatch = trimmed.match(/^(?:search|find|list)\s+tools(?:\s+(?:for\s+)?(.+))?$/i);
+  if (searchToolsMatch) {
+    return { toolName: 'larua_search_tools', args: { query: (searchToolsMatch[1] || '').trim() } };
+  }
+  const webSearchMatch = trimmed.match(/^(?:web\s+search|search\s+(?:the\s+)?web\s+(?:for)?)\s+(.+)$/i);
+  if (webSearchMatch && webSearchMatch[1].trim().length > 0) {
+    return { toolName: 'larua_web_search', args: { query: webSearchMatch[1].trim() } };
+  }
+
+  // 5. Run or create bounded task
+  const runTaskMatch = trimmed.match(/^run\s+(?:bounded\s+)?task\s+([a-zA-Z0-9_-]+)$/i);
+  if (runTaskMatch) {
+    return { toolName: 'larua_run_bounded_task', args: { taskId: runTaskMatch[1] } };
+  }
+
+  const fullTaskMatch = trimmed.match(
+    /^(?:complete\s+task|execute\s+end-to-end|create\s+and\s+complete\s+task|run\s+task\s+for)\s+(.+)$/i
+  );
+  if (fullTaskMatch && fullTaskMatch[1].trim().length > 0) {
+    return {
+      toolName: 'larua_create_bounded_task',
+      args: { objective: fullTaskMatch[1].trim(), runToCompletion: true, maxSteps: 6 }
+    };
+  }
+
+  const investigateMatch = trimmed.match(
+    /^(?:investigate|research|audit|create\s+(?:and\s+run\s+)?bounded\s+task\s+(?:for|on)?)\s+(.+)$/i
+  );
+  if (investigateMatch && investigateMatch[1].trim().length > 0) {
+    return {
+      toolName: 'larua_create_bounded_task',
+      args: { objective: investigateMatch[1].trim(), autoRun: true, maxSteps: 6 }
+    };
+  }
+
+  // 6. Direct File Write / Delete / Move (requires authorized owner context or explicitApproval)
+  const writeMatch = rawTrimmed.match(/^(?:write|create|save)\s+file\s+([^\s:]+)\s*:\s*([\s\S]+)$/i);
+  if (writeMatch && writeMatch[1]) {
+    return {
+      toolName: 'larua_write_file',
+      args: { path: writeMatch[1].trim(), content: writeMatch[2] }
+    };
+  }
+  const deleteMatch = trimmed.match(/^(?:delete|remove)\s+file\s+([^\s]+)$/i);
+  if (deleteMatch && deleteMatch[1]) {
+    return { toolName: 'larua_delete_file', args: { path: deleteMatch[1].trim() } };
+  }
+  const moveMatch = trimmed.match(/^(?:move|rename)\s+file\s+([^\s]+)\s+to\s+([^\s]+)$/i);
+  if (moveMatch && moveMatch[1] && moveMatch[2]) {
+    return { toolName: 'larua_move_file', args: { source: moveMatch[1].trim(), destination: moveMatch[2].trim() } };
+  }
+
+  // 7. Natural & Explicit Approved Bridge Commands
+  const cmdMatch = rawTrimmed.match(/^(?:run\s+command|exec):\s*(.+)$/i);
+  if (cmdMatch && cmdMatch[1].trim().length > 0) {
+    return { toolName: 'larua_run_command', args: { command: cmdMatch[1].trim() } };
+  }
+  if (/^(?:run\s+tests?|npm\s+test|run\s+the\s+tests?)$/i.test(trimmed)) {
+    return { toolName: 'larua_run_command', args: { command: 'test' } };
+  }
+  if (/^(?:run\s+lint|npm\s+run\s+lint|lint\s+the\s+code)$/i.test(trimmed)) {
+    return { toolName: 'larua_run_command', args: { command: 'lint' } };
+  }
+  if (/^(?:run\s+)?typecheck$/i.test(trimmed)) {
+    return { toolName: 'larua_run_command', args: { command: 'typecheck' } };
+  }
+  if (/^(?:run\s+build|npm\s+run\s+build|build\s+(?:the\s+)?project)$/i.test(trimmed)) {
+    return { toolName: 'larua_run_command', args: { command: 'build' } };
+  }
+  if (/^git\s+status$/i.test(trimmed)) {
+    return { toolName: 'larua_run_command', args: { command: 'git-status' } };
+  }
+  if (/^git\s+diff$/i.test(trimmed)) {
+    return { toolName: 'larua_run_command', args: { command: 'git-diff' } };
+  }
+  if (/^git\s+log$/i.test(trimmed)) {
+    return { toolName: 'larua_run_command', args: { command: 'git-log' } };
+  }
+  if (/^env\s+check$/i.test(trimmed)) {
+    return { toolName: 'larua_run_command', args: { command: 'env-check' } };
+  }
+
+  return null;
+}
+
+function tryEvaluateSimpleArithmetic(text: string): string | null {
+  const cleaned = text
+    .replace(/^(what is|calculate|compute|solve|eval)\s+/i, '')
+    .replace(/\?+$/, '')
+    .trim();
+  if (!/^[0-9+\-*/().\s%]+$/.test(cleaned) || !/[+\-*/%]/.test(cleaned)) {
+    return null;
+  }
+  if (cleaned.length > 64) return null;
+  try {
+    const fn = new Function(`"use strict"; return (${cleaned});`);
+    const result = fn();
+    if (typeof result === 'number' && Number.isFinite(result)) {
+      return `${cleaned} = **${result}**`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function summarizeAttachmentsOffline(attachments: SovereignAttachmentSummary[]): string {
+  const parts: string[] = [];
+  for (const att of attachments) {
+    const name = att.name || 'attached file';
+    const mime = (att.mimeType || 'application/octet-stream').toLowerCase();
+    const isTextLike =
+      mime.startsWith('text/') ||
+      mime.includes('json') ||
+      mime.includes('xml') ||
+      mime.includes('javascript') ||
+      /\.(txt|md|markdown|json|csv|ts|tsx|js|jsx|py|html|css|log|yml|yaml|sql|sh)$/i.test(name);
+
+    if (isTextLike && att.data) {
+      try {
+        const cleanB64 = att.data.includes('base64,') ? att.data.split('base64,')[1] : att.data;
+        const decoded = Buffer.from(cleanB64, 'base64').toString('utf8');
+        const lines = decoded.split(/\r?\n/);
+        const nonEmpty = lines.filter((l) => l.trim().length > 0);
+        const previewLines = lines.slice(0, 14).join('\n').slice(0, 1200);
+        parts.push(
+          `**${name}** (${lines.length} lines, ${nonEmpty.length} non-empty):\n\`\`\`\n${previewLines}${decoded.length > 1200 || lines.length > 14 ? '\n...' : ''}\n\`\`\``
+        );
+      } catch {
+        parts.push(`**${name}** (${mime}) was received, though its text encoding could not be decoded cleanly.`);
+      }
+    } else {
+      const sizeKb = att.size ? `${Math.max(1, Math.round(att.size / 1024))} KB` : 'unknown size';
+      parts.push(
+        `I received **${name}** (${mime}, ${sizeKb}). Right now I can inspect plain text, Markdown, JSON, CSV, and code directly—if you paste the key text excerpt here, I can analyze it right away.`
+      );
+    }
+  }
+  return parts.join('\n\n');
 }
 
 /**
- * High-fidelity sovereign synthesis engine for local fallback and zero-delay reasoning.
- * Interrogates the Epistemic Knowledge Base, Proactive Engine, and Frontier Agentic layers.
+ * Natural, honest built-in conversational synthesizer & Tier 4 Sovereign Fallback Engine.
  */
 export async function synthesizeSovereignIntelligenceResponse(
   prompt: string,
@@ -31,317 +373,687 @@ export async function synthesizeSovereignIntelligenceResponse(
   const cleanPrompt = (prompt || '').trim();
   const lower = cleanPrompt.toLowerCase();
 
-  // 1. Query Persistent Knowledge Base for grounded facts & procedures
-  let kbFindings: string[] = [];
-  try {
-    const searchResults = queryKnowledgeBase({ query: cleanPrompt, limit: 4 });
-    if (searchResults && searchResults.length > 0) {
-      kbFindings = searchResults.map(r => {
-        const item = r.item;
-        const cat = item.category.toUpperCase();
-        let snippet = '';
-        if (item.category === 'fact') {
-          snippet = `${item.statement} (Source: ${item.verificationSource})`;
-        } else if (item.category === 'concept') {
-          snippet = `${item.name}: ${item.definition}`;
-        } else if (item.category === 'procedure') {
-          snippet = `${item.name}: ${item.goal} (${item.steps.length} steps)`;
-        } else if (item.category === 'user') {
-          snippet = `${item.key}: ${item.traitOrPreference}`;
-        } else if (item.category === 'experience') {
-          snippet = `${item.title}: ${item.retrospectiveAnalysis}`;
-        }
-        return `• [${cat} - ${item.authorityLevel || 'VERIFIED'}]: ${snippet}`;
+  // 1. Confirm newly created durable reminder naturally
+  if (context?.createdReminder) {
+    const rem = context.createdReminder;
+    const dueFormatted = new Date(rem.dueAt).toLocaleString('en-US', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+      timeZone: rem.timezone || 'UTC'
+    });
+    return `Got it — I saved a reminder for **${rem.title}** at **${dueFormatted}** (${rem.timezone}). I'll alert you right here in the app when it's due.`;
+  }
+
+  // 2. Summarize fetched public URL if present
+  if (context?.browseData) {
+    const b = context.browseData;
+    const points =
+      b.keyPoints.length > 0
+        ? b.keyPoints.slice(0, 5).map((p) => `- ${p}`).join('\n')
+        : b.extractedText.slice(0, 900);
+    return `Here is what I found at **${b.title}** (${b.url}, ~${b.readingTimeMinutes} min read):\n\n${points}`;
+  }
+
+  // 3. Summarize or inspect attached files if uploaded
+  if (context?.attachments && context.attachments.length > 0) {
+    const fileReport = summarizeAttachmentsOffline(context.attachments);
+    return `${fileReport}\n\nLet me know what specific part you'd like to discuss or save to memory.`;
+  }
+
+  // 4. Confirm explicit memory captures made on this turn
+  if (context?.savedMemories && context.savedMemories.length > 0) {
+    const items = context.savedMemories.map((m) => `“${m.content}”`).join(', ');
+    return `Got it — I've saved ${items} to my persistent memory so I'll remember it across future conversations.`;
+  }
+
+  // 5. Simple greetings, check-ins, acknowledgements & conversational warmth
+  if (/^(hi|hello|hey|good morning|good afternoon|good evening|howdy|yo)[\s!.,?]*$/i.test(cleanPrompt)) {
+    return `Hi! I'm **Larua**. You can ask me questions, have me explain topics step by step, ask me to remember things, share text or code files, paste a public link to read, or set reminders. What's on your mind?`;
+  }
+
+  if (/^(how are you|how's it going|how are things|how do you feel)[\s?!.,]*$/i.test(cleanPrompt)) {
+    return `Doing well and ready to help. My memory, reminders, file reader, and link fetcher are all active. What would you like to work on?`;
+  }
+
+  if (/^(thanks|thank you|thx|appreciate it|ty)[\s!.,]*$/i.test(cleanPrompt)) {
+    return `You're welcome! Let me know whenever there's something else you'd like to look at or remember.`;
+  }
+
+  if (
+    /^(better|fixed|working|are you there|you there|can you hear me|test|testing|ping|hello\?|ready|did that work)[\s?!.,]*$/i.test(
+      cleanPrompt
+    )
+  ) {
+    const lastUserTopic = Array.isArray(context?.history)
+      ? [...context.history]
+          .reverse()
+          .find((h) => h?.role === 'user' && h.content && String(h.content).trim().length > 3)?.content
+      : undefined;
+    if (lastUserTopic) {
+      return `Yes — I'm right here and responding! Earlier you mentioned *"${String(lastUserTopic).trim().slice(0, 100)}"*. What would you like to look at or ask next?`;
+    }
+    return `Yes — I'm right here and responding! What would you like to talk about or work on?`;
+  }
+
+  if (/^(ok|okay|got it|cool|nice|great|awesome|sounds good|alright|sure)[\s!.,]*$/i.test(cleanPrompt)) {
+    return `Sounds good! Just let me know what you'd like to do next.`;
+  }
+
+  // 5.5 Deterministic Tool Router (executes real tools + ActionReceipts when generative inference is unavailable)
+  const toolIntent = matchDeterministicToolIntent(cleanPrompt);
+  if (toolIntent) {
+    const result = await dispatchCompanionChatTool(toolIntent.toolName, toolIntent.args, {
+      authorizedByUser: context?.authorizedByUser === true,
+      source: 'tier4_deterministic_router',
+      googleAccessToken: context?.googleAccessToken
+    });
+
+    const receipt = recordActionReceipt({
+      actionType: 'tool_exec',
+      actor: 'larua-tier4-bridge',
+      capabilityUsed: toolIntent.toolName,
+      riskLevel: toolIntent.toolName === 'larua_run_command' ? 'medium' : 'low',
+      reversible: true,
+      rawInput: toolIntent.args,
+      summary: result.success
+        ? `Executed ${toolIntent.toolName} deterministically via Tier 4 Bridge`
+        : `Tier 4 Bridge tool ${toolIntent.toolName} failed: ${result.error || 'error'}`,
+      outcome: result.success ? 'executed' : 'failed',
+      changedTarget:
+        toolIntent.args?.path
+          ? String(toolIntent.args.path)
+          : toolIntent.toolName === 'larua_create_bounded_task' || toolIntent.toolName === 'larua_run_bounded_task'
+          ? '.sovereign_state/bounded_tasks.json'
+          : undefined,
+      reasonIfBlocked: result.success ? undefined : result.error,
+      provenance: 'Tier 4 deterministic router'
+    });
+
+    try {
+      context?.onToolExecuted?.({
+        toolName: toolIntent.toolName,
+        args: toolIntent.args,
+        result,
+        receipt
       });
-    }
-  } catch {
-    // Graceful fallback
-  }
-
-  // 2. Identity and System Overview Inquiries
-  if (
-    lower.includes('who are you') ||
-    lower.includes('what is larua') ||
-    lower.includes('your identity') ||
-    lower.includes('what can you do')
-  ) {
-    return `### **Larua Autonomous AI Engine**
-
-I am **Larua**, a sovereign, multimodal autonomous AI system built with an architecture engineered around **6 core agentic pillars** and **9 frontier agentic AI layers**:
-
-1. **Epistemic Persistent Knowledge Base**: Continuously ingests facts, concepts, runbooks, and user memories with deterministic authority tiers (*Self-Contained & Continuous Data Processing*).
-2. **Proactive Task Execution**: Anticipates user needs, executes scheduled reminders, and autonomously prepares briefings without requiring direct prompts.
-3. **Multimodal User Interface**: Processes and generates text, audio/voice interactions, and visuals with real-time streaming SSE.
-4. **Dialectical Contradiction Kernel**: Resolves contradictory inputs through evidence-weighted non-sycophantic arbitration.
-5. **Dynamic Tool & Governance Triad**: Operates under strict **Can I? vs. May I? vs. Should I?** permission gates and SSRF sandboxing.
-6. **Self-Awareness & Introspection**: Tracks computational telemetry (V8 heap, loop latency, active routines) and provides live metacognitive reflections.
-
-${kbFindings.length > 0 ? `\n**Directly Relevant Epistemic Knowledge:**\n${kbFindings.join('\n')}\n` : ''}
-How may I assist you with your tasks or system development today?`;
-  }
-
-  // 3. System Health, Diagnostics & Error Fixing Inquiries
-  if (
-    lower.includes('fix the error') ||
-    lower.includes('fix error') ||
-    lower.includes('fix the app') ||
-    lower.includes('app isn\'t functioning') ||
-    lower.includes('not working') ||
-    lower.includes('server error') ||
-    lower.includes('timeout') ||
-    lower.includes('diagnos') ||
-    lower.includes('health check') ||
-    lower.includes('status')
-  ) {
-    let awarenessInfo = '';
-    try {
-      const awareness = getLiveSelfAwarenessState();
-      awarenessInfo = `Heap: ${awareness.computationalTelemetry.memoryDynamics.heapUsedMB}MB / ${awareness.computationalTelemetry.memoryDynamics.heapTotalMB}MB | Lag: ${awareness.computationalTelemetry.cpuAndProcess.eventLoopLagMs}ms | Awareness Score: ${awareness.overallSelfAwarenessIndex}%`;
     } catch {
-      awarenessInfo = 'Healthy V8 Runtime Pool';
+      // ignore observer errors
     }
 
-    let proactiveCount = 0;
-    try {
-      const pTasks = loadProactiveTasks();
-      proactiveCount = pTasks.length;
-    } catch {
-      proactiveCount = 0;
-    }
-
-    return `### **System Diagnostics & Self-Healing Audit**
-
-**Audit Result:** All core subsystems are operational with zero-interruption self-healing active.
-
-- **Dev Server Status**: Operational on \`http://0.0.0.0:3000\` (Single-tenant Node.js process).
-- **Execution Telemetry**: ${awarenessInfo}
-- **Streaming Pipeline**: Resilient SSE architecture with automated failover and local sovereign synthesis.
-- **External Network Latency Protection**: Removed unstable blocking remote calls; replaced with instant local epistemic synthesis.
-- **Persistent Knowledge Base**: Active and storing structured facts, concepts, and runbooks.
-- **Proactive Task Engine**: Operational with ${proactiveCount} managed proactive/scheduled tasks.
-
-**Remediation Steps Applied:**
-1. **Timeout Prevention**: Stream fallback timeout handlers sanitized to prevent unhandled abort warnings.
-2. **Quota Cooldown Guard**: Automated rate-limit gatekeeper safely switches between high-tier models and sovereign reasoning engines.
-3. **Database & Knowledge Store Integrity**: Persistent JSON store synced to \`.sovereign_state/\`.
-
-Everything is fully synchronized and ready for queries, task delegation, and multimodal interactions.`;
+    const payload = result.success ? result.data ?? result : { error: result.error || 'Tool execution failed' };
+    return [
+      result.success
+        ? `**Executed deterministically (Tier 4 Bridge):** \`${toolIntent.toolName}\``
+        : `**Deterministic execution halted (Tier 4 Bridge):** \`${toolIntent.toolName}\``,
+      `**ActionReceipt:** \`${receipt.id}\` (inputHash \`${receipt.inputHash}\`)`,
+      '```json',
+      JSON.stringify(payload, null, 2).slice(0, 6000),
+      '```'
+    ].join('\n');
   }
 
-  // 4. Code Generation & Software Engineering Inquiries
-  const isCodingRequest =
-    lower.includes('code') ||
-    lower.includes('function') ||
-    lower.includes('script') ||
-    lower.includes('python') ||
-    lower.includes('typescript') ||
-    lower.includes('javascript') ||
-    lower.includes('react') ||
-    lower.includes('implement') ||
-    lower.includes('algorithm') ||
-    lower.includes('bug') ||
-    lower.includes('api') ||
-    lower.includes('endpoint');
-
-  if (isCodingRequest) {
-    let codeSample = '';
-    let explanation = '';
-
-    if (lower.includes('python')) {
-      codeSample = `\`\`\`python
-import time
-from typing import Dict, Any, List
-
-class ResilientAgentWorker:
-    """Production-grade asynchronous task handler with exponential backoff."""
-    def __init__(self, worker_id: str, max_retries: int = 3):
-        self.worker_id = worker_id
-        self.max_retries = max_retries
-        self.execution_ledger: List[Dict[str, Any]] = []
-
-    def execute_task(self, task_payload: Dict[str, Any]) -> Dict[str, Any]:
-        attempt = 0
-        while attempt < self.max_retries:
-            try:
-                # Simulated isolated execution
-                result = {
-                    "task": task_payload.get("name", "unnamed_task"),
-                    "status": "success",
-                    "processed_by": self.worker_id,
-                    "timestamp": time.time()
-                }
-                self.execution_ledger.append(result)
-                return result
-            except Exception as exc:
-                attempt += 1
-                wait_seconds = 2 ** attempt
-                time.sleep(wait_seconds)
-                if attempt >= self.max_retries:
-                    raise RuntimeError(f"Task failed after {attempt} attempts: {exc}")
-\`\`\``;
-      explanation = 'This worker pattern implements idempotent execution with exponential backoff and audit tracking.';
-    } else {
-      codeSample = `\`\`\`typescript
-/**
- * Resilient Async Pipeline Handler
- * Features: Type-safety, automated error interception, and timeout safeguards.
- */
-export interface PipelineConfig<T, R> {
-  timeoutMs?: number;
-  retries?: number;
-  validator?: (data: T) => boolean;
-  executor: (data: T) => Promise<R>;
-}
-
-export async function executeResilientPipeline<T, R>(
-  input: T,
-  config: PipelineConfig<T, R>
-): Promise<{ success: boolean; data?: R; error?: string }> {
-  const { timeoutMs = 5000, retries = 2, validator, executor } = config;
-
-  if (validator && !validator(input)) {
-    return { success: false, error: 'Validation failed for input payload' };
-  }
-
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    try {
-      const abortController = new AbortController();
-      const timer = setTimeout(() => abortController.abort(), timeoutMs);
-
-      const result = await Promise.race([
-        executor(input),
-        new Promise<never>((_, reject) =>
-          abortController.signal.addEventListener('abort', () =>
-            reject(new Error(\`Pipeline timed out after \${timeoutMs}ms\`))
-          )
-        )
-      ]);
-
-      clearTimeout(timer);
-      return { success: true, data: result };
-    } catch (err: any) {
-      if (attempt === retries) {
-        return { success: false, error: err?.message || 'Execution error' };
-      }
-      await new Promise((r) => setTimeout(r, 200 * attempt));
-    }
-  }
-
-  return { success: false, error: 'Execution exhausted retries' };
-}
-\`\`\``;
-      explanation = 'This implementation incorporates `AbortController` timeout safeguards, retry backoff, and non-throwing error envelopes.';
-    }
-
-    return `### **Software Engineering Solution**
-
-Here is a robust, modular implementation tailored for your requirement:
-
-${codeSample}
-
-**Architecture Highlights:**
-- ${explanation}
-- **Defensive Error Envelopes**: Prevents cascading unhandled rejections across the stack.
-- **Configurable Thresholds**: Clean separation of configuration, validation, and execution.
-
-${kbFindings.length > 0 ? `\n**Knowledge Base Grounding:**\n${kbFindings.join('\n')}\n` : ''}
-Let me know if you would like me to adapt this to specific dependencies or add a unit test suite!`;
-  }
-
-  // 5. Proactive Tasks & Scheduling Inquiries
+  // 6. Current date / time, elapsed time & chronological sequence
   if (
-    lower.includes('task') ||
-    lower.includes('schedule') ||
-    lower.includes('remind') ||
-    lower.includes('proactive') ||
-    lower.includes('calendar') ||
-    lower.includes('agenda')
+    /\b(what time is it|current time|what('s| is) today'?s? date|what day is it|how long (has it been|ago|since)|elapsed time|what happened (before|previously|earlier)|recent timeline|sequence of events|what('s| is) happening now)\b/i.test(
+      lower
+    )
   ) {
-    let tasksList = '';
-    try {
-      const tasks = loadProactiveTasks();
-      if (tasks.length > 0) {
-        tasksList = tasks.slice(0, 5).map(t =>
-          `- **${t.title}** (\`${t.category}\` | Status: \`${t.status}\`): ${t.description || t.triggerContext}`
-        ).join('\n');
+    const snap = buildTemporalSnapshot();
+    const lines = [
+      `**Now:** ${snap.nowLocalFormatted} (ISO: \`${snap.nowIso}\`)`,
+      `**Process uptime:** ${snap.uptimeFormatted} | **Recorded turns:** ${snap.totalTurnsRecorded}`,
+      snap.elapsedSinceLastTurnLabel
+        ? `**Elapsed since previous conversation turn:** ${snap.elapsedSinceLastTurnLabel} (${snap.lastTurnTimestamp})`
+        : '**Elapsed since previous conversation turn:** This is the first recorded turn in the current journal.'
+    ];
+    if (snap.recentEvents.length > 0) {
+      lines.push(
+        '**Previous chronological events (oldest → latest):**\n' +
+          snap.recentEvents
+            .slice(-5)
+            .map((e) => `- **${e.elapsedLabel}** (${e.source}): ${e.summary}`)
+            .join('\n')
+      );
+    }
+    if (snap.upcomingReminders.length > 0) {
+      lines.push(
+        '**Scheduled / due reminders:**\n' +
+          snap.upcomingReminders.map((r) => `- **${r.elapsedLabel}**: ${r.summary}`).join('\n')
+      );
+    }
+    return lines.join('\n\n');
+  }
+
+  // 6.5 Self-reflection, system diagnostics & live engine/provider/continuity awareness
+  if (
+    /\b(recent errors|what went wrong|evaluate your reasoning|self[- ]?reflection|lessons learned|what are your limitations|current (state|capabilities|engines)|which llms? (are )?(connected|available)|system diagnostics?|active provider|active model|connection (status|health)|quota status|engine status|diagnose)\b/i.test(
+      lower
+    )
+  ) {
+    const baseDir = context?.diagnosticContext?.customBaseDir;
+    const engines = listReasoningEngines();
+    const connState = loadLlmConnectionState(baseDir);
+    const activeEngineId = context?.diagnosticContext?.requestedEngine || getActiveReasoningEngineId(baseDir);
+    const activeModelName = context?.diagnosticContext?.activeModelName || connState.activeModelName || activeEngineId;
+    const activeHealth = connState.health?.[activeEngineId];
+    const lastGem = getLastGeminiProviderStatus();
+    const cooldownSec = getQuotaRemainingCooldownSec();
+    const reflections = getRecentReflections(4);
+    const briefing = getAssistantBriefingSnapshot(baseDir);
+    const workingWindow = getWorkingWindow(baseDir);
+    const turnFailures = context?.diagnosticContext?.failures || [];
+
+    const activeProvider =
+      activeEngineId === 'gemini-4-hydrogen' || activeEngineId === 'gemini-3.1-flash-lite'
+        ? 'Google Gemini'
+        : activeEngineId === 'local-openai-compatible'
+        ? 'Local / OpenAI-Compatible'
+        : 'Larua Local Core';
+
+    const engineLines = engines
+      .map(
+        (e) =>
+          `- **${e.label}** (\`${e.modelName}\`): ${e.available ? 'Configured/Ready' : 'Unavailable'} | Health: \`${connState.health?.[e.id]?.status || (e.available ? 'ready' : 'unavailable')}\` — ${e.availabilityReason}`
+      )
+      .join('\n');
+
+    const turnFailureLines =
+      turnFailures.length > 0
+        ? turnFailures
+            .map(
+              (f) =>
+                `- **${f.category.replace(/_/g, ' ').toUpperCase()}** on \`${f.provider}${f.model ? ` / ${f.model}` : ''}\`: ${f.summary}`
+            )
+            .join('\n')
+        : lastGem && !lastGem.ok
+        ? `- **${(lastGem.category || lastGem.errorCode || 'ERROR').toString().replace(/_/g, ' ').toUpperCase()}** on \`${lastGem.model}\`: ${lastGem.message}`
+        : '- No active provider call failure recorded on this turn.';
+
+    const reflectionLines =
+      reflections.length > 0
+        ? reflections
+            .map(
+              (r) =>
+                `- **${r.qualityStatus}** (${r.actualEngine}, ${r.latencyMs}ms): ${
+                  r.recognizedIssues.length > 0 ? r.recognizedIssues[0] : 'No errors'
+                } → *Adjustment:* ${r.improvementDirective}`
+            )
+            .join('\n')
+        : '- No prior turn reflections recorded yet.';
+
+    return [
+      'Here are my measured runtime system diagnostics:',
+      '',
+      '**Active Provider & Model Configuration:**',
+      `- **Active provider:** ${activeProvider}`,
+      `- **Active engine ID:** \`${activeEngineId}\``,
+      `- **Active model:** \`${activeModelName}\``,
+      `- **Connection health:** \`${activeHealth?.status || 'configured'}\` (${activeHealth?.statusReason || 'No probe error recorded'})`,
+      `- **Quota cooldown:** ${isGeminiQuotaExhausted() ? `Active (${cooldownSec}s remaining)` : 'Inactive (0s)'}`,
+      `- **Fallback order:** \`${connState.fallbackOrder.join(' -> ')}\` (auto-fallback: \`${connState.autoFallbackEnabled}\`)`,
+      `- **Assistant continuity:** ${briefing.openCommitments.length} open commitment(s), ${briefing.unreadNotices.length} unread notice(s), active goal: "${workingWindow.activeGoal || 'none'}"`,
+      '',
+      '**Observed Provider Diagnostics:**',
+      turnFailureLines,
+      '',
+      '**Engine & Provider Status:**',
+      engineLines,
+      '',
+      '**Recent Turn Reflections & Adjustments:**',
+      reflectionLines
+    ].join('\n');
+  }
+
+  // 6.6 Deterministic Assistant Continuity: Commitments, Reminders, Bounded Tasks & Catch-Up
+  if (
+    /\b(where did we leave off|catch me up|open commitments?|follow[- ]?ups?|pending reminders?|my reminders?|bounded tasks?|active tasks?|active goal|working memory)\b/i.test(
+      lower
+    )
+  ) {
+    const baseDir = context?.diagnosticContext?.customBaseDir;
+    const briefing = getAssistantBriefingSnapshot(baseDir);
+    const workingWindow = getWorkingWindow(baseDir);
+    const reminders = listReminders().filter((r) => r.status === 'pending' || r.status === 'triggered');
+    const tasks = loadBoundedTasks().filter((t) => t.status === 'pending' || t.status === 'running' || t.status === 'awaiting_approval');
+    const slice = retrieveSixTierMemorySlice(cleanPrompt, { customBaseDir: baseDir, limitPerTier: 3 });
+
+    const parts: string[] = [];
+    if (workingWindow.activeGoal) {
+      parts.push(`**Active Thread Goal:** ${workingWindow.activeGoal}`);
+    }
+    if (slice.experientialHits.length > 0) {
+      parts.push(
+        '**Recent Cross-Session Episodes:**\n' +
+          slice.experientialHits.slice(0, 3).map((e) => `- ${e.summary}`).join('\n')
+      );
+    }
+    if (briefing.openCommitments.length > 0) {
+      parts.push(
+        '**Open Follow-Up Commitments:**\n' +
+          briefing.openCommitments
+            .slice(0, 5)
+            .map((c) => `- [${c.status}] **${c.title}**${c.lastEvidenceSummary ? ` — ${c.lastEvidenceSummary}` : ''}`)
+            .join('\n')
+      );
+    }
+    if (reminders.length > 0) {
+      parts.push(
+        '**Active / Due Reminders:**\n' +
+          reminders.slice(0, 5).map((r) => `- [${r.status}] **${r.title}** (${r.dueAt})`).join('\n')
+      );
+    }
+    if (tasks.length > 0) {
+      parts.push(
+        '**Active Bounded Tasks:**\n' +
+          tasks.slice(0, 4).map((t) => `- [${t.status}] ${t.objective} (${t.stepsExecuted}/${t.maxSteps} steps)`).join('\n')
+      );
+    }
+    if (briefing.unreadNotices.length > 0) {
+      parts.push(
+        '**Unread Situational Notices:**\n' +
+          briefing.unreadNotices.slice(0, 4).map((n) => `- [${n.severity}] ${n.title}: ${n.summary}`).join('\n')
+      );
+    }
+    if (parts.length > 0) {
+      return parts.join('\n\n');
+    }
+  }
+
+  const mathResult = tryEvaluateSimpleArithmetic(cleanPrompt);
+  if (mathResult) {
+    return mathResult;
+  }
+
+  // 7. Persistent Identity, Continuity & Core Capability Overview
+  if (
+    /\b(what('s| is) your name|do you have a name|who are you|what are you|are you an ai|tell me about yourself|what is larua|persistent identity|your continuity)\b/i.test(
+      lower
+    )
+  ) {
+    const snap = buildPersistentIdentityContinuitySnapshot({
+      customBaseDir: context?.diagnosticContext?.customBaseDir,
+      gmailSessionConnected: Boolean(context?.googleAccessToken)
+    });
+    const overdueCount = snap.activeResponsibilities.overdueRemindersCount;
+    return [
+      `I'm **${snap.identity.name}** — your persistent personal assistant (system continuity ID \`${snap.identity.entityId}\`, manifest integrity: ${snap.identity.manifestChainValid ? 'verified' : 'check needed'}).`,
+      `Language models are reasoning engines I route through (currently \`${snap.connectedResources.activeEngineId}\` / \`${snap.connectedResources.activeModelName}\`), not my identity — my memory, responsibilities, and autobiographical history survive model switches, restarts, and consolidation without claiming consciousness.`,
+      `**Current Continuity & Resources:**`,
+      `- **Autobiography & Memory:** ${snap.autobiographicalContinuity.turnCount} turns recorded, ${snap.autobiographicalContinuity.consolidatedMemoriesCount} long-term memories, ${snap.autobiographicalContinuity.experientialEpisodesCount} episodes`,
+      `- **Active Responsibilities:** ${snap.activeResponsibilities.pendingRemindersCount} pending reminder(s) (${overdueCount} overdue), ${snap.activeResponsibilities.openCommitmentsCount} open commitment(s), ${snap.activeResponsibilities.activeBoundedTasksCount} active task(s)`,
+      `- **Connected Channels:** Gmail (${snap.connectedResources.gmailSessionConnected ? 'connected in session' : 'sign in with Google per session'}), SMS/Twilio (${snap.connectedResources.smsProviderConfigured ? 'configured on server' : 'awaiting Twilio server env vars'})`
+    ].join('\n\n');
+  }
+
+  if (
+    /\b(what can you (do|help)|how can you help|teach me|without api key|no api key)\b/i.test(lower)
+  ) {
+    const snap = buildPersistentIdentityContinuitySnapshot({
+      customBaseDir: context?.diagnosticContext?.customBaseDir,
+      gmailSessionConnected: Boolean(context?.googleAccessToken)
+    });
+    return [
+      `I can **explain and teach topics step-by-step** as well as operate across persistent memory, reasoning, task execution, reminders, and connected communications:`,
+      `- **Autonomy & Multi-Step Tasks:** Plan and run bounded workspace/research tasks, monitor ongoing commitments, and apply pre-action judgment before external actions.`,
+      `- **Proactive Planning & Logistics:** Build multi-phase logistics plans, detect schedule/buffer conflicts, resolve participants, and auto-provision prep reminders.`,
+      `- **Email (Gmail):** Search, read threads, organize labels, draft, reply, and send email when connected with your Google account (${snap.connectedResources.gmailSessionConnected ? 'connected' : 'sign in required'}).`,
+      `- **SMS & Contacts:** Manage contacts, inspect message threads, and send real SMS via Twilio (${snap.connectedResources.smsProviderConfigured ? 'configured' : 'needs Twilio env vars on server'}).`,
+      `- **Reminders, Files, Web & Memory:** Create, snooze, reschedule, and monitor durable reminders; read attached files or public \`https://\` links; and store long-term memories across sessions.`
+    ].join('\n\n');
+  }
+
+  // 7.5 Recent conversation history recall
+  if (
+    /\b(what did i (just )?(say|ask)|summarize (this|our) (chat|conversation|session)|earlier in this conversation|recap)\b/i.test(
+      lower
+    ) &&
+    Array.isArray(context?.history) &&
+    context.history.length > 0
+  ) {
+    const recentTurns = context.history
+      .filter((h) => h && h.content && String(h.content).trim().length > 0)
+      .slice(-6)
+      .map((h) => `- **${h.role === 'user' ? 'You' : 'Larua'}**: ${String(h.content).trim().slice(0, 180)}`);
+    if (recentTurns.length > 0) {
+      return `Here is a recap of our recent exchange:\n\n${recentTurns.join('\n')}`;
+    }
+  }
+
+  // Query Century Memory safely (never expose private encrypted ciphertext or quarantined/erased beliefs as facts)
+  let centurySummaryLines: string[] = [];
+  let centuryIntegrityLine = '';
+  try {
+    const century = getCenturyMemorySystem();
+    const hitIds = century.searchIndex(cleanPrompt, 4);
+    const nowIso = nowUtcTs();
+
+    for (const id of hitIds) {
+      const rec = century.readRecord(id);
+      if (rec && !rec.encrypted && !rec.quarantinedAt) {
+        centurySummaryLines.push(`- [${rec.layer}] (${rec.recordId}): ${rec.content}`);
       } else {
-        tasksList = 'No active tasks pending. The proactive engine is scanning background events.';
+        const sum = century.getSummary(id);
+        if (sum && !sum.erased && !sum.quarantinedAt) {
+          centurySummaryLines.push(`- [summary ${sum.summaryId}]: ${sum.content}`);
+        }
+      }
+    }
+
+    const qTokens = cleanPrompt.toLowerCase().match(/[a-z0-9_]+/g) || [];
+    for (const topic of century.listTopics()) {
+      const topicLower = topic.toLowerCase();
+      if (qTokens.some((tok) => tok.length > 2 && topicLower.includes(tok))) {
+        const active = century.activeBeliefs(topic, nowIso, nowIso);
+        for (const b of active) {
+          if (!b.encrypted && b.conclusion !== '[erased]') {
+            centurySummaryLines.push(`- [belief ${b.topic}, conf ${Math.round(b.confidence * 100)}%]: ${b.conclusion}`);
+          }
+        }
+      }
+    }
+
+    const integrity = century.verifyIntegrity();
+    centuryIntegrityLine = `Century Ledger Integrity: ${integrity.ok ? 'Verified' : 'Tamper Alert'} (${integrity.recordsChecked} canonical record(s), ${integrity.auditEntries} hash-chained audit entry/entries)`;
+  } catch {
+    // Non-fatal if Century storage unavailable
+  }
+
+  const INTERNAL_SYSTEM_KEYS = new Set([
+    'identity_engine_profile',
+    'executive_sovereignty_mandate',
+    'resilience_policy',
+    'project_technical_stack',
+    'non_averaging_dialectics',
+    'identity_core',
+    'grounding_capability',
+    'anti_consensus_principle',
+    'ssrf_ethical_sandbox_boundary'
+  ]);
+  const isInternalRecordKey = (key: string) =>
+    INTERNAL_SYSTEM_KEYS.has(key) ||
+    key.startsWith('autonomous_fact_') ||
+    key.startsWith('autonomous_inference_') ||
+    key === 'user_directive_about_me';
+
+  const unifiedHits = searchMemories({ query: cleanPrompt, status: 'active', limit: 6 });
+  const sixTierSlice = retrieveSixTierMemorySlice(cleanPrompt, { limitPerTier: 4 });
+  const kbHits = queryKnowledgeBase({ query: cleanPrompt, limit: 4 });
+
+  // 7.8 Honest answer when user asks how Larua knows or verifies who they are
+  if (
+    /\b(how do you (actually )?know it'?s me|how do you know who i am|do you know (that )?it'?s me|verify (it'?s|that i'?m|my identity)|prove it'?s me|authenticate me)\b/i.test(
+      lower
+    )
+  ) {
+    const userMemories = searchMemories({ types: ['USER_STATEMENT'], status: 'active', limit: 5 }).filter(
+      (h) => !isInternalRecordKey(h.item.key)
+    );
+    const knownLine =
+      userMemories.length > 0
+        ? `I have **${userMemories.map((m) => `“${m.item.content}”`).join('**, **')}** saved in this workspace's local memory.`
+        : `I don't even have a saved name or profile detail for you yet.`;
+    return `Honestly, I don't verify you with a password, account login, or biometrics — ${knownLine}\n\nAnyone using this same browser session and workspace shares that local memory, so I'm trusting what you tell me in chat rather than proving your identity cryptographically.`;
+  }
+
+  // 8. Explicit Memory Vault, revision & accountability recall
+  const isMemoryOrHistoryQuery =
+    /\b(what do you (remember|know|recall)|do you remember|remember about me|my memor(y|ies)|saved memor(y|ies)|show memor(y|ies)|know about me|my name|what did i tell|belief revision|revised|forgotten|tombstone|memory (vault|ledger|log|integrity|audit)|consistent|consistency|manifest|quarantine|integrity|audit|erased|century)\b/i.test(
+      lower
+    );
+  const isAuditOrLedgerQuery = /\b(manifest|quarantine|integrity|audit|tombstone|erased|century|belief revision)\b/i.test(
+    lower
+  );
+
+  if (isMemoryOrHistoryQuery) {
+    const lines: string[] = [];
+
+    const userVisibleHits = unifiedHits.filter((h) => !isInternalRecordKey(h.item.key));
+    if (userVisibleHits.length > 0) {
+      lines.push(
+        '**From saved conversation memory:**\n' +
+          userVisibleHits
+            .slice(0, 6)
+            .map((h) => `- **${h.item.key}**: ${h.item.content}`)
+            .join('\n')
+      );
+    } else {
+      const recentStored = getLongTermMemory()
+        .filter((m) => !isInternalRecordKey(m.key) && (isAuditOrLedgerQuery || m.category === 'user_model'))
+        .slice(0, 6);
+      if (recentStored.length > 0) {
+        lines.push(
+          '**From saved user memory:**\n' +
+            recentStored.map((m) => `- **${m.key}**: ${m.content}`).join('\n')
+        );
+      }
+    }
+
+    if ((isAuditOrLedgerQuery || centurySummaryLines.length > 0) && (centurySummaryLines.length > 0 || centuryIntegrityLine)) {
+      if (centurySummaryLines.length > 0 || isAuditOrLedgerQuery) {
+        lines.push(
+          '**From Century immutable memory ledger:**\n' +
+            [...centurySummaryLines.slice(0, 4), centuryIntegrityLine ? `- *${centuryIntegrityLine}*` : '']
+              .filter(Boolean)
+              .join('\n')
+        );
+      }
+    }
+
+    if (isAuditOrLedgerQuery && sixTierSlice.semanticKnowledgeHits.length > 0) {
+      lines.push(
+        '**Active knowledge notes:**\n' +
+          sixTierSlice.semanticKnowledgeHits
+            .slice(0, 4)
+            .map((k) => `- **${k.title}**: ${k.summary}`)
+            .join('\n')
+      );
+    }
+
+    if (sixTierSlice.beliefRevisions.length > 0) {
+      lines.push(
+        '**Belief revisions on record:**\n' +
+          sixTierSlice.beliefRevisions
+            .slice(0, 3)
+            .map(
+              (r) =>
+                `- [${r.protocol}] **${r.key}**: "${r.previousSummary}" → "${r.newSummary}" *(Reason: ${r.reason})*`
+            )
+            .join('\n')
+      );
+    }
+
+    if (isAuditOrLedgerQuery && sixTierSlice.accountabilityEntries.length > 0) {
+      lines.push(
+        '**Remembering & forgetting log:**\n' +
+          sixTierSlice.accountabilityEntries
+            .slice(0, 4)
+            .map((a) => `- **${a.action}** \`${a.targetKey}\`: ${a.reason}`)
+            .join('\n')
+      );
+    }
+
+    if (lines.length > 0) {
+      return lines.join('\n\n');
+    }
+
+    return `I checked my saved memory and history logs, and I don't have any personal notes saved for you yet. You can tell me *"Remember that..."* or *"My name is..."* anytime and I'll save it.`;
+  }
+
+  // 8.5 User status/progress/troubleshooting updates (not questions)
+  if (
+    /^(i |i'm |i am |we |we're |just |trying |tried |updating |working |reinstalled |restarted |switched )/i.test(lower) &&
+    !/^(i want to know|i need to know|i'd like to know|i would like to know)\b/i.test(lower) &&
+    !cleanPrompt.endsWith('?')
+  ) {
+    return `Got it — thanks for the update. Let me know what you'd like to test, ask, or look at next and I'll jump right in.`;
+  }
+
+  // 9. High-confidence knowledge-grounded response (strictly calibrated to 0..100 score scale so weak keyword hits never hijack open questions)
+  const isArchitectureInquiry =
+    /\b(how|what|explain|describe|show|tell me about)\b[\s\S]{0,60}\b(architecture|stack|subsystem|mandate|system design|protocol|engine)\b/i.test(
+      lower
+    );
+
+  const directFacts: string[] = [];
+  for (const h of unifiedHits.slice(0, 3)) {
+    const isInternalKey = isInternalRecordKey(h.item.key);
+    const strongLexicalHit =
+      h.relevanceScore >= 72 &&
+      (h.matchedTokens.length >= 2 || h.matchExplanation.includes('Exact phrase match'));
+    if (strongLexicalHit && (isArchitectureInquiry || !isInternalKey)) {
+      directFacts.push(`- ${h.item.content}`);
+    }
+  }
+  for (const cLine of centurySummaryLines.slice(0, 3)) {
+    directFacts.push(cLine);
+  }
+  for (const r of kbHits.slice(0, 3)) {
+    const item = r.item;
+    const itemKey = (item as any).key || '';
+    const isInternal = isInternalRecordKey(itemKey);
+    if (!isArchitectureInquiry && isInternal) continue;
+    const strongKbHit = r.relevanceScore >= 75 && r.matchedOn.length >= 2;
+    if (!strongKbHit) continue;
+    if (item.category === 'fact') directFacts.push(`- ${item.statement}`);
+    else if (item.category === 'concept') directFacts.push(`- **${item.name}**: ${item.definition}`);
+    else if (item.category === 'procedure') directFacts.push(`- **${item.name}**: ${item.goal}`);
+    else if (item.category === 'user' && item.traitOrPreference !== 'about me?') {
+      directFacts.push(`- ${item.traitOrPreference}`);
+    }
+  }
+
+  if (directFacts.length > 0) {
+    return `Here is what I have on record related to your question:\n\n${Array.from(new Set(directFacts)).join('\n')}`;
+  }
+
+  // 9.5 Dialectical / Conflict Arbitration when prompt poses competing claims or tradeoffs
+  if (/\b(versus|vs\.?|contradict|conflict|paradox|tradeoff|trade-off|incompatible)\b/i.test(lower)) {
+    try {
+      const ck = await detectAndAnalyzeContradictions({
+        prompt: cleanPrompt,
+        memories: getLongTermMemory().map((m) => ({
+          key: m.key,
+          content: m.content,
+          confidence: m.confidence
+        }))
+      });
+      if (ck.detected && ck.item) {
+        return `I analyzed the tension in your prompt under the **[${ck.item.protocol}]** protocol rather than blending opposing claims:\n\n- **Position A:** ${ck.item.sourceA.content}\n- **Position B:** ${ck.item.sourceB.content}\n- **Assessment:** ${ck.item.resolution}`;
       }
     } catch {
-      tasksList = 'Proactive engine operational.';
+      // fall through cleanly
     }
-
-    return `### **Proactive Task & Execution Engine**
-
-The **Larua Proactive Task Engine** continuously scans the environment, monitors temporal triggers, and executes autonomous routines without requiring explicit manual triggers.
-
-**Active Proactive Queue:**
-${tasksList}
-
-**Autonomous Capabilities:**
-- **Anticipation Scans**: Analyzes conversation history and system state to anticipate impending deliverables or briefings.
-- **Scheduled Reminders**: Executes background cron/interval tasks with automated webhook/notification dispatch.
-- **Automated Artifact Generation**: Preemptively compiles documentation, runbooks, or diagnostic reports before system degradation occurs.
-
-You can manage, trigger, or dismiss any proactive tasks directly via the **Proactive Engine** modal in the top navigation!`;
   }
 
-  // 6. Epistemic Knowledge Base Inquiries
-  if (
-    lower.includes('knowledge') ||
-    lower.includes('fact') ||
-    lower.includes('concept') ||
-    lower.includes('procedure') ||
-    lower.includes('ingest') ||
-    lower.includes('epistemic') ||
-    lower.includes('memory')
-  ) {
-    let statsInfo = '';
-    try {
-      const stats = getKnowledgeBaseStats();
-      statsInfo = `Total Items: ${stats.totalItems} (Facts: ${stats.totalFacts}, Concepts: ${stats.totalConcepts}, Runbooks: ${stats.totalProcedures}, User Memories: ${stats.totalUserMemories})`;
-    } catch {
-      statsInfo = 'Knowledge Base Active';
+  // 10. Context-aware capability & failure reporting (never misstate disconnected when a specific runtime failure occurred)
+  return buildContextAwareFallbackResponse(cleanPrompt, context, {
+    unifiedHitsCount: unifiedHits.length,
+    sixTierHitsCount:
+      sixTierSlice.experientialHits.length + sixTierSlice.semanticKnowledgeHits.length
+  });
+}
+
+function buildContextAwareFallbackResponse(
+  cleanPrompt: string,
+  context: SovereignSynthesisContext | undefined,
+  memoryStats: { unifiedHitsCount: number; sixTierHitsCount: number }
+): string {
+  const baseDir = context?.diagnosticContext?.customBaseDir;
+  const connState = loadLlmConnectionState(baseDir);
+  const activeEngineId = context?.diagnosticContext?.requestedEngine || connState.activeEngineId;
+  const activeModel = context?.diagnosticContext?.activeModelName || connState.activeModelName || activeEngineId;
+  const failures = context?.diagnosticContext?.failures || [];
+  const lastGem = getLastGeminiProviderStatus();
+  const cooldownSec = getQuotaRemainingCooldownSec();
+  const engines = listReasoningEngines();
+  const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 5);
+  const briefing = getAssistantBriefingSnapshot(baseDir);
+
+  let statusHeading = 'Local deterministic operation';
+  let statusDetail = '';
+
+  const primaryFailure = failures[0];
+
+  if (activeEngineId === 'deterministic-manifest-engine') {
+    statusHeading = 'Local deterministic operation';
+    statusDetail = `I am intentionally set to \`deterministic-manifest-engine\` (\`deterministic-manifest-v1\`), so generative cloud/local models were not invoked for **“${cleanPrompt.slice(0, 120)}”**.`;
+  } else if (primaryFailure) {
+    switch (primaryFailure.category) {
+      case 'quota_exhausted':
+        statusHeading = 'Provider quota exhausted';
+        statusDetail = `My generative model \`${primaryFailure.model || activeModel}\` (${primaryFailure.provider}) is configured and connected, but the request hit a **provider quota / rate limit (HTTP 429)**${cooldownSec > 0 ? ` (${cooldownSec}s cooldown remaining)` : ''}: ${primaryFailure.summary}`;
+        break;
+      case 'auth_failure':
+        statusHeading = 'Provider authentication failure';
+        statusDetail = `Generative reasoning on **${primaryFailure.provider}**${primaryFailure.model ? ` (\`${primaryFailure.model}\`)` : ''} failed due to a **provider authentication failure** (${primaryFailure.httpStatus || 401}/403): ${primaryFailure.summary}`;
+        break;
+      case 'timeout':
+        statusHeading = 'Generation timeout';
+        statusDetail = `**${primaryFailure.provider}** (\`${primaryFailure.model || activeModel}\`) is configured, but the request hit a **generation timeout** before streaming completed: ${primaryFailure.summary}`;
+        break;
+      case 'temporary_outage':
+        statusHeading = 'Temporary provider outage';
+        statusDetail = `**${primaryFailure.provider}** (\`${primaryFailure.model || activeModel}\`) is experiencing a **temporary provider outage** (${primaryFailure.httpStatus || 503}): ${primaryFailure.summary}`;
+        break;
+      case 'model_unavailable':
+        statusHeading = 'Model unavailable';
+        statusDetail = `The requested model \`${primaryFailure.model || activeModel}\` returned **model unavailable (HTTP 404)** on **${primaryFailure.provider}**: ${primaryFailure.summary}`;
+        break;
+      case 'disconnected':
+        statusHeading = 'Model disconnected';
+        statusDetail = `**${primaryFailure.provider}** (\`${primaryFailure.model || activeModel}\`) appears **disconnected** or unreachable: ${primaryFailure.summary}`;
+        break;
+      case 'unconfigured':
+        statusHeading = 'Provider unconfigured';
+        statusDetail = `No generative language model credentials are currently configured on the server for **${primaryFailure.provider}** (${primaryFailure.summary}), so I am running on my local memory and tool core.`;
+        break;
+      default:
+        statusHeading = 'Generative request error';
+        statusDetail = `**${primaryFailure.provider}** (\`${primaryFailure.model || activeModel}\`) could not complete the generative request: ${primaryFailure.summary}`;
+        break;
     }
-
-    return `### **Persistent Epistemic Knowledge Base**
-
-The **Knowledge Base Module** provides durable, structured memory that is continuously updated and grounded across 5 epistemic authority tiers:
-
-- **Metrics**: ${statsInfo}
-- **Continuous Ingestion Engine**: Accepts raw markdown, documentation, or operational data, automatically parsing and categorizing them into:
-  - **Facts (Semantic Memory)**: Verifiable truths with authority verification.
-  - **Concepts (Relational Memory)**: Hierarchical definitions and relationship graphs.
-  - **Procedures (Procedural Memory)**: Step-by-step runbooks with validation checks.
-  - **User Memories (Preferences)**: Long-term personalized mandates and user directives.
-
-${kbFindings.length > 0 ? `**Relevant Matched Knowledge Items:**\n${kbFindings.join('\n')}\n` : 'You can ingest new documents directly using the **"Ingest Text & Data"** button in the Knowledge Base modal.'}
-
-Would you like to add new facts, query a specific concept, or inspect existing procedures?`;
+  } else if (isGeminiQuotaExhausted()) {
+    statusHeading = 'Provider quota exhausted';
+    statusDetail = `My generative language model (\`${activeModel}\`) is configured, but **Gemini quota cooldown** is active (${cooldownSec}s remaining) from an earlier HTTP 429 limit.`;
+  } else if (lastGem && !lastGem.ok && hasGeminiKey) {
+    const catLabel = (lastGem.category || 'temporary_outage').replace(/_/g, ' ');
+    statusHeading = `Provider ${catLabel}`;
+    statusDetail = `My generative language model (\`${lastGem.model}\`) is configured, and its most recent call recorded **${lastGem.errorCode || catLabel}**: ${lastGem.message || 'Retry when ready.'}`;
+  } else if (!hasGeminiKey && !engines.some((e) => e.id !== 'deterministic-manifest-engine' && e.available)) {
+    statusHeading = 'Local deterministic operation';
+    statusDetail = `I'm running on my built-in local memory and tool core without generative language model credentials configured on the server for **“${cleanPrompt.slice(0, 120)}”**.`;
+  } else {
+    statusHeading = 'Local deterministic fallback';
+    statusDetail = `I fell back to my local memory and tool core for **“${cleanPrompt.slice(0, 120)}”** because the active generative turn did not stream output (check system diagnostics for exact provider health).`;
   }
 
-  // 7. General Comprehensive Dialectical Synthesis
-  const directAnswer = kbFindings.length > 0
-    ? `Based on verified items in the **Epistemic Knowledge Base**:\n\n${kbFindings.join('\n\n')}\n\n`
-    : '';
+  const secondaryNotes = failures
+    .slice(1, 3)
+    .map((f) => `- Fallback \`${f.provider}${f.model ? ` (${f.model})` : ''}\` (${f.category.replace(/_/g, ' ')}): ${f.summary}`)
+    .join('\n');
 
-  return `${directAnswer}### **Autonomous Dialectical Synthesis**
+  const continuityLines: string[] = [];
+  if (briefing.openCommitments.length > 0) {
+    continuityLines.push(`- **Open commitments:** ${briefing.openCommitments.length} tracked (e.g., "${briefing.openCommitments[0].title}")`);
+  }
+  if (briefing.unreadNotices.length > 0) {
+    continuityLines.push(`- **Unread notices:** ${briefing.unreadNotices.length} waiting in briefing`);
+  }
+  if (memoryStats.unifiedHitsCount + memoryStats.sixTierHitsCount > 0) {
+    continuityLines.push(`- **Memory continuity:** Active goal and relevant memory tiers remain intact (${memoryStats.unifiedHitsCount + memoryStats.sixTierHitsCount} local match(es) indexed).`);
+  }
 
-Regarding your query: **"${cleanPrompt}"**
-
-1. **Analysis & Core Principles**:
-   - The query addresses core structural and computational dynamics.
-   - Grounding is maintained through non-sycophantic evaluation: separating established empirical facts from speculative assertions.
-
-2. **Key Considerations & Strategy**:
-   - **Precision**: Ensure clear boundaries between internal system state and external inputs.
-   - **Resilience**: Implement zero-failure fallback paths with graceful degradation.
-   - **Actionability**: Formulate verifiable outcomes that can be validated computationally.
-
-3. **Recommended Next Actions**:
-   - Use the **Knowledge Base** to permanently index new learnings or requirements.
-   - Delegate long-running operations to the **Proactive Task Engine** for autonomous scheduling.
-   - Use the **Multimodal Workspace** for image generation or audio synthesis tasks.
-
-How would you like to proceed with this request?`;
+  return [
+    `**${statusHeading}:** ${statusDetail}`,
+    secondaryNotes ? `**Fallback Attempts:**\n${secondaryNotes}` : '',
+    continuityLines.length > 0 ? `**Preserved Continuity:**\n${continuityLines.join('\n')}` : '',
+    [
+      '**Available right now without waiting for a generative model:**',
+      '- **Diagnostics & health:** Ask *"Run system diagnostics"* or *"Check engine health"* for live provider, model, and quota details.',
+      '- **Memory, commitments & reminders:** Save memories (*"Remember that..."*), ask *"What do you remember?"*, *"Open commitments"*, or *"Remind me in 15 minutes..."*.',
+      '- **Files & public links:** Attach text/code files or paste a public `https://` link for deterministic inspection.'
+    ].join('\n')
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 }

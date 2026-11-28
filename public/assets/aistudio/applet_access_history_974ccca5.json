@@ -1,0 +1,36 @@
+{
+  "applets": [{
+    "lastAccessTime": "2026-11-16T21:59:26.760444Z",
+    "firstAccessTime": "2026-08-27T17:01:51.607014Z",
+    "source": {
+      "sourceType": "SPANNER",
+      "spanner": {
+        "id": "1932a883-06a8-41ea-8a93-bb26d4769925"
+      }
+    },
+    "name": "Larua AI",
+    "description": "An autonomous AI with root access, auto-healing protocols, multimodal vision, and proactive task execution."
+  }, {
+    "lastAccessTime": "2026-10-31T19:27:03.933095Z",
+    "firstAccessTime": "2026-08-22T12:44:46.918792Z",
+    "source": {
+      "sourceType": "SPANNER",
+      "spanner": {
+        "id": "77f8ae51-cc73-4840-aacf-f1b7bc2a2f83"
+      }
+    },
+    "name": "Untitled",
+    "runtimeType": 1
+  }, {
+    "lastAccessTime": "2026-10-28T13:24:07.241129Z",
+    "firstAccessTime": "2026-08-22T01:09:33.015014Z",
+    "source": {
+      "sourceType": "SPANNER",
+      "spanner": {
+        "id": "35d96a94-4781-4f34-be0c-be7106dbf77a"
+      }
+    },
+    "name": "Untitled",
+    "runtimeType": 1
+  }]
+}

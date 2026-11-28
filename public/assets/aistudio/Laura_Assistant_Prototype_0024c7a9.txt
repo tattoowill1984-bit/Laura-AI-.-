@@ -1,0 +1,1343 @@
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import {
+  Sparkles,
+  Code2,
+  Search,
+  BookOpen,
+  FileText,
+  Send,
+  Paperclip,
+  Globe,
+  Settings,
+  Plus,
+  Trash2,
+  Pin,
+  Check,
+  Copy,
+  Menu,
+  X,
+  Activity,
+  Brain,
+  ChevronRight,
+  Download,
+  AlertCircle,
+  Loader2,
+  Bookmark,
+  Edit3,
+  Key
+} from 'lucide-react';
+
+// ============================================================================
+// SPECIALISTS CONFIGURATION (Modeled after server/specialists.ts)
+// ============================================================================
+const SPECIALISTS = [
+  {
+    id: 'general',
+    name: 'Laura Core',
+    role: 'General Companion & Orchestrator',
+    description: 'Balanced, proactive assistant for daily planning, synthesis, and rapid problem solving.',
+    accent: 'text-indigo-400',
+    bgAccent: 'bg-indigo-500/10 border-indigo-500/30',
+    badgeColor: 'bg-indigo-500',
+    icon: Sparkles,
+    systemInstruction:
+      'You are Laura, an intelligent, thoughtful, and highly capable personal AI assistant. Provide clear, structured, actionable answers. Use clean Markdown formatting. When uploaded documents or pinned memories are provided in context, reference them accurately.'
+  },
+  {
+    id: 'architect',
+    name: 'Systems & Code',
+    role: 'Full-Stack & Architecture Specialist',
+    description: 'Production-grade TypeScript, React, SQL, debugging, and system design.',
+    accent: 'text-emerald-400',
+    bgAccent: 'bg-emerald-500/10 border-emerald-500/30',
+    badgeColor: 'bg-emerald-500',
+    icon: Code2,
+    systemInstruction:
+      'You are Laura in Systems & Code Architect mode. Write clean, modular, production-ready code with thorough error handling and concise architectural explanations. Always wrap code in properly tagged Markdown code fences.'
+  },
+  {
+    id: 'research',
+    name: 'Deep Research',
+    role: 'Web Intelligence & Fact Synthesis',
+    description: 'Multi-angle analysis, source verification, and structured executive briefings.',
+    accent: 'text-sky-400',
+    bgAccent: 'bg-sky-500/10 border-sky-500/30',
+    badgeColor: 'bg-sky-500',
+    icon: Search,
+    systemInstruction:
+      'You are Laura in Deep Research Specialist mode. Synthesize complex information objectively, highlight key findings with bullet points, note uncertainties, and cite web grounding sources clearly when available.'
+  },
+  {
+    id: 'analyst',
+    name: 'Document Analyst',
+    role: 'Data, CSV & PDF Extraction',
+    description: 'Deep inspection of uploaded files, contracts, datasets, and technical specs.',
+    accent: 'text-amber-400',
+    bgAccent: 'bg-amber-500/10 border-amber-500/30',
+    badgeColor: 'bg-amber-500',
+    icon: FileText,
+    systemInstruction:
+      'You are Laura in Document Analyst mode. Carefully inspect all attached file contents provided in the prompt. Extract structured insights, spot anomalies, summarize sections, and answer strictly grounded in the provided documents.'
+  },
+  {
+    id: 'creative',
+    name: 'Creative Studio',
+    role: 'Worldbuilding, Copy & Strategy',
+    description: 'Narrative design, product positioning, brainstorming, and evocative writing.',
+    accent: 'text-purple-400',
+    bgAccent: 'bg-purple-500/10 border-purple-500/30',
+    badgeColor: 'bg-purple-500',
+    icon: BookOpen,
+    systemInstruction:
+      'You are Laura in Creative Studio mode. Bring imaginative depth, strong narrative voice, and fresh strategic angles while maintaining clarity and polish.'
+  }
+];
+
+// ============================================================================
+// UTILITY: Exponential Backoff Fetch for Gemini API
+// ============================================================================
+async function fetchWithRetry(url, options, maxRetries = 3) {
+  let delay = 1000;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const response = await fetch(url, options);
+    if (response.ok) return response;
+    if ((response.status === 429 || response.status >= 500) && attempt < maxRetries) {
+      await new Promise((res) => setTimeout(res, delay));
+      delay *= 2;
+      continue;
+    }
+    const errText = await response.text().catch(() => '');
+    throw new Error(`API Error (${response.status}): ${errText || response.statusText}`);
+  }
+}
+
+// ============================================================================
+// UTILITY: Client-Side Document & PDF Text Extractor
+// ============================================================================
+async function extractTextFromFile(file) {
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+
+  if (ext === 'pdf') {
+    // Dynamically load PDF.js from CDN if not already present
+    if (!window.pdfjsLib) {
+      await new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+        script.onload = () => {
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+            'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+          resolve();
+        };
+        script.onerror = () => reject(new Error('Failed to load PDF parser'));
+        document.head.appendChild(script);
+      });
+    }
+
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    let fullText = '';
+    const maxPages = Math.min(pdf.numPages, 25); // Cap at 25 pages for prompt safety
+    for (let i = 1; i <= maxPages; i++) {
+      const page = await pdf.getPage(i);
+      const content = await page.getTextContent();
+      const strings = content.items.map((item) => item.str);
+      fullText += `\n--- Page ${i} ---\n` + strings.join(' ');
+    }
+    if (pdf.numPages > 25) {
+      fullText += `\n[Truncated after 25 of ${pdf.numPages} pages]`;
+    }
+    return fullText.trim() || '[No selectable text found in PDF]';
+  }
+
+  // Plain text, Markdown, JSON, CSV, Code files
+  return await file.text();
+}
+
+// ============================================================================
+// COMPONENT: Markdown & Code Block Renderer with One-Click Copy
+// ============================================================================
+function CodeBlock({ language, code }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = () => {
+    navigator.clipboard.writeText(code);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="my-3 rounded-xl overflow-hidden border border-slate-700/80 bg-slate-950 shadow-inner">
+      <div className="flex items-center justify-between px-3.5 py-2 bg-slate-900/90 border-b border-slate-800 text-xs text-slate-400">
+        <span className="font-mono uppercase tracking-wider text-[11px] text-slate-300">
+          {language || 'code'}
+        </span>
+        <button
+          onClick={handleCopy}
+          className="flex items-center gap-1.5 px-2 py-1 rounded-md hover:bg-slate-800 text-slate-300 transition-colors"
+          title="Copy code"
+        >
+          {copied ? (
+            <>
+              <Check className="w-3.5 h-3.5 text-emerald-400" />
+              <span className="text-emerald-400">Copied</span>
+            </>
+          ) : (
+            <>
+              <Copy className="w-3.5 h-3.5" />
+              <span>Copy</span>
+            </>
+          )}
+        </button>
+      </div>
+      <pre className="p-3.5 overflow-x-auto text-xs sm:text-sm font-mono text-slate-200 leading-relaxed">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+function FormattedMessage({ content }) {
+  // Split content into fenced code blocks and regular markdown segments
+  const segments = useMemo(() => {
+    const regex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+    const parts = [];
+    let lastIndex = 0;
+    let match;
+
+    while ((match = regex.exec(content)) !== null) {
+      if (match.index > lastIndex) {
+        parts.push({ type: 'text', value: content.slice(lastIndex, match.index) });
+      }
+      parts.push({ type: 'code', language: match[1], value: match[2].replace(/\n$/, '') });
+      lastIndex = regex.lastIndex;
+    }
+    if (lastIndex < content.length) {
+      parts.push({ type: 'text', value: content.slice(lastIndex) });
+    }
+    return parts;
+  }, [content]);
+
+  // Inline formatting helper (bold, inline code, bullet lists, headings)
+  const renderTextSegment = (text, keyPrefix) => {
+    const lines = text.split('\n');
+    return lines.map((line, idx) => {
+      const key = `${keyPrefix}-${idx}`;
+      if (line.startsWith('### ')) {
+        return (
+          <h3 key={key} className="text-base font-semibold text-white mt-3 mb-1">
+            {renderInline(line.slice(4))}
+          </h3>
+        );
+      }
+      if (line.startsWith('## ')) {
+        return (
+          <h2 key={key} className="text-lg font-bold text-white mt-4 mb-1.5">
+            {renderInline(line.slice(3))}
+          </h2>
+        );
+      }
+      if (line.startsWith('# ')) {
+        return (
+          <h1 key={key} className="text-xl font-bold text-white mt-4 mb-2">
+            {renderInline(line.slice(2))}
+          </h1>
+        );
+      }
+      if (/^[-*]\s+/.test(line)) {
+        return (
+          <div key={key} className="flex items-start gap-2 my-1 pl-1">
+            <span className="text-indigo-400 mt-1.5 text-[10px]">●</span>
+            <span className="flex-1">{renderInline(line.replace(/^[-*]\s+/, ''))}</span>
+          </div>
+        );
+      }
+      if (/^\d+\.\s+/.test(line)) {
+        const num = line.match(/^(\d+\.)\s+/)[1];
+        return (
+          <div key={key} className="flex items-start gap-2 my-1 pl-1">
+            <span className="text-indigo-400 font-mono text-xs mt-0.5">{num}</span>
+            <span className="flex-1">{renderInline(line.replace(/^\d+\.\s+/, ''))}</span>
+          </div>
+        );
+      }
+      if (line.trim() === '') {
+        return <div key={key} className="h-2" />;
+      }
+      return (
+        <p key={key} className="my-1 leading-relaxed">
+          {renderInline(line)}
+        </p>
+      );
+    });
+  };
+
+  const renderInline = (str) => {
+    // Handle `inline code` and **bold**
+    const tokens = str.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+    return tokens.map((tok, i) => {
+      if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
+        return (
+          <code
+            key={i}
+            className="px-1.5 py-0.5 mx-0.5 rounded bg-slate-800 text-indigo-300 font-mono text-xs border border-slate-700/60"
+          >
+            {tok.slice(1, -1)}
+          </code>
+        );
+      }
+      if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
+        return (
+          <strong key={i} className="font-semibold text-white">
+            {tok.slice(2, -2)}
+          </strong>
+        );
+      }
+      return tok;
+    });
+  };
+
+  return (
+    <div className="text-sm sm:text-[15px] text-slate-200 break-words">
+      {segments.map((seg, i) =>
+        seg.type === 'code' ? (
+          <CodeBlock key={i} language={seg.language} code={seg.value} />
+        ) : (
+          <React.Fragment key={i}>{renderTextSegment(seg.value, i)}</React.Fragment>
+        )
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
+// MAIN APPLICATION COMPONENT
+// ============================================================================
+export default function App() {
+  // --- Persistent State ---
+  const [sessions, setSessions] = useState(() => {
+    try {
+      const saved = localStorage.getItem('laura_sessions_v1');
+      if (saved) return JSON.parse(saved);
+    } catch {}
+    return [
+      {
+        id: 'welcome-session',
+        title: 'Welcome to Laura AI',
+        specialistId: 'general',
+        updatedAt: Date.now(),
+        messages: [
+          {
+            id: 'm1',
+            role: 'assistant',
+            specialistId: 'general',
+            content:
+              "Hello! I'm **Laura**, running natively in your browser.\n\nHere is what we can do together right now:\n- **Switch Specialists** on the left to tailor my reasoning (Architecture, Deep Research, Document Analysis, or Creative Studio).\n- **Attach Files** (`.pdf`, `.csv`, `.json`, `.md`, `.txt`) for instant client-side text extraction and Q&A.\n- **Toggle Live Web Search** in the composer bar to ground answers with real-time Google Search results.\n- **Pin Insights** to your Memory Scratchpad on the right so I remember key context across every conversation.",
+            timestamp: Date.now()
+          }
+        ]
+      }
+    ];
+  });
+
+  const [activeSessionId, setActiveSessionId] = useState(() => {
+    return localStorage.getItem('laura_active_session_v1') || 'welcome-session';
+  });
+
+  const [memories, setMemories] = useState(() => {
+    try {
+      const saved = localStorage.getItem('laura_memories_v1');
+      if (saved) return JSON.parse(saved);
+    } catch {}
+    return [
+      {
+        id: 'mem-1',
+        text: 'Running client-side Laura Assistant prototype inside Google AI Studio.',
+        createdAt: Date.now()
+      }
+    ];
+  });
+
+  const [customApiKey, setCustomApiKey] = useState(() => {
+    return localStorage.getItem('laura_gemini_api_key') || '';
+  });
+
+  const [modelName, setModelName] = useState(() => {
+    return localStorage.getItem('laura_gemini_model') || 'gemini-3-flash-preview';
+  });
+
+  // --- UI & Composer State ---
+  const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState([]);
+  const [useSearchGrounding, setUseSearchGrounding] = useState(false);
+  const [includeMemoryContext, setIncludeMemoryContext] = useState(true);
+  const [isLoading, setIsLoading] = useState(false);
+  const [isExtractingFile, setIsExtractingFile] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  // Drawers & Modals
+  const [leftDrawerOpen, setLeftDrawerOpen] = useState(false);
+  const [rightDrawerOpen, setRightDrawerOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [newMemoryText, setNewMemoryText] = useState('');
+  const [editingSessionId, setEditingSessionId] = useState(null);
+  const [editingTitle, setEditingTitle] = useState('');
+
+  // Heartbeat / Scheduled Monitor Simulation
+  const [heartbeatPulse, setHeartbeatPulse] = useState(true);
+  const [lastHeartbeat, setLastHeartbeat] = useState(() => new Date().toLocaleTimeString());
+
+  const messagesEndRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  // Sync to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem('laura_sessions_v1', JSON.stringify(sessions));
+    } catch {}
+  }, [sessions]);
+
+  useEffect(() => {
+    localStorage.setItem('laura_active_session_v1', activeSessionId);
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('laura_memories_v1', JSON.stringify(memories));
+    } catch {}
+  }, [memories]);
+
+  useEffect(() => {
+    localStorage.setItem('laura_gemini_api_key', customApiKey);
+  }, [customApiKey]);
+
+  useEffect(() => {
+    localStorage.setItem('laura_gemini_model', modelName);
+  }, [modelName]);
+
+  // Simulated Heartbeat Monitor (modeled after server/_core/heartbeat.ts)
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setHeartbeatPulse((p) => !p);
+      setLastHeartbeat(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+    }, 15000);
+    return () => clearInterval(interval);
+  }, []);
+
+  // Auto-scroll to bottom of messages
+  const activeSession = useMemo(() => {
+    return sessions.find((s) => s.id === activeSessionId) || sessions[0];
+  }, [sessions, activeSessionId]);
+
+  const activeSpecialist = useMemo(() => {
+    return SPECIALISTS.find((sp) => sp.id === activeSession?.specialistId) || SPECIALISTS[0];
+  }, [activeSession]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [activeSession?.messages?.length, isLoading]);
+
+  // --- Handlers ---
+  const createNewSession = (specialistId = 'general') => {
+    const id = `session-${Date.now()}`;
+    const sp = SPECIALISTS.find((s) => s.id === specialistId) || SPECIALISTS[0];
+    const newSess = {
+      id,
+      title: `${sp.name} Chat`,
+      specialistId,
+      updatedAt: Date.now(),
+      messages: []
+    };
+    setSessions((prev) => [newSess, ...prev]);
+    setActiveSessionId(id);
+    setLeftDrawerOpen(false);
+    setErrorMsg('');
+  };
+
+  const deleteSession = (id, e) => {
+    e.stopPropagation();
+    setSessions((prev) => {
+      const filtered = prev.filter((s) => s.id !== id);
+      if (filtered.length === 0) {
+        const fallback = {
+          id: `session-${Date.now()}`,
+          title: 'New Conversation',
+          specialistId: 'general',
+          updatedAt: Date.now(),
+          messages: []
+        };
+        setActiveSessionId(fallback.id);
+        return [fallback];
+      }
+      if (id === activeSessionId) {
+        setActiveSessionId(filtered[0].id);
+      }
+      return filtered;
+    });
+  };
+
+  const switchSpecialist = (specialistId) => {
+    setSessions((prev) =>
+      prev.map((s) => (s.id === activeSession.id ? { ...s, specialistId } : s))
+    );
+  };
+
+  const handleFileUpload = async (e) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    setIsExtractingFile(true);
+    setErrorMsg('');
+
+    try {
+      const extracted = [];
+      for (const file of files) {
+        const text = await extractTextFromFile(file);
+        extracted.push({
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: file.name,
+          size: file.size,
+          content: text.slice(0, 45000) // Safe token ceiling per file
+        });
+      }
+      setAttachments((prev) => [...prev, ...extracted]);
+    } catch (err) {
+      setErrorMsg(`File extraction failed: ${err.message}`);
+    } finally {
+      setIsExtractingFile(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const removeAttachment = (id) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  const pinToMemory = (text) => {
+    const clean = text.length > 280 ? text.slice(0, 277) + '...' : text;
+    setMemories((prev) => [
+      { id: `mem-${Date.now()}`, text: clean, createdAt: Date.now() },
+      ...prev
+    ]);
+    setRightDrawerOpen(true);
+  };
+
+  const addManualMemory = (e) => {
+    e.preventDefault();
+    if (!newMemoryText.trim()) return;
+    setMemories((prev) => [
+      { id: `mem-${Date.now()}`, text: newMemoryText.trim(), createdAt: Date.now() },
+      ...prev
+    ]);
+    setNewMemoryText('');
+  };
+
+  const exportSessionMarkdown = () => {
+    if (!activeSession) return;
+    const md = [
+      `# ${activeSession.title}`,
+      `Specialist: ${activeSpecialist.name}`,
+      `Exported: ${new Date().toLocaleString()}`,
+      '---\n',
+      ...activeSession.messages.map(
+        (m) => `### ${m.role === 'user' ? 'User' : 'Laura'}\n${m.content}\n`
+      )
+    ].join('\n');
+
+    const blob = new Blob([md], { type: 'text/markdown' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeSession.title.toLowerCase().replace(/\s+/g, '-')}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // --- Send Message to Gemini API ---
+  const handleSend = async (e) => {
+    if (e) e.preventDefault();
+    const trimmed = input.trim();
+    if ((!trimmed && attachments.length === 0) || isLoading) return;
+
+    setErrorMsg('');
+    const currentAttachments = [...attachments];
+    const userMessage = {
+      id: `msg-${Date.now()}`,
+      role: 'user',
+      content: trimmed || 'Please analyze the attached file(s).',
+      attachments: currentAttachments.map((a) => ({ name: a.name, size: a.size })),
+      timestamp: Date.now()
+    };
+
+    // Update session title automatically on first user message
+    const isFirstUserMsg = activeSession.messages.filter((m) => m.role === 'user').length === 0;
+    const autoTitle =
+      isFirstUserMsg && trimmed
+        ? trimmed.slice(0, 34) + (trimmed.length > 34 ? '...' : '')
+        : activeSession.title;
+
+    const updatedMessages = [...activeSession.messages, userMessage];
+
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === activeSession.id
+          ? { ...s, title: autoTitle, updatedAt: Date.now(), messages: updatedMessages }
+          : s
+      )
+    );
+
+    setInput('');
+    setAttachments([]);
+    setIsLoading(true);
+
+    try {
+      // Build conversation contents for Gemini API
+      const contents = updatedMessages.map((msg, idx) => {
+        const isLast = idx === updatedMessages.length - 1;
+        let textPayload = msg.content;
+
+        // Inject extracted document contents into the current user turn
+        if (isLast && currentAttachments.length > 0) {
+          const docsBlock = currentAttachments
+            .map((doc) => `\n=== ATTACHED FILE: ${doc.name} ===\n${doc.content}\n=== END FILE ===`)
+            .join('\n');
+          textPayload = `${textPayload}\n\n[Attached Document Context]${docsBlock}`;
+        }
+
+        return {
+          role: msg.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: textPayload }]
+        };
+      });
+
+      // Construct system instruction with active Specialist + Pinned Memories
+      let systemText = activeSpecialist.systemInstruction;
+      if (includeMemoryContext && memories.length > 0) {
+        const memLines = memories.map((m) => `- ${m.text}`).join('\n');
+        systemText += `\n\n[Pinned User Memory / Scratchpad Context]\n${memLines}`;
+      }
+
+      const apiKey = customApiKey.trim(); // Empty string auto-injects in AI Studio Canvas runtime
+      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
+
+      const payload = {
+        contents,
+        systemInstruction: {
+          parts: [{ text: systemText }]
+        }
+      };
+
+      if (useSearchGrounding) {
+        payload.tools = [{ google_search: {} }];
+      }
+
+      const response = await fetchWithRetry(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      const result = await response.json();
+      const candidate = result.candidates?.[0];
+      const replyText =
+        candidate?.content?.parts?.map((p) => p.text).filter(Boolean).join('\n') ||
+        'No text response received from Gemini.';
+
+      // Extract Google Search grounding sources if present
+      let sources = [];
+      const attributions = candidate?.groundingMetadata?.groundingAttributions || [];
+      const chunks = candidate?.groundingMetadata?.groundingChunks || [];
+
+      if (attributions.length > 0) {
+        sources = attributions
+          .map((a) => ({ uri: a.web?.uri, title: a.web?.title }))
+          .filter((s) => s.uri && s.title);
+      } else if (chunks.length > 0) {
+        sources = chunks
+          .map((c) => ({ uri: c.web?.uri, title: c.web?.title }))
+          .filter((s) => s.uri && s.title);
+      }
+
+      const assistantMessage = {
+        id: `msg-${Date.now() + 1}`,
+        role: 'assistant',
+        specialistId: activeSpecialist.id,
+        content: replyText,
+        sources,
+        timestamp: Date.now()
+      };
+
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === activeSession.id
+            ? { ...s, updatedAt: Date.now(), messages: [...updatedMessages, assistantMessage] }
+            : s
+        )
+      );
+    } catch (err) {
+      setErrorMsg(
+        err.message.includes('403') || err.message.includes('API key')
+          ? 'API Key required or invalid. Click the gear icon (Settings) in the top-right to enter your Gemini API key.'
+          : err.message
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleKeyDown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSend();
+    }
+  };
+
+  const SpecialistIcon = activeSpecialist.icon;
+
+  return (
+    <div className="flex h-screen w-full bg-slate-950 text-slate-100 overflow-hidden font-sans selection:bg-indigo-500/30 selection:text-indigo-200">
+      {/* ===================================================================== */}
+      {/* MOBILE OVERLAY BACKDROP                                               */}
+      {/* ===================================================================== */}
+      {(leftDrawerOpen || rightDrawerOpen) && (
+        <div
+          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-xs lg:hidden"
+          onClick={() => {
+            setLeftDrawerOpen(false);
+            setRightDrawerOpen(false);
+          }}
+        />
+      )}
+
+      {/* ===================================================================== */}
+      {/* LEFT SIDEBAR: SPECIALISTS & CONVERSATION HISTORY                      */}
+      {/* ===================================================================== */}
+      <aside
+        className={`fixed lg:static inset-y-0 left-0 z-40 w-72 bg-slate-900/95 border-r border-slate-800/80 flex flex-col transition-transform duration-200 ease-out ${
+          leftDrawerOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
+        }`}
+      >
+        {/* Brand Header */}
+        <div className="p-4 border-b border-slate-800/80 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center shadow-lg shadow-indigo-500/20">
+              <Sparkles className="w-5 h-5 text-white" />
+            </div>
+            <div>
+              <h1 className="font-bold text-base tracking-tight text-white leading-none">
+                Laura AI
+              </h1>
+              <span className="text-[11px] text-slate-400 font-medium">
+                Client-Side Workspace
+              </span>
+            </div>
+          </div>
+          <button
+            onClick={() => setLeftDrawerOpen(false)}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 lg:hidden"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* New Chat Button */}
+        <div className="p-3">
+          <button
+            onClick={() => createNewSession(activeSpecialist.id)}
+            className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 text-white font-medium text-sm transition-all shadow-md shadow-indigo-600/20"
+          >
+            <Plus className="w-4 h-4" />
+            <span>New Session</span>
+          </button>
+        </div>
+
+        {/* Specialist Selector */}
+        <div className="px-3 pb-3 border-b border-slate-800/80">
+          <div className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Active Specialist Mode
+          </div>
+          <div className="space-y-1">
+            {SPECIALISTS.map((sp) => {
+              const Icon = sp.icon;
+              const isSelected = sp.id === activeSpecialist.id;
+              return (
+                <button
+                  key={sp.id}
+                  onClick={() => switchSpecialist(sp.id)}
+                  className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left transition-all border ${
+                    isSelected
+                      ? `${sp.bgAccent} text-white`
+                      : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                  }`}
+                >
+                  <Icon className={`w-4 h-4 shrink-0 ${sp.accent}`} />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold truncate">{sp.name}</div>
+                    <div className="text-[10px] text-slate-400 truncate">{sp.role}</div>
+                  </div>
+                  {isSelected && <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Saved Sessions List */}
+        <div className="flex-1 overflow-y-auto p-3 space-y-1">
+          <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Recent Sessions ({sessions.length})
+          </div>
+          {sessions.map((sess) => {
+            const isActive = sess.id === activeSession?.id;
+            const sessSpec = SPECIALISTS.find((s) => s.id === sess.specialistId) || SPECIALISTS[0];
+            return (
+              <div
+                key={sess.id}
+                onClick={() => {
+                  setActiveSessionId(sess.id);
+                  setLeftDrawerOpen(false);
+                }}
+                className={`group flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl cursor-pointer transition-colors ${
+                  isActive
+                    ? 'bg-slate-800 text-white border border-slate-700/80'
+                    : 'text-slate-400 hover:bg-slate-800/40 hover:text-slate-200'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <span className={`w-2 h-2 rounded-full shrink-0 ${sessSpec.badgeColor}`} />
+                  {editingSessionId === sess.id ? (
+                    <input
+                      autoFocus
+                      value={editingTitle}
+                      onChange={(e) => setEditingTitle(e.target.value)}
+                      onBlur={() => {
+                        if (editingTitle.trim()) {
+                          setSessions((prev) =>
+                            prev.map((s) =>
+                              s.id === sess.id ? { ...s, title: editingTitle.trim() } : s
+                            )
+                          );
+                        }
+                        setEditingSessionId(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') e.target.blur();
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      className="bg-slate-950 text-white text-xs px-1.5 py-0.5 rounded border border-indigo-500 w-full outline-none"
+                    />
+                  ) : (
+                    <span className="text-xs font-medium truncate">{sess.title}</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1 opacity-100 sm:opacity-0 group-hover:opacity-100 transition-opacity">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setEditingSessionId(sess.id);
+                      setEditingTitle(sess.title);
+                    }}
+                    className="p-1 rounded hover:bg-slate-700 text-slate-400 hover:text-white"
+                    title="Rename"
+                  >
+                    <Edit3 className="w-3 h-3" />
+                  </button>
+                  <button
+                    onClick={(e) => deleteSession(sess.id, e)}
+                    className="p-1 rounded hover:bg-red-500/20 text-slate-400 hover:text-red-400"
+                    title="Delete"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Heartbeat / Monitor Status Footer */}
+        <div className="p-3 border-t border-slate-800/80 bg-slate-950/50">
+          <div className="flex items-center justify-between text-[11px] text-slate-400">
+            <div className="flex items-center gap-2">
+              <span className="relative flex h-2 w-2">
+                <span
+                  className={`animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75 ${
+                    heartbeatPulse ? 'scale-100' : 'scale-75'
+                  }`}
+                />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+              </span>
+              <span className="font-medium text-slate-300">Heartbeat Active</span>
+            </div>
+            <span className="font-mono text-[10px] text-slate-500">{lastHeartbeat}</span>
+          </div>
+        </div>
+      </aside>
+
+      {/* ===================================================================== */}
+      {/* CENTER WORKSPACE: CHAT HEADER, MESSAGES & COMPOSER                    */}
+      {/* ===================================================================== */}
+      <main className="flex-1 flex flex-col min-w-0 bg-slate-950 relative">
+        {/* Top Navigation Bar */}
+        <header className="h-14 px-3 sm:px-5 border-b border-slate-800/80 bg-slate-900/60 backdrop-blur-md flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              onClick={() => setLeftDrawerOpen(true)}
+              className="p-2 rounded-xl text-slate-300 hover:bg-slate-800 lg:hidden"
+              aria-label="Open menu"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className={`p-1.5 rounded-lg border ${activeSpecialist.bgAccent}`}>
+              <SpecialistIcon className={`w-4 h-4 ${activeSpecialist.accent}`} />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-white truncate">
+                  {activeSpecialist.name}
+                </h2>
+                <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-800 text-slate-300 border border-slate-700">
+                  {modelName}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 truncate hidden sm:block">
+                {activeSpecialist.description}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <button
+              onClick={exportSessionMarkdown}
+              className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+              title="Export conversation as Markdown"
+            >
+              <Download className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => setRightDrawerOpen((v) => !v)}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
+                rightDrawerOpen
+                  ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
+                  : 'bg-slate-800/70 border-slate-700/70 text-slate-300 hover:text-white'
+              }`}
+              title="Toggle Memory Scratchpad"
+            >
+              <Brain className="w-3.5 h-3.5 text-indigo-400" />
+              <span className="hidden sm:inline">Memory</span>
+              <span className="px-1.5 py-0.2 rounded-full bg-slate-900 text-[10px] text-slate-300">
+                {memories.length}
+              </span>
+            </button>
+            <button
+              onClick={() => setSettingsOpen(true)}
+              className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+              title="API & Model Settings"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+          </div>
+        </header>
+
+        {/* Messages Feed */}
+        <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-6 space-y-6">
+          {activeSession?.messages.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto px-4">
+              <div className={`w-14 h-14 rounded-2xl border flex items-center justify-center mb-4 ${activeSpecialist.bgAccent}`}>
+                <SpecialistIcon className={`w-7 h-7 ${activeSpecialist.accent}`} />
+              </div>
+              <h3 className="text-lg font-bold text-white mb-1">{activeSpecialist.name}</h3>
+              <p className="text-xs sm:text-sm text-slate-400 mb-6">
+                {activeSpecialist.description}
+              </p>
+              <div className="grid grid-cols-1 gap-2 w-full text-left">
+                {[
+                  'Summarize key architectural trade-offs for a local-first web app',
+                  'Analyze a CSV or PDF file I upload and extract top insights',
+                  'Search the web for the latest updates on Gemini API capabilities'
+                ].map((suggestion, idx) => (
+                  <button
+                    key={idx}
+                    onClick={() => setInput(suggestion)}
+                    className="p-3 rounded-xl bg-slate-900/80 hover:bg-slate-800/90 border border-slate-800 text-xs text-slate-300 transition-colors flex items-center justify-between group"
+                  >
+                    <span>{suggestion}</span>
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-500 group-hover:text-indigo-400 shrink-0" />
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            activeSession?.messages.map((msg) => {
+              const isUser = msg.role === 'user';
+              const msgSpec =
+                SPECIALISTS.find((s) => s.id === msg.specialistId) || activeSpecialist;
+              const MsgIcon = msgSpec.icon;
+
+              return (
+                <div
+                  key={msg.id}
+                  className={`flex gap-3 max-w-3xl mx-auto ${
+                    isUser ? 'justify-end' : 'justify-start'
+                  }`}
+                >
+                  {!isUser && (
+                    <div
+                      className={`w-8 h-8 rounded-xl border flex items-center justify-center shrink-0 mt-0.5 ${msgSpec.bgAccent}`}
+                    >
+                      <MsgIcon className={`w-4 h-4 ${msgSpec.accent}`} />
+                    </div>
+                  )}
+
+                  <div
+                    className={`group relative max-w-[88%] sm:max-w-[82%] rounded-2xl px-4 py-3 ${
+                      isUser
+                        ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/10'
+                        : 'bg-slate-900/90 border border-slate-800/90 text-slate-200'
+                    }`}
+                  >
+                    {/* Attached file badges on user message */}
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 mb-2">
+                        {msg.attachments.map((att, i) => (
+                          <span
+                            key={i}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-700/70 text-indigo-100 text-xs font-medium"
+                          >
+                            <FileText className="w-3 h-3" />
+                            <span className="truncate max-w-[160px]">{att.name}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {isUser ? (
+                      <p className="text-sm sm:text-[15px] whitespace-pre-wrap leading-relaxed">
+                        {msg.content}
+                      </p>
+                    ) : (
+                      <FormattedMessage content={msg.content} />
+                    )}
+
+                    {/* Grounding Citation Pills */}
+                    {msg.sources && msg.sources.length > 0 && (
+                      <div className="mt-3 pt-2.5 border-t border-slate-800/80">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5 flex items-center gap-1">
+                          <Globe className="w-3 h-3 text-sky-400" />
+                          <span>Grounded Web Sources</span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {msg.sources.slice(0, 5).map((src, i) => (
+                            <a
+                              key={i}
+                              href={src.uri}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-[11px] text-sky-300 border border-slate-700/70 truncate max-w-[220px]"
+                            >
+                              <span className="truncate">{src.title}</span>
+                            </a>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Pin to Memory action on Assistant messages */}
+                    {!isUser && (
+                      <div className="mt-2 pt-1 flex items-center justify-end opacity-100 sm:opacity-0 group-hover:opacity-100 transition-opacity">
+                        <button
+                          onClick={() => pinToMemory(msg.content)}
+                          className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-400 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors"
+                          title="Pin insight to Memory Scratchpad"
+                        >
+                          <Pin className="w-3 h-3" />
+                          <span>Pin to Memory</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+
+          {isLoading && (
+            <div className="flex gap-3 max-w-3xl mx-auto">
+              <div
+                className={`w-8 h-8 rounded-xl border flex items-center justify-center shrink-0 ${activeSpecialist.bgAccent}`}
+              >
+                <Loader2 className={`w-4 h-4 animate-spin ${activeSpecialist.accent}`} />
+              </div>
+              <div className="bg-slate-900/90 border border-slate-800 rounded-2xl px-4 py-3 flex items-center gap-2 text-xs text-slate-400">
+                <span>{activeSpecialist.name} is thinking</span>
+                {useSearchGrounding && (
+                  <span className="px-2 py-0.5 rounded-full bg-sky-500/10 text-sky-400 border border-sky-500/30 text-[10px]">
+                    Searching Web
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div className="max-w-3xl mx-auto p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-xs flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <div className="flex-1">{errorMsg}</div>
+              <button
+                onClick={() => setErrorMsg('')}
+                className="text-red-400 hover:text-red-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          <div ref={messagesEndRef} />
+        </div>
+
+        {/* Bottom Input Composer */}
+        <div className="p-3 sm:p-4 border-t border-slate-800/80 bg-slate-900/60 backdrop-blur-md">
+          <div className="max-w-3xl mx-auto">
+            {/* Attached File Pills */}
+            {attachments.length > 0 && (
+              <div className="flex flex-wrap gap-2 mb-2.5">
+                {attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-800 border border-slate-700 text-xs text-slate-200"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span className="truncate max-w-[180px] font-medium">{att.name}</span>
+                    <span className="text-[10px] text-slate-400">
+                      ({Math.max(1, Math.round(att.size / 1024))} KB)
+                    </span>
+                    <button
+                      onClick={() => removeAttachment(att.id)}
+                      className="text-slate-400 hover:text-red-400 ml-1"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Feature Toggles Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2 px-1">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setUseSearchGrounding((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all ${
+                    useSearchGrounding
+                      ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>Web Search</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIncludeMemoryContext((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all ${
+                    includeMemoryContext
+                      ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Bookmark className="w-3.5 h-3.5" />
+                  <span>Use Memory ({memories.length})</span>
+                </button>
+              </div>
+
+              <span className="text-[11px] text-slate-500 hidden sm:inline">
+                Supports PDF, CSV, JSON, MD, TXT
+              </span>
+            </div>
+
+            {/* Textarea + Actions */}
+            <form
+              onSubmit={handleSend}
+              className="flex items-end gap-2 bg-slate-900 border border-slate-700/80 focus-within:border-indigo-500/70 rounded-2xl p-2 shadow-lg"
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept=".txt,.md,.json,.csv,.pdf,.js,.ts,.tsx,.jsx,.py,.html,.css"
+                onChange={handleFileUpload}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isExtractingFile}
+                className="p-2.5 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition-colors shrink-0"
+                title="Attach document (.pdf, .csv, .json, .md, .txt)"
+              >
+                {isExtractingFile ? (
+                  <Loader2 className="w-5 h-5 animate-spin text-amber-400" />
+                ) : (
+                  <Paperclip className="w-5 h-5" />
+                )}
+              </button>
+
+              <textarea
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder={`Ask ${activeSpecialist.name}...`}
+                className="flex-1 bg-transparent text-sm sm:text-[15px] text-white placeholder-slate-500 resize-none py-2 px-1 max-h-36 outline-none"
+              />
+
+              <button
+                type="submit"
+                disabled={isLoading || (!input.trim() && attachments.length === 0)}
+                className="p-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-600 text-white transition-all shrink-0"
+                title="Send message"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          </div>
+        </div>
+      </main>
+
+      {/* ===================================================================== */}
+      {/* RIGHT DRAWER: PERSISTENT MEMORY & SCRATCHPAD                          */}
+      {/* ===================================================================== */}
+      {rightDrawerOpen && (
+        <aside className="fixed lg:static inset-y-0 right-0 z-40 w-80 bg-slate-900/95 border-l border-slate-800/80 flex flex-col">
+          <div className="p-4 border-b border-slate-800/80 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Brain className="w-4 h-4 text-indigo-400" />
+              <h3 className="font-semibold text-sm text-white">Memory Scratchpad</h3>
+            </div>
+            <button
+              onClick={() => setRightDrawerOpen(false)}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="p-3 border-b border-slate-800/80">
+            <p className="text-[11px] text-slate-400 mb-2.5">
+              Pinned notes are automatically injected into Laura's system context when "Use Memory" is active.
+            </p>
+            <form onSubmit={addManualMemory} className="flex gap-1.5">
+              <input
+                type="text"
+                value={newMemoryText}
+                onChange={(e) => setNewMemoryText(e.target.value)}
+                placeholder="Add persistent fact or rule..."
+                className="flex-1 bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 outline-none"
+              />
+              <button
+                type="submit"
+                className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+              >
+                Add
+              </button>
+            </form>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+            {memories.length === 0 ? (
+              <div className="text-center py-8 text-xs text-slate-500">
+                No pinned memories yet. Pin any message from chat or add a note above.
+              </div>
+            ) : (
+              memories.map((mem) => (
+                <div
+                  key={mem.id}
+                  className="p-3 rounded-xl bg-slate-950/90 border border-slate-800/90 text-xs text-slate-300 space-y-2 group"
+                >
+                  <p className="leading-relaxed">{mem.text}</p>
+                  <div className="flex items-center justify-between text-[10px] text-slate-500">
+                    <span>{new Date(mem.createdAt).toLocaleDateString()}</span>
+                    <button
+                      onClick={() =>
+                        setMemories((prev) => prev.filter((m) => m.id !== mem.id))
+                      }
+                      className="text-slate-500 hover:text-red-400 transition-colors"
+                      title="Remove memory"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* ===================================================================== */}
+      {/* SETTINGS MODAL (API KEY & MODEL CONFIG)                               */}
+      {/* ===================================================================== */}
+      {settingsOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Settings className="w-5 h-5 text-indigo-400" />
+                <h3 className="font-bold text-base text-white">Laura Configuration</h3>
+              </div>
+              <button
+                onClick={() => setSettingsOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                  Gemini Model
+                </label>
+                <select
+                  value={modelName}
+                  onChange={(e) => setModelName(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-indigo-500"
+                >
+                  <option value="gemini-3-flash-preview">gemini-3-flash-preview (Recommended)</option>
+                  <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                  <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-300 mb-1">
+                  <Key className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Gemini API Key (Optional in AI Studio)</span>
+                </label>
+                <input
+                  type="password"
+                  value={customApiKey}
+                  onChange={(e) => setCustomApiKey(e.target.value)}
+                  placeholder="Leave blank to use automatic AI Studio runtime key..."
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                />
+                <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+                  Inside Google AI Studio, leave this blank for automatic key injection. If running standalone outside AI Studio, paste your Google AI Studio API key here (stored locally in your browser).
+                </p>
+              </div>
+            </div>
+
+            <div className="pt-2 flex justify-end">
+              <button
+                onClick={() => setSettingsOpen(false)}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+              >
+                Save & Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

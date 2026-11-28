@@ -17,13 +17,26 @@ import {
   searchMemories,
   recordUnifiedMemory
 } from '../larua_memory_engine.js';
+import {
+  autonomousSearch,
+  validateUrlSafety
+} from '../autonomous_web_engine.js';
 
 describe('Larua AI — Autonomous Agent Expansion & Standing Authority Suite', () => {
   let tempDir: string;
   let tempWorkspace: string;
   let outsideDir: string;
 
+  const stateDir = path.resolve(process.cwd(), '.sovereign_state');
+  const trackedStateFiles = ['unified_memory.json', 'long_term_memory.json', 'memory_accountability_tombstones.json'];
+  const stateBackups = new Map<string, string | null>();
+
   before(() => {
+    for (const f of trackedStateFiles) {
+      const p = path.join(stateDir, f);
+      stateBackups.set(p, fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null);
+    }
+
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'larua-autonomy-test-'));
     tempWorkspace = path.join(tempDir, 'workspace');
     outsideDir = path.join(tempDir, 'outside');
@@ -45,6 +58,15 @@ describe('Larua AI — Autonomous Agent Expansion & Standing Authority Suite', (
     try {
       fs.rmSync(tempDir, { recursive: true, force: true });
     } catch {}
+    for (const [p, backup] of stateBackups.entries()) {
+      try {
+        if (backup !== null) {
+          fs.writeFileSync(p, backup, 'utf8');
+        } else if (fs.existsSync(p)) {
+          fs.unlinkSync(p);
+        }
+      } catch {}
+    }
   });
 
   // ==========================================
@@ -411,6 +433,171 @@ describe('Larua AI — Autonomous Agent Expansion & Standing Authority Suite', (
         assert.equal(decl.parameters.type, 'OBJECT');
         assert.ok(typeof decl.parameters.properties === 'object');
       }
+    });
+  });
+
+  // ==========================================
+  // SUITE 7: SURGICAL PATCH 01 REGRESSION TESTS
+  // ==========================================
+  describe('7. Surgical Patch 01: Honest Search Reporting & Manifest Validation', () => {
+    const originalFetch = globalThis.fetch;
+
+    after(() => {
+      globalThis.fetch = originalFetch;
+    });
+
+    it('1. When both real search providers fail, reports failure without fabricated sources', async () => {
+      // Mock failing primary (Gemini client throws)
+      const mockGemini = {
+        models: {
+          generateContent: async () => {
+            throw new Error('Google grounding connection timeout');
+          }
+        }
+      };
+
+      // Mock failing secondary (network fetch throws)
+      globalThis.fetch = async () => {
+        throw new Error('DuckDuckGo crawler network unreachable');
+      };
+
+      const result = await autonomousSearch('unreachable_query_' + Date.now(), 6, mockGemini);
+
+      // Must explicitly report failure
+      assert.equal(result.success, false);
+      assert.ok(result.error?.includes('failed'));
+      // Must contain ZERO fabricated results (no Wikipedia, no DuckDuckGo fake URL)
+      assert.equal(result.results.length, 0);
+      assert.equal(Array.isArray(result.results), true);
+      // Summary must not claim sources were retrieved
+      assert.ok(!result.summary.toLowerCase().includes('wikipedia'));
+      assert.ok(!result.summary.includes('Grounded in live internet crawl'));
+      assert.ok(result.summary.includes('Search execution failed'));
+    });
+
+    it('2. When primary provider fails but secondary provider returns genuine results, results remain usable', async () => {
+      const mockGemini = {
+        models: {
+          generateContent: async () => {
+            throw new Error('Google Grounding unavailable');
+          }
+        }
+      };
+
+      const sampleHtml = `
+        <html><body>
+          <div class="result">
+            <a class="result__url" href="https://example.org/genuine-doc"></a>
+            <a class="result__snippet" href="https://example.org/genuine-doc">Authentic extracted documentation snippet for research.</a>
+          </div>
+        </body></html>
+      `;
+
+      globalThis.fetch = async () => {
+        return new Response(sampleHtml, { status: 200, headers: { 'Content-Type': 'text/html' } });
+      };
+
+      const result = await autonomousSearch('quantum_algorithms_' + Date.now(), 5, mockGemini);
+
+      assert.equal(result.success, true);
+      assert.equal(result.source, 'autonomous_crawler');
+      assert.equal(result.results.length, 1);
+      assert.equal(result.results[0].url, 'https://example.org/genuine-doc');
+      assert.equal(result.results[0].snippet, 'Authentic extracted documentation snippet for research.');
+      assert.equal(result.results[0].domain, 'example.org');
+      assert.ok(result.summary.includes('retrieved 1 verified listings'));
+    });
+
+    it('3. A successful search with zero results is distinguishable from a provider failure', async () => {
+      const mockGeminiEmpty = {
+        models: {
+          generateContent: async () => {
+            return {
+              text: 'Search executed thoroughly, but no web documentation matches query.',
+              candidates: [{ groundingMetadata: { groundingChunks: [] } }]
+            };
+          }
+        }
+      };
+
+      const result = await autonomousSearch('obscure_unique_term_' + Date.now(), 6, mockGeminiEmpty);
+
+      // Search completed successfully with 0 results
+      assert.equal(result.success, true);
+      assert.equal(result.error, undefined);
+      assert.equal(result.results.length, 0);
+      assert.equal(result.source, 'google_grounding');
+      assert.ok(result.summary.includes('Search executed thoroughly'));
+    });
+
+    it('4. Genuine search results retain expected response structure and citation behavior', async () => {
+      const mockGeminiWithResults = {
+        models: {
+          generateContent: async () => {
+            return {
+              text: 'Foundational review of autonomous cognitive architectures in 2026.',
+              candidates: [
+                {
+                  groundingMetadata: {
+                    groundingChunks: [
+                      {
+                        web: {
+                          title: 'Autonomous AI Survey 2026',
+                          uri: 'https://research.ai/survey-2026.pdf'
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            };
+          }
+        }
+      };
+
+      const result = await autonomousSearch('autonomous_survey_' + Date.now(), 6, mockGeminiWithResults);
+
+      assert.equal(result.success, true);
+      assert.equal(result.source, 'google_grounding');
+      assert.equal(result.results.length, 1);
+      assert.equal(result.results[0].title, 'Autonomous AI Survey 2026');
+      assert.equal(result.results[0].url, 'https://research.ai/survey-2026.pdf');
+      assert.equal(result.results[0].domain, 'research.ai');
+      assert.equal(result.results[0].source, 'Google Search');
+      assert.equal(result.summary, 'Foundational review of autonomous cognitive architectures in 2026.');
+    });
+
+    it('5. Existing SSRF and network-safety protections remain intact', () => {
+      // Cloud metadata IP blocked
+      assert.equal(validateUrlSafety('http://169.254.169.254/computeMetadata/v1/').safe, false);
+      // Loopback blocked
+      assert.equal(validateUrlSafety('http://127.0.0.1:3000/api/mind/state').safe, false);
+      assert.equal(validateUrlSafety('http://localhost/admin').safe, false);
+      // Private RFC 1918 ranges blocked
+      assert.equal(validateUrlSafety('http://10.0.0.1/private').safe, false);
+      assert.equal(validateUrlSafety('http://192.168.1.1/router').safe, false);
+      assert.equal(validateUrlSafety('http://172.20.0.5/internal').safe, false);
+      // Unsafe protocols blocked
+      assert.equal(validateUrlSafety('ftp://files.example.com/archive.zip').safe, false);
+      assert.equal(validateUrlSafety('file:///etc/passwd').safe, false);
+      // Legitimate public HTTPS URL allowed
+      assert.equal(validateUrlSafety('https://en.wikipedia.org/wiki/Robotics').safe, true);
+    });
+
+    it('6. metadata.json remains valid and all unrelated fields remain unchanged', () => {
+      const metadataRaw = fs.readFileSync(path.join(process.cwd(), 'metadata.json'), 'utf8');
+      const metadata = JSON.parse(metadataRaw);
+
+      // Verify name and description intact
+      assert.equal(metadata.name, 'Larua AI');
+      assert.ok(metadata.description.includes('Autonomous AI entity powered by Gemini 3.8'));
+      // Verify microphone permission removed
+      assert.equal(Array.isArray(metadata.requestFramePermissions), true);
+      assert.equal(metadata.requestFramePermissions.length, 0);
+      assert.ok(!metadata.requestFramePermissions.includes('microphone'));
+      // Verify majorCapabilities preserved
+      assert.ok(Array.isArray(metadata.majorCapabilities));
+      assert.ok(metadata.majorCapabilities.includes('MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API'));
     });
   });
 });

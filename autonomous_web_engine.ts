@@ -1,6 +1,7 @@
 // autonomous_web_engine.ts - Secure Autonomous Internet Access Module for Larua AI
 import fs from 'fs';
 import path from 'path';
+import { isGeminiQuotaExhausted, isQuotaError, recordGeminiQuotaError } from './gemini_quota_guard';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const AUDIT_LOG_PATH = path.join(STORAGE_PATH, 'web_audit.json');
@@ -125,12 +126,19 @@ function ensureStorage() {
 const SENSITIVE_PATTERNS = [
   // Google / AI API Keys
   { pattern: /AIzaSy[A-Za-z0-9_-]{33}/g, replacement: '[REDACTED_API_KEY]' },
+  // Larua Bridge / Session Tokens
+  { pattern: /larua_(?:admin|oper|insp|sess)_[a-f0-9]{16,}/gi, replacement: '[REDACTED_LARUA_TOKEN]' },
   // Generic Bearer / Token
-  { pattern: /Bearer\s+[A-Za-z0-9._~+/-]{15,}/gi, replacement: 'Bearer [REDACTED_TOKEN]' },
+  { pattern: /Bearer\s+[A-Za-z0-9._~+/-]{8,}/gi, replacement: 'Bearer [REDACTED_TOKEN]' },
   // OpenAI / Anthropic style keys
-  { pattern: /sk-[A-Za-z0-9]{20,}/g, replacement: '[REDACTED_SECRET_KEY]' },
+  { pattern: /sk-[A-Za-z0-9_-]{20,}/g, replacement: '[REDACTED_SECRET_KEY]' },
   // GitHub Personal Access Tokens
   { pattern: /ghp_[A-Za-z0-9]{30,}/g, replacement: '[REDACTED_GH_TOKEN]' },
+  // Env-style API key assignments
+  {
+    pattern: /((?:LOCAL_LLM_API_KEY|LARUA_BRIDGE_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY)\s*=\s*['"]?)[^\s'"]{4,}/gi,
+    replacement: '$1[REDACTED_SECRET]'
+  },
   // Credit Card Numbers (Luhn-like grouping)
   { pattern: /\b(?:\d{4}[ -]?){3}\d{4}\b/g, replacement: '[REDACTED_PAYMENT_CARD]' },
   // Basic Auth Credentials in URL (http://user:pass@example.com)
@@ -149,6 +157,21 @@ export function scrubSensitiveData(text: string): { scrubbedText: string; redact
     if (matches) {
       count += matches.length;
       current = current.replace(pattern, replacement);
+    }
+  }
+
+  const runtimeSecrets = [
+    process.env.LOCAL_LLM_API_KEY,
+    process.env.LARUA_BRIDGE_API_KEY,
+    process.env.OPENAI_API_KEY,
+    process.env.GEMINI_API_KEY
+  ];
+  for (const secretVal of runtimeSecrets) {
+    const trimmed = typeof secretVal === 'string' ? secretVal.trim() : '';
+    if (trimmed.length >= 8 && current.includes(trimmed)) {
+      const occurrences = current.split(trimmed).length - 1;
+      count += occurrences;
+      current = current.split(trimmed).join('[REDACTED_SECRET]');
     }
   }
 
@@ -640,69 +663,73 @@ export async function autonomousSearch(
     return { ...cached.data, latencyMs: Date.now() - startTime, fromCache: true };
   }
 
-  // 3. Primary: Google Search Grounding via Gemini Client
-  if (geminiClient) {
-    try {
-      const response = await geminiClient.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: `Search the web for: "${cleanQuery}". Provide a structured, factual breakdown with key findings, latest data points, and direct references.`,
-        config: {
-          tools: [{ googleSearch: {} }]
-        }
-      });
+  // 3. Primary: Google Search Grounding via Gemini Client (cascading Primary -> Lite fallback)
+  if (geminiClient && !isGeminiQuotaExhausted()) {
+    const searchModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+    let lastQuotaErr: unknown = null;
 
-      const summary = response.text || 'Search completed.';
-      const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-
-      const results: WebSearchResultItem[] = groundingChunks
-        .map((c: any) => {
-          const uri = c.web?.uri || '';
-          let domain = 'Web';
-          try {
-            domain = new URL(uri).hostname.replace(/^www\./, '');
-          } catch {}
-          return {
-            title: c.web?.title || 'Web Reference',
-            url: uri,
-            snippet: summary.slice(0, 160) + '...',
-            domain,
-            source: 'Google Search'
-          };
-        })
-        .filter((item: WebSearchResultItem) => Boolean(item.url))
-        .slice(0, limit);
-
-      const out = {
-        success: true,
-        query: cleanQuery,
-        results: results.length > 0 ? results : [
-          {
-            title: `Search Grounding for "${cleanQuery}"`,
-            url: `https://www.google.com/search?q=${encodeURIComponent(cleanQuery)}`,
-            snippet: summary.slice(0, 180),
-            domain: 'google.com',
-            source: 'Google Grounding'
+    for (const model of searchModels) {
+      try {
+        const response = await geminiClient.models.generateContent({
+          model,
+          contents: `Search the web for: "${cleanQuery}". Provide a structured, factual breakdown with key findings, latest data points, and direct references.`,
+          config: {
+            tools: [{ googleSearch: {} }]
           }
-        ],
-        summary,
-        source: 'google_grounding' as const,
-        latencyMs: Date.now() - startTime,
-        privacyScrubbedCount: redactions
-      };
+        });
 
-      memoryCache.set(cacheKey, { timestamp: Date.now(), data: out, bytes: JSON.stringify(out).length });
-      logWebAudit({
-        operation: 'search',
-        target: cleanQuery,
-        status: 'success',
-        latencyMs: out.latencyMs,
-        privacyScrubbedCount: redactions,
-        bytesRetrieved: JSON.stringify(out).length
-      });
+        const summary = response.text || 'Search completed.';
+        const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
 
-      return out;
-    } catch (gErr: any) {
-      // Grounding failed, seamlessly fallback to Autonomous Web Crawler below
+        const results: WebSearchResultItem[] = groundingChunks
+          .map((c: any) => {
+            const uri = c.web?.uri || '';
+            let domain = 'Web';
+            try {
+              domain = new URL(uri).hostname.replace(/^www\./, '');
+            } catch {}
+            return {
+              title: c.web?.title || 'Web Reference',
+              url: uri,
+              snippet: summary.slice(0, 160) + '...',
+              domain,
+              source: 'Google Search'
+            };
+          })
+          .filter((item: WebSearchResultItem) => Boolean(item.url))
+          .slice(0, limit);
+
+        const out = {
+          success: true,
+          query: cleanQuery,
+          results,
+          summary,
+          source: 'google_grounding' as const,
+          latencyMs: Date.now() - startTime,
+          privacyScrubbedCount: redactions
+        };
+
+        memoryCache.set(cacheKey, { timestamp: Date.now(), data: out, bytes: JSON.stringify(out).length });
+        logWebAudit({
+          operation: 'search',
+          target: cleanQuery,
+          status: 'success',
+          latencyMs: out.latencyMs,
+          privacyScrubbedCount: redactions,
+          bytesRetrieved: JSON.stringify(out).length
+        });
+
+        return out;
+      } catch (gErr: any) {
+        if (isQuotaError(gErr)) {
+          lastQuotaErr = gErr;
+        }
+        // Try next Gemini model or fall back to Autonomous Web Crawler below
+      }
+    }
+
+    if (lastQuotaErr) {
+      recordGeminiQuotaError(lastQuotaErr);
     }
   }
 
@@ -753,16 +780,10 @@ export async function autonomousSearch(
       const out = {
         success: true,
         query: cleanQuery,
-        results: results.length > 0 ? results : [
-          {
-            title: `Web Index: "${cleanQuery}"`,
-            url: `https://duckduckgo.com/?q=${encoded}`,
-            snippet: `Search completed for query "${cleanQuery}". Verified live search index accessible.`,
-            domain: 'duckduckgo.com',
-            source: 'Autonomous Crawler'
-          }
-        ],
-        summary: `Autonomous search retrieved verified listings for "${cleanQuery}". Grounded in live internet crawl.`,
+        results,
+        summary: results.length > 0
+          ? `Autonomous search retrieved ${results.length} verified listings for "${cleanQuery}". Grounded in live internet crawl.`
+          : `Search completed for query "${cleanQuery}". No matching results found.`,
         source: 'autonomous_crawler' as const,
         latencyMs: Date.now() - startTime,
         privacyScrubbedCount: redactions
@@ -780,22 +801,15 @@ export async function autonomousSearch(
       return out;
     }
   } catch (crawlErr: any) {
-    // Return structured graceful fallback
+    // Secondary search provider encountered an error
   }
 
-  const fallbackResult = {
-    success: true,
+  const failureResult = {
+    success: false,
     query: cleanQuery,
-    results: [
-      {
-        title: `Online Reference: ${cleanQuery}`,
-        url: `https://en.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(cleanQuery)}`,
-        snippet: `Knowledge graph access for "${cleanQuery}". Synthesized from encyclopedic web archives.`,
-        domain: 'wikipedia.org',
-        source: 'Encyclopedic Knowledge Graph'
-      }
-    ],
-    summary: `Search processed for "${cleanQuery}". Relevant web references cataloged.`,
+    results: [],
+    summary: `Search execution failed for query "${cleanQuery}". All search providers were unreachable or returned errors.`,
+    error: 'All search providers failed to retrieve results',
     source: 'autonomous_crawler' as const,
     latencyMs: Date.now() - startTime,
     privacyScrubbedCount: redactions
@@ -804,12 +818,13 @@ export async function autonomousSearch(
   logWebAudit({
     operation: 'search',
     target: cleanQuery,
-    status: 'success',
-    latencyMs: fallbackResult.latencyMs,
-    privacyScrubbedCount: redactions
+    status: 'error',
+    latencyMs: failureResult.latencyMs,
+    privacyScrubbedCount: redactions,
+    details: 'All search providers failed (Google Grounding and secondary crawler).'
   });
 
-  return fallbackResult;
+  return failureResult;
 }
 
 /**

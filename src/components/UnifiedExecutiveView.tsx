@@ -23,6 +23,7 @@ import {
   UnifiedCognitiveCycleRecord,
   UnifiedCognitiveStage
 } from '../types';
+import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 
 interface UnifiedExecutiveViewProps {
   onNavigateTab?: (tab: 'overview' | 'memory' | 'internet_gateway' | 'contradiction_kernel' | 'proactive_tasks' | 'foundational_model' | 'self_awareness') => void;
@@ -53,6 +54,7 @@ export const UnifiedExecutiveView: React.FC<UnifiedExecutiveViewProps> = ({ onNa
   const [isToggling, setIsToggling] = useState(false);
   const [expandedCycleId, setExpandedCycleId] = useState<string | null>(null);
   const [lastEventTime, setLastEventTime] = useState<string>(new Date().toLocaleTimeString());
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const fetchState = useCallback(async () => {
     try {
@@ -117,19 +119,23 @@ export const UnifiedExecutiveView: React.FC<UnifiedExecutiveViewProps> = ({ onNa
   const handleTriggerPulse = async () => {
     if (isPulsing) return;
     setIsPulsing(true);
+    setActionError(null);
     try {
-      const res = await fetch('/api/executive/pulse', { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success && data.state) {
-          setExecutiveState(data.state);
-          if (data.cycle) {
-            setExpandedCycleId(data.cycle.id);
-          }
+      const res = await fetch('/api/executive/pulse', {
+        method: 'POST',
+        headers: getLaruaAuthHeaders()
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.state) {
+        setExecutiveState(data.state);
+        if (data.cycle) {
+          setExpandedCycleId(data.cycle.id);
         }
+      } else if (!res.ok) {
+        setActionError(data?.error || `Pulse trigger rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
-    } catch (err) {
-      console.error('[UnifiedExecutiveView] Trigger pulse error:', err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Trigger pulse error');
     } finally {
       setIsPulsing(false);
     }
@@ -138,20 +144,21 @@ export const UnifiedExecutiveView: React.FC<UnifiedExecutiveViewProps> = ({ onNa
   const handleToggleAutonomy = async () => {
     if (isToggling) return;
     setIsToggling(true);
+    setActionError(null);
     try {
       const res = await fetch('/api/executive/toggle-autonomy', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ enabled: !executiveState?.isAutonomousRunning })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success && data.state) {
-          setExecutiveState(data.state);
-        }
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.state) {
+        setExecutiveState(data.state);
+      } else if (!res.ok) {
+        setActionError(data?.error || `Toggle autonomy rejected (HTTP ${res.status}). Owner sign-in may be required.`);
       }
-    } catch (err) {
-      console.error('[UnifiedExecutiveView] Toggle error:', err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Toggle error');
     } finally {
       setIsToggling(false);
     }
@@ -168,10 +175,22 @@ export const UnifiedExecutiveView: React.FC<UnifiedExecutiveViewProps> = ({ onNa
 
   const latestCycle = executiveState?.latestCycle || executiveState?.recentCycles[0];
   const isRunning = executiveState?.isAutonomousRunning ?? true;
-  const compositeHealth = executiveState?.unifiedSystemHealth ?? 98;
+  const compositeHealth = executiveState?.unifiedSystemHealth ?? 0;
 
   return (
     <div id="unified-executive-view" className="space-y-6">
+      {actionError && (
+        <div className="p-3 bg-red-950/40 border border-red-500/40 rounded-xl flex items-center justify-between gap-2 text-xs text-red-200">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="px-2 py-0.5 rounded bg-red-500/20 hover:bg-red-500/30 text-[11px] cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       {/* 1. Header & Central Master Control */}
       <div
         id="executive-master-banner"

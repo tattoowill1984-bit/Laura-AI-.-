@@ -409,8 +409,7 @@ export async function detectAndAnalyzeContradictions(
   if (hasConflictIndicator || hasOpposingClauses) {
     // Intelligent evaluation using Gemini if client is available
     if (geminiClient) {
-      try {
-        const evalPrompt = `You are Larua AI's Contradiction Kernel.
+      const evalPrompt = `You are Larua AI's Contradiction Kernel.
 Analyze this input for conflicting claims, opposing evidence, or dialectical paradoxes:
 "${prompt}"
 
@@ -436,50 +435,54 @@ Respond ONLY with valid JSON in this exact structure:
   "resolution": "Proposed resolution adhering strictly to the protocol"
 }`;
 
-        const res = await geminiClient.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: evalPrompt,
-          config: {
-            responseMimeType: 'application/json'
-          }
-        });
-
-        const parsed = JSON.parse(res.text || '{}');
-        if (parsed.detected && parsed.protocol) {
-          const item = recordContradiction({
-            title: parsed.title || 'Dialectical Tension Detected',
-            sourceA: {
-              type: 'claim',
-              content: parsed.sourceA || 'Proposition Alpha',
-              source: 'Prompt Argument A',
-              confidence: 0.9
-            },
-            sourceB: {
-              type: 'claim',
-              content: parsed.sourceB || 'Proposition Beta',
-              source: 'Prompt Argument B',
-              confidence: 0.9
-            },
-            conflictType: parsed.conflictType || 'domain_boundary',
-            severity: parsed.severity || 'medium',
-            analysis: parsed.analysis || 'Contradictory claims identified in context.',
-            antiConsensusDirective: parsed.antiConsensusDirective || 'STRICT ANTI-CONSENSUS: Do not average conflicting premises.',
-            protocol: parsed.protocol as ContradictionProtocol,
-            resolution: parsed.resolution || `Resolved via protocol ${parsed.protocol}.`,
-            status: parsed.protocol === 'BRANCH' ? 'branched' : parsed.protocol === 'DEFER' ? 'deferred' : 'resolved'
+      const candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+      for (const model of candidateModels) {
+        try {
+          const res = await geminiClient.models.generateContent({
+            model,
+            contents: evalPrompt,
+            config: {
+              responseMimeType: 'application/json'
+            }
           });
 
-          return {
-            detected: true,
-            item,
-            conflictSummary: parsed.title,
-            protocol: parsed.protocol,
-            antiConsensusDirective: item.antiConsensusDirective,
-            recommendedAction: `Execute protocol: ${parsed.protocol}`
-          };
+          const parsed = JSON.parse(res?.text || '{}');
+          if (parsed.detected && parsed.protocol) {
+            const item = recordContradiction({
+              title: parsed.title || 'Dialectical Tension Detected',
+              sourceA: {
+                type: 'claim',
+                content: parsed.sourceA || 'Proposition Alpha',
+                source: 'Prompt Argument A',
+                confidence: 0.9
+              },
+              sourceB: {
+                type: 'claim',
+                content: parsed.sourceB || 'Proposition Beta',
+                source: 'Prompt Argument B',
+                confidence: 0.9
+              },
+              conflictType: parsed.conflictType || 'domain_boundary',
+              severity: parsed.severity || 'medium',
+              analysis: parsed.analysis || 'Contradictory claims identified in context.',
+              antiConsensusDirective: parsed.antiConsensusDirective || 'STRICT ANTI-CONSENSUS: Do not average conflicting premises.',
+              protocol: parsed.protocol as ContradictionProtocol,
+              resolution: parsed.resolution || `Resolved via protocol ${parsed.protocol}.`,
+              status: parsed.protocol === 'BRANCH' ? 'branched' : parsed.protocol === 'DEFER' ? 'deferred' : 'resolved'
+            });
+
+            return {
+              detected: true,
+              item,
+              conflictSummary: parsed.title,
+              protocol: parsed.protocol,
+              antiConsensusDirective: item.antiConsensusDirective,
+              recommendedAction: `Execute protocol: ${parsed.protocol}`
+            };
+          }
+        } catch {
+          // Try next fallback model or fall back to local dialectical arbitration
         }
-      } catch (err) {
-        // Fallback to local heuristic
       }
     }
 

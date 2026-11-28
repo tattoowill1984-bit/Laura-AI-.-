@@ -22,6 +22,7 @@ import {
   Bookmark
 } from 'lucide-react';
 import { UnifiedMemoryItem, MemoryType, MemorySearchResult } from '../types';
+import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 
 export const UnifiedMemoryVaultView: React.FC<{
   isOpen: boolean;
@@ -35,6 +36,10 @@ export const UnifiedMemoryVaultView: React.FC<{
   const [editingItem, setEditingItem] = useState<UnifiedMemoryItem | null>(null);
   const [correctionReason, setCorrectionReason] = useState('');
   const [correctionContent, setCorrectionContent] = useState('');
+  const [verifyingItem, setVerifyingItem] = useState<UnifiedMemoryItem | null>(null);
+  const [verifyEvidence, setVerifyEvidence] = useState('Confirmed in workspace codebase');
+  const [pendingArchiveId, setPendingArchiveId] = useState<string | null>(null);
+  const [pendingPruneConfirm, setPendingPruneConfirm] = useState(false);
   const [notification, setNotification] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
   // New Memory Form State
@@ -83,7 +88,7 @@ export const UnifiedMemoryVaultView: React.FC<{
     try {
       const res = await fetch('/api/memory', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           type: newType,
           key: newKey.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_'),
@@ -120,7 +125,7 @@ export const UnifiedMemoryVaultView: React.FC<{
     try {
       const res = await fetch(`/api/memory/${editingItem.id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           content: correctionContent.trim(),
           reason: correctionReason.trim(),
@@ -144,51 +149,83 @@ export const UnifiedMemoryVaultView: React.FC<{
   };
 
   const handleDeleteMemory = async (id: string) => {
-    if (!window.confirm('Archive this memory item? Historical provenance will be preserved.')) return;
-
+    setPendingArchiveId(null);
     try {
-      const res = await fetch(`/api/memory/${id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/memory/${id}`, {
+        method: 'DELETE',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         showNotification('Memory archived');
         fetchMemories();
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        showNotification(errData.message || errData.error || 'Authorization required to archive memory', 'error');
       }
     } catch {
       showNotification('Failed to archive memory', 'error');
     }
   };
 
-  const handleVerifyMemory = async (item: UnifiedMemoryItem) => {
-    const evidence = prompt(`Verify "${item.key}" — enter empirical evidence or source:`, 'Confirmed in workspace codebase');
-    if (!evidence) return;
+  const handleVerifyMemorySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!verifyingItem || !verifyEvidence.trim()) return;
 
     try {
-      const res = await fetch(`/api/memory/${item.id}/verify`, {
+      const res = await fetch(`/api/memory/${verifyingItem.id}/verify`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ verifier: 'User', evidence })
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ verifier: 'User', evidence: verifyEvidence.trim() })
       });
       if (res.ok) {
         showNotification(`Promoted to VERIFIED_FACT with 100% confidence`);
+        setVerifyingItem(null);
         fetchMemories();
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        showNotification(errData.message || errData.error || 'Verification failed', 'error');
       }
     } catch {
       showNotification('Verification failed', 'error');
     }
   };
 
-  const handleExport = (format: 'json' | 'markdown') => {
-    window.open(`/api/memory/export?format=${format}`, '_blank');
+  const handleExport = async (format: 'json' | 'markdown') => {
+    try {
+      const res = await fetch(`/api/memory/export?format=${format}`);
+      if (!res.ok) {
+        showNotification('Failed to export memory vault', 'error');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = format === 'markdown' ? 'larua_memory_vault.md' : 'larua_memory_vault.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showNotification(`Exported vault as ${format.toUpperCase()}`);
+    } catch {
+      showNotification('Failed to export memory vault', 'error');
+    }
   };
 
   const handlePruneInferences = async () => {
-    if (!window.confirm('Prune expired/low-confidence unpinned inferences? (Verified facts, user statements, and project decisions are permanently protected).')) return;
-
+    setPendingPruneConfirm(false);
     try {
-      const res = await fetch('/api/memory/prune', { method: 'POST' });
+      const res = await fetch('/api/memory/prune', {
+        method: 'POST',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         showNotification(`Pruned ${data.prunedCount} unpinned inference(s). ${data.remainingCount} core memories intact.`);
         fetchMemories();
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        showNotification(errData.message || errData.error || 'Prune requires owner authorization', 'error');
       }
     } catch {
       showNotification('Prune failed', 'error');
@@ -305,13 +342,34 @@ export const UnifiedMemoryVaultView: React.FC<{
             </select>
           </div>
 
-          <button
-            onClick={handlePruneInferences}
-            title="Prune old inferences while protecting facts"
-            className="text-xs text-slate-400 hover:text-slate-200 px-2 py-1.5 rounded bg-slate-800/50 hover:bg-slate-800 transition-colors"
-          >
-            Prune Old Inferences
-          </button>
+          {pendingPruneConfirm ? (
+            <div className="flex items-center gap-2 bg-amber-950/50 border border-amber-600/40 rounded-lg px-2.5 py-1">
+              <span className="text-[11px] text-amber-200">Prune expired unpinned inferences?</span>
+              <button
+                type="button"
+                onClick={handlePruneInferences}
+                className="text-[11px] px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-medium"
+              >
+                Confirm
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingPruneConfirm(false)}
+                className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 hover:text-white"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setPendingPruneConfirm(true)}
+              title="Prune old inferences while protecting facts"
+              className="text-xs text-slate-400 hover:text-slate-200 px-2 py-1.5 rounded bg-slate-800/50 hover:bg-slate-800 transition-colors"
+            >
+              Prune Old Inferences
+            </button>
+          )}
           <button
             onClick={fetchMemories}
             title="Refresh"
@@ -470,6 +528,46 @@ export const UnifiedMemoryVaultView: React.FC<{
           </form>
         )}
 
+        {/* Modal: Verify Memory Form */}
+        {verifyingItem && (
+          <form onSubmit={handleVerifyMemorySubmit} className="p-4 mx-6 my-3 rounded-lg bg-slate-950 border border-emerald-900/50 space-y-3 animate-in fade-in duration-150">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-emerald-400 flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Verify Memory: [{verifyingItem.key}]
+              </span>
+              <button type="button" onClick={() => setVerifyingItem(null)} className="text-slate-500 hover:text-slate-300">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-400 mb-1">Empirical Evidence or Verification Source</label>
+              <input
+                type="text"
+                value={verifyEvidence}
+                onChange={(e) => setVerifyEvidence(e.target.value)}
+                className="w-full text-xs bg-slate-900 border border-slate-700 rounded p-1.5 text-slate-200"
+                required
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setVerifyingItem(null)}
+                className="px-3 py-1 text-xs rounded bg-slate-800 text-slate-400 hover:text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-3 py-1 text-xs rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
+              >
+                Promote to Verified Fact
+              </button>
+            </div>
+          </form>
+        )}
+
         {/* Memory Items List */}
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-3">
           {items.length === 0 ? (
@@ -506,7 +604,11 @@ export const UnifiedMemoryVaultView: React.FC<{
                     <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100 transition-opacity">
                       {item.type !== 'VERIFIED_FACT' && (
                         <button
-                          onClick={() => handleVerifyMemory(item)}
+                          type="button"
+                          onClick={() => {
+                            setVerifyingItem(item);
+                            setVerifyEvidence('Confirmed in workspace codebase');
+                          }}
                           title="Verify and promote to VERIFIED_FACT"
                           className="p-1 rounded text-slate-400 hover:text-emerald-400 hover:bg-emerald-950/30 transition-colors"
                         >
@@ -514,6 +616,7 @@ export const UnifiedMemoryVaultView: React.FC<{
                         </button>
                       )}
                       <button
+                        type="button"
                         onClick={() => {
                           setEditingItem(item);
                           setCorrectionContent(item.content);
@@ -524,13 +627,33 @@ export const UnifiedMemoryVaultView: React.FC<{
                       >
                         <Edit3 className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        onClick={() => handleDeleteMemory(item.id)}
-                        title="Archive memory"
-                        className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-rose-950/30 transition-colors"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {pendingArchiveId === item.id ? (
+                        <div className="flex items-center gap-1 bg-rose-950/60 border border-rose-700/40 rounded px-1.5 py-0.5">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteMemory(item.id)}
+                            className="text-[10px] font-medium text-rose-300 hover:text-white"
+                          >
+                            Archive
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingArchiveId(null)}
+                            className="text-[10px] text-slate-400 hover:text-white"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setPendingArchiveId(item.id)}
+                          title="Archive memory"
+                          className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-rose-950/30 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
