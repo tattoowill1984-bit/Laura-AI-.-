@@ -97,7 +97,7 @@ export function getProactiveEngineStatus(): ProactiveEngineStatus {
   const completed = tasks.filter((t) => t.status === 'completed');
   const autonomousCompleted = completed.filter((t) => t.executionPolicy === 'autonomous');
   const pendingInteractive = tasks.filter(
-    (t) => t.status === 'anticipated' || t.status === 'queued' || t.status === 'requires_confirmation'
+    (t) => t.status === 'anticipated' || t.status === 'queued'
   );
   const dismissed = tasks.filter((t) => t.status === 'dismissed');
 
@@ -196,8 +196,21 @@ export async function executeProactiveTask(
       provenance: `Proactive engine (${triggerMode})`
     });
   } catch (err: any) {
-    task.status = 'requires_confirmation';
-    task.executionLogs.push(`[${new Date().toISOString()}] Execution encountered error: ${err?.message || err}`);
+    task.status = 'failed';
+    task.estimatedComputeMs = Math.max(1, Date.now() - startTime);
+    task.executionLogs.push(`[${new Date().toISOString()}] Execution failed: ${err?.message || err}`);
+    recordActionReceipt({
+      actionType: 'tool_exec',
+      actor: 'larua-proactive-engine',
+      capabilityUsed: `proactive_engine.executeProactiveTask (${task.category})`,
+      riskLevel: 'low',
+      reversible: true,
+      rawInput: { taskId: task.id, triggerMode },
+      summary: `Proactive task "${task.title}" failed: ${err?.message || err}`,
+      outcome: 'failed',
+      changedTarget: '.sovereign_state/proactive_tasks.json',
+      provenance: `Proactive engine (${triggerMode})`
+    });
   }
 
   const latestTasks = loadProactiveTasks();
@@ -383,7 +396,7 @@ export async function scanAndAnticipateTasks(context: {
       triggerContext: `Prompt focus: "${userPrompt.trim().slice(0, 80)}"`,
       confidence: 0.82,
       estimatedComputeMs: 0,
-      executionPolicy: 'interactive',
+      executionPolicy: autonomousMode ? 'autonomous' : 'interactive',
       status: 'anticipated',
       createdAt: new Date().toISOString()
     });

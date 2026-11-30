@@ -119,7 +119,7 @@ export interface ActionReceipt {
   executor: string;
   inputHash: string;
   summary: string;
-  outcome: 'executed' | 'blocked' | 'skipped' | 'failed';
+  outcome: 'executed' | 'blocked' | 'skipped' | 'failed' | 'proposed';
   changedTarget?: string;
   reasonIfBlocked?: string;
   provenance: string;
@@ -181,6 +181,9 @@ export interface BoundedTaskStep {
   completedAt?: string;
   output?: any;
   error?: string;
+  errorCode?: string;
+  recoverable?: boolean;
+  retryCount?: number;
   notes?: string;
   receiptId?: string;
 }
@@ -215,10 +218,72 @@ export interface SecondOpinionResult {
   createdAt: string;
 }
 
+export interface OutboundApprovalProposal {
+  id: string;
+  channel: 'email' | 'sms';
+  action: 'send' | 'reply' | 'draft';
+  exactParams: {
+    to: string;
+    resolvedRecipient?: string;
+    recipientName?: string;
+    subject?: string;
+    body: string;
+    threadId?: string;
+    inReplyTo?: string;
+    attachments: string[];
+  };
+  contextUsed: {
+    contact?: {
+      name: string;
+      relationship?: string;
+      notes?: string;
+      interactionCount: number;
+    };
+    threadMessages: Array<{
+      id: string;
+      from: string;
+      date: string;
+      snippet: string;
+    }>;
+    recentParticipantHistory: Array<{
+      direction: 'inbound' | 'outbound';
+      timestamp: string;
+      status: string;
+      preview: string;
+    }>;
+    relevantMemories: Array<{
+      key: string;
+      type: string;
+      content: string;
+      relevanceScore: number;
+    }>;
+    priorConversationTurns: Array<{
+      role: string;
+      content: string;
+    }>;
+    unresolvedQuestions: string[];
+    toneHint: string;
+  };
+  safety: {
+    recipientResolved: boolean;
+    ambiguousMatches?: string[];
+    invalidSyntax?: boolean;
+    sensitiveDisclosure: string | null;
+    duplicateCount: number;
+    warnings: string[];
+  };
+  status: 'pending_approval' | 'approved_sent' | 'saved_draft' | 'cancelled';
+  resultMessage?: string;
+  receiptId?: string;
+  providerMessageId?: string;
+  createdAt: string;
+}
+
 export interface Message {
   id: string;
   role: 'user' | 'model';
   content: string;
+  pendingStatus?: string;
   isError?: boolean;
   engine?: string;
   mode?: string;
@@ -235,6 +300,7 @@ export interface Message {
   agentPillars?: AutonomousAgentPillars;
   visibility?: TurnVisibilityReport;
   reminderCreated?: ReminderItem;
+  pendingOutboundApprovals?: OutboundApprovalProposal[];
 }
 
 export interface ChatSession {
@@ -574,6 +640,7 @@ export type ProactiveTaskStatus =
   | 'queued'
   | 'executing'
   | 'completed'
+  | 'failed'
   | 'requires_confirmation'
   | 'dismissed';
 
@@ -1776,11 +1843,65 @@ export type CommunicationStatus =
   | 'deferred'
   | 'declined';
 
+export type CommunicationDeliveryState =
+  | 'request_accepted'
+  | 'provider_accepted'
+  | 'queued'
+  | 'delivered'
+  | 'failed'
+  | 'delivery_status_unknown';
+
+export type CommunicationExecutionPath =
+  | 'direct_gmail_api'
+  | 'direct_twilio_api'
+  | 'android_companion'
+  | 'gas_relay'
+  | 'none';
+
+export interface CommunicationEmailAttachment {
+  filename: string;
+  mimeType: string;
+  size: number;
+  attachmentId?: string;
+  dataBase64?: string;
+}
+
+export interface AndroidCompanionDevice {
+  id: string;
+  name: string;
+  phoneNumber?: string;
+  status: 'active' | 'paired' | 'offline' | 'revoked';
+  lastSeenAt: string;
+  batteryPercent?: number;
+  isCharging?: boolean;
+  networkType?: string;
+  appVersion?: string;
+  capabilities: string[];
+  createdAt: string;
+}
+
+export interface AndroidCompanionBridgeStatus {
+  configured: boolean;
+  pairedDevicesCount: number;
+  activeDevicesCount: number;
+  primaryPhoneNumber?: string;
+  outboxQueuedCount: number;
+  lastSyncAt?: string;
+  devices: AndroidCompanionDevice[];
+}
+
 export interface CommunicationMessageRecord {
   id: string;
   channel: CommunicationChannel;
   direction: 'outbound' | 'inbound';
   status: CommunicationStatus;
+  deliveryState?: CommunicationDeliveryState;
+  deliveryVerified?: boolean;
+  executionPath?: CommunicationExecutionPath;
+  idempotencyKey?: string;
+  recoverable?: boolean;
+  attempts?: number;
+  providerStatusRaw?: string;
   participant: string;
   participantName?: string;
   sender?: string;
@@ -1788,7 +1909,8 @@ export interface CommunicationMessageRecord {
   subject?: string;
   bodyPreview: string;
   threadId?: string;
-  provider: 'gmail_api' | 'twilio_sms' | 'none';
+  attachments?: CommunicationEmailAttachment[];
+  provider: 'gmail_api' | 'twilio_sms' | 'android_bridge' | 'gas_relay' | 'none';
   providerMessageId?: string;
   error?: string;
   errorCode?: string;
@@ -1828,6 +1950,13 @@ export interface CommunicationProviderStatus {
     ownerPhoneMasked?: string;
     webhookSecretConfigured: boolean;
     missingEnvVars: string[];
+  };
+  androidCompanion?: AndroidCompanionBridgeStatus;
+  gasRelay?: {
+    configured: boolean;
+    relayHost?: string;
+    callerId: string;
+    supportedOperations: string[];
   };
 }
 

@@ -1,6 +1,6 @@
 {
-  "name": "Larua AI",
-  "description": "Autonomous AI entity powered by Gemini 3.8 featuring Objective-Driven Execution, Deep Capabilities, Decisive Autonomy, Real-Time Web & Memory Access, Proactive Task Anticipation, and Dialectical Autonomous Reasoning.",
+  "name": "LUNA AI",
+  "description": "Autonomous AI entity featuring Objective-Driven Execution, Deep Capabilities, Decisive Autonomy, Real-Time Web & Memory Access, Proactive Task Anticipation, and Unified Communications Engine.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

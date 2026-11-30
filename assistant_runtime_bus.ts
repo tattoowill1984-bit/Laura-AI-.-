@@ -1,0 +1,343 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+
+export type RuntimeEventType =
+  | 'conversation'
+  | 'observation'
+  | 'memory_update'
+  | 'task_lifecycle'
+  | 'scheduled_event'
+  | 'execution_failure'
+  | 'context_change'
+  | 'recovery';
+
+export type RuntimeExecutionStatus =
+  | 'pending'
+  | 'executing'
+  | 'completed'
+  | 'failed'
+  | 'blocked'
+  | 'recovered';
+
+export interface RuntimeEventRecord {
+  id: string;
+  type: RuntimeEventType;
+  subtype: string;
+  timestamp: string;
+  source: string;
+  provenance: string;
+  executionStatus: RuntimeExecutionStatus;
+  authorization: {
+    scope: 'SYSTEM' | 'INSPECT' | 'OPERATE' | 'ADMINISTER' | 'STANDARD_CHAT';
+    authorizedByUser: boolean;
+    approvalRequired?: boolean;
+  };
+  summary: string;
+  payload?: Record<string, unknown>;
+  receiptId?: string;
+}
+
+export type RuntimeWorkKind =
+  | 'conversation_review'
+  | 'task_resume'
+  | 'followup_check'
+  | 'reminder_sync';
+
+export interface RuntimeWorkItem {
+  id: string;
+  kind: RuntimeWorkKind;
+  targetId?: string;
+  reason: string;
+  status: 'queued' | 'processing' | 'completed' | 'failed';
+  attempts: number;
+  maxAttempts: number;
+  nextRunAt: string;
+  createdAt: string;
+  updatedAt: string;
+  lastError?: string;
+  receiptId?: string;
+  payload?: Record<string, unknown>;
+}
+
+const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
+const EVENTS_FILENAME = 'runtime_events.json';
+const QUEUE_FILENAME = 'runtime_queue.json';
+const MAX_EVENTS = 500;
+const MAX_QUEUE_ITEMS = 200;
+
+export const runtimeBus = new EventEmitter();
+runtimeBus.setMaxListeners(100);
+
+function resolvePaths(customBaseDir?: string): {
+  baseDir: string;
+  eventsFile: string;
+  queueFile: string;
+} {
+  const baseDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
+  return {
+    baseDir,
+    eventsFile: path.join(baseDir, EVENTS_FILENAME),
+    queueFile: path.join(baseDir, QUEUE_FILENAME)
+  };
+}
+
+function ensureDir(dir: string): void {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+}
+
+function safeWriteJsonAtomic(filePath: string, data: unknown): void {
+  ensureDir(path.dirname(filePath));
+  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+function readJsonArray<T>(filePath: string): T[] {
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function emitRuntimeEvent(
+  input: {
+    type: RuntimeEventType;
+    subtype: string;
+    source: string;
+    provenance: string;
+    executionStatus?: RuntimeExecutionStatus;
+    authorization?: Partial<RuntimeEventRecord['authorization']>;
+    summary: string;
+    payload?: Record<string, unknown>;
+    receiptId?: string;
+    timestamp?: string;
+  },
+  customBaseDir?: string
+): RuntimeEventRecord {
+  const { eventsFile } = resolvePaths(customBaseDir);
+  const existing = readJsonArray<RuntimeEventRecord>(eventsFile);
+
+  const event: RuntimeEventRecord = {
+    id: `evt_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    type: input.type,
+    subtype: input.subtype,
+    timestamp: input.timestamp || new Date().toISOString(),
+    source: input.source,
+    provenance: input.provenance,
+    executionStatus: input.executionStatus || 'completed',
+    authorization: {
+      scope: input.authorization?.scope || 'SYSTEM',
+      authorizedByUser: input.authorization?.authorizedByUser ?? false,
+      ...(input.authorization?.approvalRequired !== undefined
+        ? { approvalRequired: input.authorization.approvalRequired }
+        : {})
+    },
+    summary: String(input.summary || '').slice(0, 400),
+    ...(input.payload ? { payload: input.payload } : {}),
+    ...(input.receiptId ? { receiptId: input.receiptId } : {})
+  };
+
+  safeWriteJsonAtomic(eventsFile, [event, ...existing].slice(0, MAX_EVENTS));
+
+  if (!customBaseDir) {
+    runtimeBus.emit('event', event);
+    runtimeBus.emit(`event:${event.type}`, event);
+  } else {
+    runtimeBus.emit('scoped_event', { baseDir: path.resolve(customBaseDir), event });
+  }
+
+  return event;
+}
+
+export function listRuntimeEvents(
+  options: {
+    type?: RuntimeEventType;
+    limit?: number;
+    sinceTimestamp?: string;
+  } = {},
+  customBaseDir?: string
+): RuntimeEventRecord[] {
+  const { eventsFile } = resolvePaths(customBaseDir);
+  let events = readJsonArray<RuntimeEventRecord>(eventsFile);
+
+  if (options.type) {
+    events = events.filter((e) => e.type === options.type);
+  }
+  if (options.sinceTimestamp) {
+    const sinceMs = Date.parse(options.sinceTimestamp);
+    if (Number.isFinite(sinceMs)) {
+      events = events.filter((e) => Date.parse(e.timestamp) >= sinceMs);
+    }
+  }
+
+  const limit = Math.max(1, Math.min(Number(options.limit) || 50, MAX_EVENTS));
+  return events.slice(0, limit);
+}
+
+export function listRuntimeWorkQueue(customBaseDir?: string): RuntimeWorkItem[] {
+  const { queueFile } = resolvePaths(customBaseDir);
+  return readJsonArray<RuntimeWorkItem>(queueFile);
+}
+
+export function enqueueRuntimeWork(
+  input: {
+    kind: RuntimeWorkKind;
+    targetId?: string;
+    reason: string;
+    maxAttempts?: number;
+    delayMs?: number;
+    payload?: Record<string, unknown>;
+  },
+  customBaseDir?: string
+): { item: RuntimeWorkItem; deduplicated: boolean } {
+  const { queueFile } = resolvePaths(customBaseDir);
+  const queue = readJsonArray<RuntimeWorkItem>(queueFile);
+
+  const activeExisting = queue.find(
+    (q) =>
+      (q.status === 'queued' || q.status === 'processing') &&
+      q.kind === input.kind &&
+      (q.targetId || '') === (input.targetId || '')
+  );
+
+  if (activeExisting) {
+    return { item: activeExisting, deduplicated: true };
+  }
+
+  const nowMs = Date.now();
+  const nextRunAt = new Date(nowMs + Math.max(0, Number(input.delayMs) || 0)).toISOString();
+  const item: RuntimeWorkItem = {
+    id: `wrk_${nowMs.toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    kind: input.kind,
+    ...(input.targetId ? { targetId: input.targetId } : {}),
+    reason: input.reason.slice(0, 240),
+    status: 'queued',
+    attempts: 0,
+    maxAttempts: Math.max(1, Math.min(Number(input.maxAttempts) || 3, 10)),
+    nextRunAt,
+    createdAt: new Date(nowMs).toISOString(),
+    updatedAt: new Date(nowMs).toISOString(),
+    ...(input.payload ? { payload: input.payload } : {})
+  };
+
+  safeWriteJsonAtomic(queueFile, [item, ...queue].slice(0, MAX_QUEUE_ITEMS));
+
+  if (!customBaseDir) {
+    runtimeBus.emit('queue_wake', item);
+  } else {
+    runtimeBus.emit('scoped_queue_wake', { baseDir: path.resolve(customBaseDir), item });
+  }
+
+  return { item, deduplicated: false };
+}
+
+export function claimNextRuntimeWorkItem(
+  nowMs = Date.now(),
+  customBaseDir?: string
+): RuntimeWorkItem | null {
+  const { queueFile } = resolvePaths(customBaseDir);
+  const queue = readJsonArray<RuntimeWorkItem>(queueFile);
+  const idx = queue.findIndex((q) => {
+    if (q.status !== 'queued') return false;
+    const nextMs = Date.parse(q.nextRunAt);
+    return Number.isNaN(nextMs) || nextMs <= nowMs;
+  });
+
+  if (idx === -1) return null;
+
+  const claimed: RuntimeWorkItem = {
+    ...queue[idx],
+    status: 'processing',
+    attempts: queue[idx].attempts + 1,
+    updatedAt: new Date(nowMs).toISOString()
+  };
+  queue[idx] = claimed;
+  safeWriteJsonAtomic(queueFile, queue);
+  return claimed;
+}
+
+export function finishRuntimeWorkItem(
+  workId: string,
+  outcome: {
+    success: boolean;
+    error?: string;
+    retryable?: boolean;
+    retryDelayMs?: number;
+    receiptId?: string;
+  },
+  customBaseDir?: string
+): RuntimeWorkItem | null {
+  const { queueFile } = resolvePaths(customBaseDir);
+  const queue = readJsonArray<RuntimeWorkItem>(queueFile);
+  const idx = queue.findIndex((q) => q.id === workId);
+  if (idx === -1) return null;
+
+  const current = queue[idx];
+  const nowMs = Date.now();
+  const canRetry = !outcome.success && Boolean(outcome.retryable) && current.attempts < current.maxAttempts;
+
+  const updated: RuntimeWorkItem = {
+    ...current,
+    status: outcome.success ? 'completed' : canRetry ? 'queued' : 'failed',
+    updatedAt: new Date(nowMs).toISOString(),
+    ...(outcome.error ? { lastError: outcome.error.slice(0, 300) } : {}),
+    ...(outcome.receiptId ? { receiptId: outcome.receiptId } : {}),
+    ...(canRetry
+      ? {
+          nextRunAt: new Date(
+            nowMs + Math.max(1000, outcome.retryDelayMs ?? 15_000 * Math.pow(2, current.attempts - 1))
+          ).toISOString()
+        }
+      : {})
+  };
+
+  queue[idx] = updated;
+  safeWriteJsonAtomic(queueFile, queue);
+  return updated;
+}
+
+export function recoverInterruptedRuntimeWork(customBaseDir?: string): number {
+  const { queueFile } = resolvePaths(customBaseDir);
+  const queue = readJsonArray<RuntimeWorkItem>(queueFile);
+  let recovered = 0;
+  const nowIso = new Date().toISOString();
+
+  for (let i = 0; i < queue.length; i++) {
+    if (queue[i].status === 'processing') {
+      queue[i] = {
+        ...queue[i],
+        status: 'queued',
+        nextRunAt: nowIso,
+        updatedAt: nowIso,
+        lastError: 'Interrupted while processing; re-queued cleanly after startup recovery'
+      };
+      recovered++;
+    }
+  }
+
+  if (recovered > 0) {
+    safeWriteJsonAtomic(queueFile, queue);
+    emitRuntimeEvent(
+      {
+        type: 'recovery',
+        subtype: 'queue_recovery',
+        source: 'assistant_runtime_bus',
+        provenance: 'Startup recovery scan',
+        executionStatus: 'recovered',
+        summary: `Recovered ${recovered} interrupted background work item(s) back to queued state`,
+        payload: { recovered }
+      },
+      customBaseDir
+    );
+  }
+
+  return recovered;
+}

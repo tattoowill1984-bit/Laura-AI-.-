@@ -857,6 +857,10 @@ export async function coordinateLogisticsPlan(
     participant: string;
     channel: 'sms' | 'email' | 'none';
     status: string;
+    deliveryState?: string;
+    executionPath?: string;
+    providerMessageId?: string;
+    recoverable?: boolean;
     error?: string;
   }>;
   receipt: ActionReceipt;
@@ -981,6 +985,10 @@ export async function coordinateLogisticsPlan(
     participant: string;
     channel: 'sms' | 'email' | 'none';
     status: string;
+    deliveryState?: string;
+    executionPath?: string;
+    providerMessageId?: string;
+    recoverable?: boolean;
     error?: string;
   }> = [];
 
@@ -1042,10 +1050,17 @@ export async function coordinateLogisticsPlan(
         continue;
       }
 
+      const idempotencyKey = `lp_${crypto
+        .createHash('sha256')
+        .update(`${plan.id}:${part.id}:${selectedChannel}:${bodyText}`)
+        .digest('hex')
+        .slice(0, 20)}`;
+
       if (selectedChannel === 'sms' && part.phone) {
         const res = await sendSmsMessage({
           to: part.phone,
           body: bodyText,
+          idempotencyKey,
           authorizedByUser: options.authorizedByUser,
           customBaseDir
         });
@@ -1053,7 +1068,11 @@ export async function coordinateLogisticsPlan(
         notificationsAttempted.push({
           participant: part.name,
           channel: 'sms',
-          status: res.success ? 'sent' : 'failed',
+          status: res.success ? res.deliveryState || 'provider_accepted' : 'failed',
+          deliveryState: res.deliveryState,
+          executionPath: res.executionPath,
+          providerMessageId: res.providerMessageId,
+          recoverable: res.recoverable,
           error: res.error
         });
       } else if (selectedChannel === 'email' && part.email) {
@@ -1063,6 +1082,7 @@ export async function coordinateLogisticsPlan(
           to: part.email,
           subject: `Coordination: ${plan.title}`,
           body: bodyText,
+          idempotencyKey,
           authorizedByUser: options.authorizedByUser,
           customBaseDir
         });
@@ -1070,7 +1090,11 @@ export async function coordinateLogisticsPlan(
         notificationsAttempted.push({
           participant: part.name,
           channel: 'email',
-          status: res.success ? 'sent' : 'failed',
+          status: res.success ? res.deliveryState || 'provider_accepted' : 'failed',
+          deliveryState: res.deliveryState,
+          executionPath: res.executionPath,
+          providerMessageId: res.providerMessageId,
+          recoverable: res.recoverable,
           error: res.error
         });
       }
@@ -1111,12 +1135,15 @@ export async function coordinateLogisticsPlan(
   plan.lastCoordinatedAt = nowIso;
   plan.updatedAt = nowIso;
 
+  const hasOutboundNotification = notificationsAttempted.some((n) =>
+    ['sent', 'provider_accepted', 'queued', 'delivered', 'request_accepted'].includes(n.status)
+  );
   const receipt = recordActionReceipt({
     actionType: 'tool_exec',
     actor: 'larua-logistics-coordinator',
     capabilityUsed: 'logistics_planner.coordinateLogisticsPlan',
-    riskLevel: notificationsAttempted.some((n) => n.status === 'sent') ? 'medium' : 'low',
-    reversible: !notificationsAttempted.some((n) => n.status === 'sent'),
+    riskLevel: hasOutboundNotification ? 'medium' : 'low',
+    reversible: !hasOutboundNotification,
     rawInput: {
       planId,
       completeItemIds: options.completeItemIds,

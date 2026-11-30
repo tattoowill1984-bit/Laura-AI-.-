@@ -7,6 +7,7 @@ import { getSelfState } from './sovereign_spine.js';
 import {
   recordUnifiedMemory,
   searchMemories,
+  searchUnifiedAndCenturyMemories,
   verifyMemoryItem,
   deleteOrArchiveMemory
 } from './larua_memory_engine.js';
@@ -3109,8 +3110,14 @@ export async function dispatchChatAutonomyTool(
         const query = typeof args.query === 'string' ? args.query : '';
         const limit = typeof args.limit === 'number' ? Math.min(Math.max(1, args.limit), 50) : 10;
         const typeFilter = typeof args.typeFilter === 'string' ? (args.typeFilter as MemoryType) : undefined;
+        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
 
-        const results = searchMemories({ query, limit, types: typeFilter ? [typeFilter] : undefined });
+        const { results, centuryHits } = searchUnifiedAndCenturyMemories({
+          query,
+          limit,
+          types: typeFilter ? [typeFilter] : undefined,
+          customBaseDir
+        });
         logBridgeAudit({
           clientIdentity,
           clientIp,
@@ -3118,11 +3125,11 @@ export async function dispatchChatAutonomyTool(
           requiredPermission: 'INSPECT',
           clientPermission: 'OPERATE',
           decision: 'GRANTED',
-          details: { query, count: results.length },
+          details: { query, count: results.length, centuryHitsCount: centuryHits.length },
           durationMs: Date.now() - startTime,
           success: true
         });
-        return { success: true, data: { count: results.length, results } };
+        return { success: true, data: { count: results.length, results, centuryHits } };
       }
 
       // --- OPERATE TIER: WORKSPACE FILES ---
@@ -3742,7 +3749,8 @@ export const ASSISTANT_CAPABILITY_TOOL_DECLARATIONS = [
         cc: { type: 'STRING', description: 'Optional CC email address.' },
         subject: { type: 'STRING', description: 'Email subject.' },
         body: { type: 'STRING', description: 'Plain-text email body.' },
-        inReplyTo: { type: 'STRING', description: 'Optional Message-ID header when replying.' }
+        inReplyTo: { type: 'STRING', description: 'Optional Message-ID header when replying.' },
+        idempotencyKey: { type: 'STRING', description: 'Optional idempotency key to prevent duplicate email sends across retries.' }
       },
       required: ['action']
     }
@@ -3750,23 +3758,25 @@ export const ASSISTANT_CAPABILITY_TOOL_DECLARATIONS = [
   {
     name: 'larua_sms_manage',
     description:
-      'Send SMS texts, check Twilio carrier configuration/delivery status, inspect SMS conversation history, and manage contacts. Enforces pre-action judgment and never fabricates SMS delivery.',
+      'Send SMS texts (via paired Android companion phone bridge or Twilio gateway), check carrier/companion delivery status, inspect SMS conversation history, pair Android companion, and manage contacts. Enforces pre-action judgment and never fabricates SMS delivery.',
     parameters: {
       type: 'OBJECT',
       properties: {
         action: {
           type: 'STRING',
-          description: 'One of: status, send, check_delivery, history, contacts, save_contact.'
+          description: 'One of: status, send, check_delivery, history, contacts, save_contact, android_pair, android_devices.'
         },
         to: { type: 'STRING', description: 'Phone number (E.164 or 10-digit US), contact name, or "owner".' },
         body: { type: 'STRING', description: 'SMS text content (for send).' },
+        provider: { type: 'STRING', description: 'Optional provider: "android" (phone companion) or "twilio" (cloud gateway). Defaults to auto-selection.' },
         recordId: { type: 'STRING', description: 'Message record ID or Twilio SID (for check_delivery).' },
         participant: { type: 'STRING', description: 'Filter phone number or contact name (for history/contacts).' },
-        name: { type: 'STRING', description: 'Contact name (for save_contact).' },
-        phone: { type: 'STRING', description: 'Contact phone number (for save_contact).' },
+        name: { type: 'STRING', description: 'Contact or device name (for save_contact or android_pair).' },
+        phone: { type: 'STRING', description: 'Contact or device phone number (for save_contact or android_pair).' },
         email: { type: 'STRING', description: 'Contact email (for save_contact).' },
         relationship: { type: 'STRING', description: 'Contact relationship label (for save_contact).' },
-        isUrgent: { type: 'BOOLEAN', description: 'Whether outbound SMS is urgent.' }
+        isUrgent: { type: 'BOOLEAN', description: 'Whether outbound SMS is urgent.' },
+        idempotencyKey: { type: 'STRING', description: 'Optional idempotency key to prevent duplicate SMS sends across retries.' }
       },
       required: ['action']
     }
@@ -3951,6 +3961,7 @@ export async function dispatchCompanionChatTool(
     switch (toolName) {
       case 'larua_create_reminder': {
         const { parseNaturalLanguageReminder, createReminder } = await import('./reminders_engine.js');
+        const { createCommitment } = await import('./assistant_followup_engine.js');
         const timezone = typeof args.timezone === 'string' && args.timezone.trim() ? args.timezone.trim() : 'UTC';
         const utcOffset = typeof args.utcOffsetMinutes === 'number' ? args.utcOffsetMinutes : undefined;
 
@@ -3958,8 +3969,11 @@ export async function dispatchCompanionChatTool(
         let dueAt = typeof args.dueAt === 'string' ? args.dueAt.trim() : '';
         const sourceText = typeof args.text === 'string' ? args.text.trim() : undefined;
 
-        if ((!title || !dueAt) && sourceText) {
-          const normalized = /^remind\s+me\b/i.test(sourceText) ? sourceText : `Remind me ${sourceText}`;
+        if ((!title || !dueAt) && (sourceText || title)) {
+          const seed = sourceText || title;
+          const normalized = /\b(?:remind\s+me|set\s+(?:a\s+)?reminder)\b/i.test(seed)
+            ? seed
+            : `Remind me to ${seed}`;
           const parsed = parseNaturalLanguageReminder(normalized, timezone, Date.now(), utcOffset);
           if (parsed) {
             title = title || parsed.title;
@@ -3970,11 +3984,29 @@ export async function dispatchCompanionChatTool(
         if (!title || !dueAt || Number.isNaN(Date.parse(dueAt))) {
           return {
             success: false,
-            error: 'INVALID_ARGUMENTS: Provide either natural-language "text" or valid "title" and ISO "dueAt".'
+            error: 'INVALID_ARGUMENTS: Provide either natural-language "text" or a "title" (with optional ISO "dueAt").'
           };
         }
 
-        const created = createReminder({ title, dueAt, timezone, sourceText });
+        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const created = createReminder({ title, dueAt, timezone, sourceText, customBaseDir });
+        let commitmentResult: { commitment: any; created: boolean } | undefined;
+        try {
+          commitmentResult = createCommitment(
+            {
+              title: `Follow up: ${created.reminder.title}`,
+              details: `Reminder scheduled for ${created.reminder.dueAt} (${created.reminder.timezone})`,
+              source: 'assistant_tool',
+              checkStrategy: 'reminder_sync',
+              linkedReminderId: created.reminder.id,
+              nextCheckAt: created.reminder.dueAt
+            },
+            customBaseDir
+          );
+        } catch {
+          // non-fatal
+        }
+
         logBridgeAudit({
           clientIdentity,
           clientIp,
@@ -3982,11 +4014,15 @@ export async function dispatchCompanionChatTool(
           requiredPermission: 'OPERATE',
           clientPermission: 'OPERATE',
           decision: 'GRANTED',
-          details: { reminderId: created.reminder.id, dueAt: created.reminder.dueAt },
+          details: {
+            reminderId: created.reminder.id,
+            dueAt: created.reminder.dueAt,
+            commitmentId: commitmentResult?.commitment?.id
+          },
           durationMs: Date.now() - startTime,
           success: true
         });
-        return { success: true, data: created };
+        return { success: true, data: { ...created, commitment: commitmentResult?.commitment } };
       }
 
       case 'larua_list_reminders': {
@@ -4021,13 +4057,16 @@ export async function dispatchCompanionChatTool(
           executeNextBoundedTaskStep,
           runBoundedTaskUntilBoundary
         } = await import('./bounded_tasks.js');
-        let task = createBoundedTask({ objective, maxSteps });
+        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        let task = createBoundedTask({ objective, maxSteps, customBaseDir });
         let initialStep: any = undefined;
         let boundaryReceipts: any[] | undefined = undefined;
         if (runToCompletion) {
           try {
             const fullOutcome = await runBoundedTaskUntilBoundary(task.id, {
-              authorizedByUser: options?.authorizedByUser
+              authorizedByUser: options?.authorizedByUser,
+              googleAccessToken: options?.googleAccessToken,
+              customBaseDir
             });
             task = fullOutcome.task;
             boundaryReceipts = fullOutcome.receipts;
@@ -4038,7 +4077,9 @@ export async function dispatchCompanionChatTool(
           try {
             const stepOutcome = await executeNextBoundedTaskStep(task.id, {
               workerId: options?.source || 'larua-chat-companion',
-              authorizedByUser: options?.authorizedByUser
+              authorizedByUser: options?.authorizedByUser,
+              googleAccessToken: options?.googleAccessToken,
+              customBaseDir
             });
             task = stepOutcome.task;
             initialStep = stepOutcome.executedStep;
@@ -4079,15 +4120,22 @@ export async function dispatchCompanionChatTool(
           return { success: false, error: 'INVALID_ARGUMENTS: "taskId" is required' };
         }
         const { executeNextBoundedTaskStep, runBoundedTaskUntilBoundary } = await import('./bounded_tasks.js');
+        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
         const stepByStep = Boolean(args.stepByStep);
         const approveStepId = typeof args.approveStepId === 'string' ? args.approveStepId : undefined;
         const result = stepByStep
           ? await executeNextBoundedTaskStep(taskId, {
               approveStepId,
               workerId: 'larua-chat-companion',
-              authorizedByUser: options?.authorizedByUser
+              authorizedByUser: options?.authorizedByUser,
+              googleAccessToken: options?.googleAccessToken,
+              customBaseDir
             })
-          : await runBoundedTaskUntilBoundary(taskId, { authorizedByUser: options?.authorizedByUser });
+          : await runBoundedTaskUntilBoundary(taskId, {
+              authorizedByUser: options?.authorizedByUser,
+              googleAccessToken: options?.googleAccessToken,
+              customBaseDir
+            });
         logBridgeAudit({
           clientIdentity,
           clientIp,
@@ -4332,15 +4380,18 @@ export async function dispatchCompanionChatTool(
         const action = typeof args.action === 'string' ? args.action.trim() : '';
         const comms = await import('./communications_engine.js');
         const token = options?.googleAccessToken || '';
+        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const idempotencyKey = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : undefined;
 
         if (action === 'history') {
-          return { success: true, data: comms.getCommunicationHistory({ channel: 'email', limit: 25 }) };
+          return { success: true, data: comms.getCommunicationHistory({ channel: 'email', limit: 25, customBaseDir }) };
         }
         if (action === 'list' || action === 'search') {
           const res = await comms.listOrSearchEmails({
             accessToken: token,
             query: typeof args.query === 'string' ? args.query : undefined,
-            maxResults: typeof args.maxResults === 'number' ? args.maxResults : 10
+            maxResults: typeof args.maxResults === 'number' ? args.maxResults : 10,
+            customBaseDir
           });
           return res.success ? { success: true, data: res } : { success: false, error: res.error, data: res };
         }
@@ -4370,7 +4421,9 @@ export async function dispatchCompanionChatTool(
             body: String(args.body || ''),
             threadId: typeof args.threadId === 'string' ? args.threadId : undefined,
             inReplyTo: typeof args.inReplyTo === 'string' ? args.inReplyTo : undefined,
-            authorizedByUser: options?.authorizedByUser
+            authorizedByUser: options?.authorizedByUser,
+            idempotencyKey,
+            customBaseDir
           });
           return res.success ? { success: true, data: res } : { success: false, error: res.error, data: res };
         }
@@ -4383,9 +4436,28 @@ export async function dispatchCompanionChatTool(
       case 'larua_sms_manage': {
         const action = typeof args.action === 'string' ? args.action.trim() : '';
         const comms = await import('./communications_engine.js');
+        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const idempotencyKey = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : undefined;
 
         if (action === 'status') {
-          return { success: true, data: comms.getCommunicationProviderStatus().sms };
+          const st = comms.getCommunicationProviderStatus(customBaseDir);
+          return { success: true, data: { ...st.sms, androidCompanion: st.androidCompanion, gasRelay: st.gasRelay } };
+        }
+        if (action === 'android_pair') {
+          const { generatePairingSession } = await import('./android_companion_bridge.js');
+          const pairing = generatePairingSession(
+            {
+              name: typeof args.name === 'string' ? args.name : undefined,
+              phoneNumber: typeof args.phone === 'string' ? args.phone : undefined
+            },
+            customBaseDir
+          );
+          return { success: true, data: pairing };
+        }
+        if (action === 'android_devices') {
+          const { getAndroidBridgeStatus } = await import('./android_companion_bridge.js');
+          const status = getAndroidBridgeStatus(customBaseDir);
+          return { success: true, data: status };
         }
         if (action === 'history') {
           return {
@@ -4393,41 +4465,51 @@ export async function dispatchCompanionChatTool(
             data: comms.getCommunicationHistory({
               channel: 'sms',
               participant: typeof args.participant === 'string' ? args.participant : undefined,
-              limit: 25
+              limit: 25,
+              customBaseDir
             })
           };
         }
         if (action === 'contacts') {
           const contacts = typeof args.participant === 'string' && args.participant.trim()
-            ? comms.findContacts(args.participant)
-            : comms.listContacts();
+            ? comms.findContacts(args.participant, customBaseDir)
+            : comms.listContacts(customBaseDir);
           return { success: true, data: { count: contacts.length, contacts } };
         }
         if (action === 'save_contact') {
-          const contact = comms.upsertContact({
-            name: typeof args.name === 'string' ? args.name : undefined,
-            phone: typeof args.phone === 'string' ? args.phone : undefined,
-            email: typeof args.email === 'string' ? args.email : undefined,
-            relationship: typeof args.relationship === 'string' ? args.relationship : undefined
-          });
+          const contact = comms.upsertContact(
+            {
+              name: typeof args.name === 'string' ? args.name : undefined,
+              phone: typeof args.phone === 'string' ? args.phone : undefined,
+              email: typeof args.email === 'string' ? args.email : undefined,
+              relationship: typeof args.relationship === 'string' ? args.relationship : undefined
+            },
+            customBaseDir
+          );
           return { success: true, data: { contact } };
         }
         if (action === 'check_delivery') {
-          const res = await comms.refreshSmsDeliveryStatus(String(args.recordId || ''));
+          const res = await comms.refreshSmsDeliveryStatus(String(args.recordId || ''), undefined, customBaseDir);
           return res.success ? { success: true, data: res } : { success: false, error: res.error };
         }
         if (action === 'send') {
+          const preferredProvider =
+            args.provider === 'android' ? 'android' : args.provider === 'twilio' ? 'twilio' : undefined;
           const res = await comms.sendSmsMessage({
             to: String(args.to || ''),
             body: String(args.body || ''),
+            preferredProvider,
             authorizedByUser: options?.authorizedByUser,
-            isUrgent: Boolean(args.isUrgent)
+            isUrgent: Boolean(args.isUrgent),
+            idempotencyKey,
+            customBaseDir
           });
           return res.success ? { success: true, data: res } : { success: false, error: res.error, data: res };
         }
         return {
           success: false,
-          error: 'INVALID_ARGUMENTS: action must be status, send, check_delivery, history, contacts, or save_contact'
+          error:
+            'INVALID_ARGUMENTS: action must be status, send, check_delivery, history, contacts, save_contact, android_pair, or android_devices'
         };
       }
 

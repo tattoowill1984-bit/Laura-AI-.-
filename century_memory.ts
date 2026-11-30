@@ -1574,6 +1574,50 @@ export class CenturyMemorySystem {
     });
   }
 
+  latestActiveBelief(topic: string): CenturyBelief | null {
+    const rows = this.db
+      .prepare('SELECT * FROM beliefs WHERE topic=? AND tx_to IS NULL ORDER BY tx_from DESC LIMIT 1')
+      .all(topic) as any[];
+    return rows.length > 0 ? this.decodeBelief(rows[0]) : null;
+  }
+
+  upsertBelief(
+    topic: string,
+    conclusion: string,
+    sourceId: string,
+    confidence: number,
+    revisionReason: string,
+    options?: {
+      beliefId?: string;
+      validFrom?: string;
+      txFrom?: string;
+      modelVersion?: string;
+      trustState?: string;
+    }
+  ): string {
+    const existing = this.latestActiveBelief(topic);
+    const baseTs = options?.txFrom ? ts(options.txFrom) : nowUtcTs();
+    const effectiveTxFrom = existing && baseTs < existing.txFrom ? existing.txFrom : baseTs;
+    const effectiveValidFrom = options?.validFrom ? ts(options.validFrom) : effectiveTxFrom;
+    const beliefId =
+      options?.beliefId ||
+      `B-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    return this.recordBelief(
+      beliefId,
+      topic,
+      conclusion,
+      effectiveValidFrom,
+      effectiveTxFrom,
+      sourceId,
+      confidence,
+      options?.modelVersion || this.activeModel(),
+      revisionReason,
+      existing ? existing.beliefId : null,
+      null,
+      options?.trustState || 'corroborated'
+    );
+  }
+
   private decodeBelief(r: any): CenturyBelief {
     let conclusion = r.conclusion;
     if (r.encrypted) {
@@ -1676,12 +1720,15 @@ export class CenturyMemorySystem {
     if (!this.recordRow(recordId)) {
       throw new Error('record not found');
     }
-    this.withTx(() => {
-      this.db
-        .prepare("INSERT INTO quarantine(target_id, kind, at, reason) VALUES(?, 'record', ?, ?)")
-        .run(recordId, normalizedAt, reason);
-      this.audit(normalizedAt, actor, 'quarantine', { record_id: recordId, reason });
-    });
+    const existingQ = this.db.prepare('SELECT 1 FROM quarantine WHERE target_id=?').get(recordId);
+    if (!existingQ) {
+      this.withTx(() => {
+        this.db
+          .prepare("INSERT INTO quarantine(target_id, kind, at, reason) VALUES(?, 'record', ?, ?)")
+          .run(recordId, normalizedAt, reason);
+        this.audit(normalizedAt, actor, 'quarantine', { record_id: recordId, reason });
+      });
+    }
 
     const summaryRows = this.db
       .prepare('SELECT summary_id, root_ids_json FROM summaries')
@@ -2365,5 +2412,39 @@ export function closeWorkspaceCenturySystem(): void {
       // ignore
     }
     workspaceInstance = null;
+  }
+}
+
+export function withCenturyMemory<T>(
+  customBaseDir: string | undefined,
+  fn: (mem: CenturyMemorySystem) => T
+): T {
+  const defaultDir = path.resolve(process.cwd(), '.sovereign_state');
+  const targetDir = path.resolve(customBaseDir || defaultDir);
+
+  if (!customBaseDir || targetDir === defaultDir || (workspaceInstance && workspaceInstance.baseDir === targetDir)) {
+    const sys = getCenturyMemorySystem(targetDir);
+    return fn(sys);
+  }
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  const vault = new KeyVault(path.join(targetDir, 'century_vault.db'));
+  const sys = new CenturyMemorySystem({
+    dbPath: path.join(targetDir, 'century_memory.db'),
+    vault
+  });
+  try {
+    return fn(sys);
+  } finally {
+    try {
+      sys.close();
+    } catch {
+      // ignore close error
+    }
+    try {
+      vault.close();
+    } catch {
+      // ignore close error
+    }
   }
 }

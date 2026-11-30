@@ -5,7 +5,7 @@ import type { ActionReceipt } from './src/types.js';
 
 const STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const RECEIPTS_FILE = path.join(STATE_DIR, 'action_receipts.json');
-const MAX_RECEIPTS = 250;
+const MAX_RECEIPTS = 1000;
 
 function ensureStateDir(): void {
   if (!fs.existsSync(STATE_DIR)) {

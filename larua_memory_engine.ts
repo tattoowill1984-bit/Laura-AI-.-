@@ -9,6 +9,8 @@ import {
   MemorySearchResult,
   SovereignMemoryItem
 } from './src/types.js';
+import { withCenturyMemory, nowUtcTs, type LayerName } from './century_memory.js';
+import { recordActionReceipt } from './action_receipts.js';
 
 // ==========================================
 // 1. STORAGE PATHS & CONSTANTS
@@ -503,6 +505,247 @@ export function searchMemories(options: MemorySearchOptions = {}): MemorySearchR
   return results.slice(0, limit);
 }
 
+export function syncUnifiedItemToCentury(
+  item: UnifiedMemoryItem,
+  action: 'create' | 'update' | 'verify' | 'archive' | 'delete' | 'prune',
+  options?: { customBaseDir?: string; reason?: string; actor?: string; syncCentury?: boolean }
+): { synced: boolean; recordId?: string; beliefId?: string; quarantinedCount?: number; receiptId?: string } {
+  const shouldSync =
+    Boolean(options?.customBaseDir) || Boolean(options?.syncCentury) || process.env.NODE_ENV !== 'test';
+  if (!shouldSync) {
+    return { synced: false };
+  }
+
+  const cleanTopic = item.key.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  const stamp = nowUtcTs();
+
+  return withCenturyMemory(options?.customBaseDir, (century) => {
+    if (action === 'archive' || action === 'delete' || action === 'prune') {
+      let quarantinedCount = 0;
+      const reason = options?.reason || `Memory ${action} on [${cleanTopic}]`;
+      const actor = options?.actor || 'larua-memory-engine';
+
+      const activeBelief = century.latestActiveBelief(cleanTopic);
+      if (activeBelief && !activeBelief.quarantinedAt) {
+        try {
+          century.quarantineRecord(activeBelief.sourceId, stamp, reason, actor);
+          quarantinedCount++;
+        } catch {
+          // ignore if sourceId is a summary or external ref
+        }
+      }
+
+      const candidates = century.searchIndex(cleanTopic, 8);
+      for (const cid of candidates) {
+        if (cid.startsWith(`UMEM-${cleanTopic}-`)) {
+          const rec = century.readRecord(cid);
+          if (rec && !rec.quarantinedAt) {
+            try {
+              century.quarantineRecord(cid, stamp, reason, actor);
+              quarantinedCount++;
+            } catch {
+              // ignore duplicate
+            }
+          }
+        }
+      }
+
+      const receipt = recordActionReceipt({
+        actionType: 'memory_write',
+        actor,
+        capabilityUsed: 'century_memory.quarantineRecord',
+        riskLevel: 'low',
+        reversible: action === 'archive',
+        rawInput: { key: cleanTopic, action, quarantinedCount },
+        summary: `Propagated memory ${action} for [${cleanTopic}] to Century Memory (${quarantinedCount} record(s) quarantined)`,
+        outcome: 'executed',
+        changedTarget: '.sovereign_state/century_memory.db',
+        provenance: `Memory accountability (${action})`
+      });
+
+      return { synced: true, quarantinedCount, receiptId: receipt.id };
+    }
+
+    const layer: LayerName =
+      item.type === 'VERIFIED_FACT' || item.type === 'PROJECT_DECISION'
+        ? 'semantic'
+        : item.type === 'INFERENCE' || item.type === 'UNCERTAIN'
+        ? 'working'
+        : 'episodic';
+    const trustState =
+      item.type === 'VERIFIED_FACT'
+        ? 'verified'
+        : item.type === 'INFERENCE' || item.type === 'UNCERTAIN'
+        ? 'unverified'
+        : 'corroborated';
+    const isPrivate = item.tags.some((t) => /^(private|confidential|secret)$/i.test(t));
+    const recordId = `UMEM-${cleanTopic}-v${item.version || 1}-${crypto.randomBytes(3).toString('hex')}`;
+
+    century.ingestRecord(
+      recordId,
+      layer,
+      item.content,
+      `unified_memory:${item.provenance.sourceType}:${item.provenance.source}`,
+      stamp,
+      trustState,
+      isPrivate ? 'owner:private' : null
+    );
+
+    century.consolidate(
+      recordId,
+      {
+        novelty: action === 'create' ? 0.8 : 0.55,
+        relevance: Math.max(0.45, Math.min(1, item.confidence ?? 0.85)),
+        recurrence: Math.min(1, 0.3 + (item.accessCount || 1) * 0.1),
+        evidence: item.type === 'VERIFIED_FACT' || item.type === 'PROJECT_DECISION',
+        sensitivity: isPrivate ? 'private' : 'public'
+      },
+      stamp,
+      isPrivate ? undefined : item.content,
+      options?.actor || 'larua-memory-engine'
+    );
+
+    const beliefId = century.upsertBelief(
+      cleanTopic,
+      item.content,
+      recordId,
+      Math.max(0, Math.min(1, item.confidence ?? 0.85)),
+      options?.reason || `Unified memory ${action} (v${item.version || 1})`,
+      {
+        txFrom: stamp,
+        validFrom: stamp,
+        trustState
+      }
+    );
+
+    return { synced: true, recordId, beliefId };
+  });
+}
+
+export function searchUnifiedAndCenturyMemories(options: {
+  query?: string;
+  types?: MemoryType[];
+  limit?: number;
+  customBaseDir?: string;
+  includeCentury?: boolean;
+} = {}): { results: MemorySearchResult[]; centuryHits: Array<{ id: string; kind: 'record' | 'belief'; topic?: string; content: string; confidence: number; source: string }> } {
+  const limit = options.limit ?? 10;
+  const query = options.query || '';
+  const results = searchMemories({
+    query,
+    types: options.types,
+    limit
+  });
+
+  const centuryHits: Array<{ id: string; kind: 'record' | 'belief'; topic?: string; content: string; confidence: number; source: string }> = [];
+  const shouldQueryCentury = options.includeCentury !== false && !options.types;
+  if (shouldQueryCentury) {
+    try {
+      withCenturyMemory(options.customBaseDir, (century) => {
+        const seenContent = new Set(results.map((r) => r.item.content.toLowerCase()));
+        const existingKeys = new Set(results.map((r) => r.item.key.toLowerCase()));
+        const now = nowUtcTs();
+        const queryTokens = tokenizeText(query);
+
+        // 1. Query matching active bitemporal beliefs first
+        for (const topic of century.listTopics()) {
+          const topicMatches =
+            queryTokens.length === 0 ||
+            queryTokens.some((tok) => topic.toLowerCase().includes(tok));
+          if (!topicMatches) continue;
+          const active = century.activeBeliefs(topic, now, now);
+          for (const b of active) {
+            if (b.encrypted) continue;
+            centuryHits.push({
+              id: b.beliefId,
+              kind: 'belief',
+              topic: b.topic,
+              content: b.conclusion,
+              confidence: b.confidence,
+              source: b.sourceId
+            });
+            if (!existingKeys.has(b.topic.toLowerCase()) && !seenContent.has(b.conclusion.toLowerCase())) {
+              seenContent.add(b.conclusion.toLowerCase());
+              results.push({
+                item: {
+                  id: b.beliefId,
+                  type: b.trustState === 'verified' ? 'VERIFIED_FACT' : 'USER_STATEMENT',
+                  key: b.topic,
+                  content: b.conclusion,
+                  confidence: b.confidence,
+                  provenance: {
+                    source: `Century Belief (${b.sourceId})`,
+                    sourceType: 'system',
+                    context: b.revisionReason
+                  },
+                  tags: ['century_belief', b.trustState],
+                  version: 1,
+                  status: 'active',
+                  createdAt: b.validFrom,
+                  updatedAt: b.txFrom,
+                  accessCount: 1
+                },
+                relevanceScore: 78,
+                matchedTokens: queryTokens,
+                matchExplanation: 'Active non-quarantined Century Memory belief'
+              });
+            }
+          }
+        }
+
+        // 2. Also query Century derived vector index for canonical records
+        if (query.trim().length > 0) {
+          const ids = century.searchIndex(query, Math.min(8, limit));
+          for (const cid of ids) {
+            const rec = century.readRecord(cid);
+            if (rec && !rec.encrypted && !rec.quarantinedAt) {
+              centuryHits.push({
+                id: rec.recordId,
+                kind: 'record',
+                content: rec.content,
+                confidence: rec.trustState === 'verified' ? 1.0 : 0.85,
+                source: rec.origin
+              });
+              if (!seenContent.has(rec.content.toLowerCase())) {
+                seenContent.add(rec.content.toLowerCase());
+                results.push({
+                  item: {
+                    id: rec.recordId,
+                    type: rec.trustState === 'verified' ? 'VERIFIED_FACT' : 'PROJECT_DECISION',
+                    key: rec.recordId,
+                    content: rec.content,
+                    confidence: rec.trustState === 'verified' ? 1.0 : 0.85,
+                    provenance: {
+                      source: `Century Record (${rec.origin})`,
+                      sourceType: 'system'
+                    },
+                    tags: ['century_record', rec.layer],
+                    version: 1,
+                    status: 'active',
+                    createdAt: rec.createdAt,
+                    updatedAt: rec.createdAt,
+                    accessCount: 1
+                  },
+                  relevanceScore: 72,
+                  matchedTokens: queryTokens,
+                  matchExplanation: `Century Memory (${rec.layer}) index match`
+                });
+              }
+            }
+          }
+        }
+      });
+    } catch {
+      // non-fatal if Century DB is unavailable
+    }
+  }
+
+  return {
+    results: results.slice(0, limit),
+    centuryHits
+  };
+}
+
 // ==========================================
 // 6. RECORDING, CONSOLIDATION & DEDUPLICATION
 // ==========================================
@@ -514,6 +757,8 @@ export interface RecordMemoryInput {
   provenance: MemoryProvenance;
   tags?: string[];
   pinned?: boolean;
+  customBaseDir?: string;
+  syncCentury?: boolean;
 }
 
 export function recordUnifiedMemory(input: RecordMemoryInput): {
@@ -575,6 +820,15 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
 
     saveUnifiedMemoryStore(store);
     logMemoryAudit('MEMORY_UPDATED', { key: cleanKey, version: existing.version });
+    try {
+      syncUnifiedItemToCentury(existing, 'update', {
+        customBaseDir: input.customBaseDir,
+        syncCentury: input.syncCentury,
+        reason: `Updated via ${input.provenance.source}`
+      });
+    } catch {
+      // non-fatal Century sync warning
+    }
 
     return {
       success: true,
@@ -622,6 +876,17 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
         key: candidate.key,
         similarity: Math.round(sim * 100)
       });
+      if (input.type === 'USER_STATEMENT' && previousCopy.type === 'INFERENCE') {
+        try {
+          syncUnifiedItemToCentury(candidate, 'update', {
+            customBaseDir: input.customBaseDir,
+            syncCentury: input.syncCentury,
+            reason: 'Promoted from INFERENCE to USER_STATEMENT via consolidation'
+          });
+        } catch {
+          // non-fatal
+        }
+      }
 
       return {
         success: true,
@@ -659,6 +924,15 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
   store.items.push(newItem);
   saveUnifiedMemoryStore(store);
   logMemoryAudit('MEMORY_CREATED', { id: newItem.id, key: cleanKey, type: newItem.type });
+  try {
+    syncUnifiedItemToCentury(newItem, 'create', {
+      customBaseDir: input.customBaseDir,
+      syncCentury: input.syncCentury,
+      reason: `Initial recording from ${input.provenance.source}`
+    });
+  } catch {
+    // non-fatal
+  }
 
   return {
     success: true,
@@ -674,7 +948,8 @@ export function correctMemory(
   idOrKey: string,
   newContent: string,
   reason: string,
-  author: string = 'User'
+  author: string = 'User',
+  options?: { customBaseDir?: string; syncCentury?: boolean }
 ): { success: boolean; item?: UnifiedMemoryItem; error?: string } {
   const store = loadUnifiedMemoryStore();
   const lower = idOrKey.toLowerCase();
@@ -716,6 +991,16 @@ export function correctMemory(
 
   saveUnifiedMemoryStore(store);
   logMemoryAudit('MEMORY_CORRECTED', { id: item.id, key: item.key, reason });
+  try {
+    syncUnifiedItemToCentury(item, 'update', {
+      customBaseDir: options?.customBaseDir,
+      syncCentury: options?.syncCentury,
+      reason,
+      actor: author
+    });
+  } catch {
+    // non-fatal
+  }
 
   return { success: true, item };
 }
@@ -723,7 +1008,8 @@ export function correctMemory(
 export function verifyMemoryItem(
   idOrKey: string,
   verifier: string,
-  sourceEvidence: string
+  sourceEvidence: string,
+  options?: { customBaseDir?: string; syncCentury?: boolean }
 ): { success: boolean; item?: UnifiedMemoryItem; error?: string } {
   const store = loadUnifiedMemoryStore();
   const lower = idOrKey.toLowerCase();
@@ -754,6 +1040,16 @@ export function verifyMemoryItem(
 
   saveUnifiedMemoryStore(store);
   logMemoryAudit('MEMORY_VERIFIED', { id: item.id, key: item.key, verifier });
+  try {
+    syncUnifiedItemToCentury(item, 'verify', {
+      customBaseDir: options?.customBaseDir,
+      syncCentury: options?.syncCentury,
+      reason: `Verified by ${verifier}: ${sourceEvidence}`,
+      actor: verifier
+    });
+  } catch {
+    // non-fatal
+  }
 
   return { success: true, item };
 }
@@ -765,7 +1061,8 @@ export function deleteOrArchiveMemory(
   idOrKey: string,
   hardDelete: boolean = false,
   reason: string = hardDelete ? 'Explicit operator hard deletion' : 'Archived by operator',
-  actor: string = 'User'
+  actor: string = 'User',
+  options?: { customBaseDir?: string; syncCentury?: boolean }
 ): { success: boolean; deletedCount: number; tombstoneDigest?: string; error?: string } {
   const store = loadUnifiedMemoryStore();
   const lower = idOrKey.toLowerCase();
@@ -812,6 +1109,16 @@ export function deleteOrArchiveMemory(
     reason,
     digest
   });
+  try {
+    syncUnifiedItemToCentury(item, hardDelete ? 'delete' : 'archive', {
+      customBaseDir: options?.customBaseDir,
+      syncCentury: options?.syncCentury,
+      reason,
+      actor
+    });
+  } catch {
+    // non-fatal
+  }
 
   return { success: true, deletedCount: 1, tombstoneDigest: digest };
 }
@@ -820,7 +1127,12 @@ export function deleteOrArchiveMemory(
  * Prunes expired or low-confidence unpinned inferences while strictly preserving
  * VERIFIED_FACT, USER_STATEMENT, PROJECT_DECISION, UNFINISHED_TASK, and pinned entries.
  */
-export function pruneMemoryVault(options: { maxInferenceAgeDays?: number; minConfidenceThreshold?: number } = {}): {
+export function pruneMemoryVault(options: {
+  maxInferenceAgeDays?: number;
+  minConfidenceThreshold?: number;
+  customBaseDir?: string;
+  syncCentury?: boolean;
+} = {}): {
   prunedCount: number;
   remainingCount: number;
 } {
@@ -868,6 +1180,16 @@ export function pruneMemoryVault(options: { maxInferenceAgeDays?: number; minCon
         priorProvenance: removed.provenance?.source || 'inference',
         reversible: false
       });
+      try {
+        syncUnifiedItemToCentury(removed, 'prune', {
+          customBaseDir: options.customBaseDir,
+          syncCentury: options.syncCentury,
+          reason: `Retention prune (unpinned ${removed.type}, confidence=${removed.confidence})`,
+          actor: 'memory-retention-pruner'
+        });
+      } catch {
+        // non-fatal
+      }
     }
     logMemoryAudit('MEMORY_VAULT_PRUNED', { prunedCount, remaining: store.items.length });
   }

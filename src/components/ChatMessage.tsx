@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Message } from '../types';
+import { Message, OutboundApprovalProposal } from '../types';
 import { cn } from '../lib/utils';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -12,12 +12,20 @@ import {
   Image as ImageIcon,
   BookmarkPlus,
   BookmarkCheck,
-  Clock
+  Clock,
+  Mail,
+  MessageSquare,
+  Send,
+  AlertTriangle,
+  X
 } from 'lucide-react';
 
 interface ChatMessageProps {
   message: Message;
   onPinToMemory?: (message: Message) => Promise<void> | void;
+  onApproveOutboundSend?: (messageId: string, proposal: OutboundApprovalProposal) => Promise<void> | void;
+  onSaveOutboundDraft?: (messageId: string, proposal: OutboundApprovalProposal) => Promise<void> | void;
+  onCancelOutboundSend?: (messageId: string, proposalId: string) => void;
 }
 
 function extractReactText(node: React.ReactNode): string {
@@ -73,10 +81,17 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-export function ChatMessage({ message, onPinToMemory }: ChatMessageProps) {
+export function ChatMessage({
+  message,
+  onPinToMemory,
+  onApproveOutboundSend,
+  onSaveOutboundDraft,
+  onCancelOutboundSend
+}: ChatMessageProps) {
   const isUser = message.role === 'user';
   const [copied, setCopied] = useState(false);
   const [isPinning, setIsPinning] = useState(false);
+  const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
 
   const isPinned = Boolean(message.pinnedMemoryId);
 
@@ -242,7 +257,186 @@ export function ChatMessage({ message, onPinToMemory }: ChatMessageProps) {
             </div>
           ) : (
             <div className="flex items-center gap-2 text-sm text-slate-400 animate-pulse py-0.5">
-              <span>Thinking...</span>
+              <span>{message.pendingStatus || 'Thinking...'}</span>
+            </div>
+          )}
+
+          {message.pendingOutboundApprovals && message.pendingOutboundApprovals.length > 0 && (
+            <div className="space-y-2.5 pt-2">
+              {message.pendingOutboundApprovals.map((proposal) => {
+                const isBusy = busyProposalId === proposal.id;
+                const isEmail = proposal.channel === 'email';
+                const recipientDisplay = proposal.exactParams.recipientName
+                  ? `${proposal.exactParams.recipientName} <${proposal.exactParams.resolvedRecipient || proposal.exactParams.to}>`
+                  : proposal.exactParams.resolvedRecipient || proposal.exactParams.to;
+                const blockedSend = !proposal.safety.recipientResolved || Boolean(proposal.safety.sensitiveDisclosure);
+                const contextParts: string[] = [];
+                if (proposal.contextUsed.threadMessages.length > 0) {
+                  contextParts.push(`${proposal.contextUsed.threadMessages.length} thread message(s)`);
+                }
+                if (proposal.contextUsed.relevantMemories.length > 0) {
+                  contextParts.push(`${proposal.contextUsed.relevantMemories.length} memory hit(s)`);
+                }
+                if (proposal.contextUsed.priorConversationTurns.length > 0) {
+                  contextParts.push(`${proposal.contextUsed.priorConversationTurns.length} conversation turn(s)`);
+                }
+                if (proposal.contextUsed.recentParticipantHistory.length > 0) {
+                  contextParts.push(`${proposal.contextUsed.recentParticipantHistory.length} prior contact log(s)`);
+                }
+
+                return (
+                  <div
+                    key={proposal.id}
+                    className="rounded-xl border border-indigo-400/30 bg-[#11131C] p-3.5 text-xs space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-medium text-indigo-200">
+                        {isEmail ? (
+                          <Mail className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                        ) : (
+                          <MessageSquare className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                        )}
+                        <span>
+                          Review Exact {isEmail ? 'Email' : 'SMS'} {proposal.action === 'reply' ? 'Reply' : 'Send'} Before Dispatch
+                        </span>
+                      </div>
+                      <span
+                        className={cn(
+                          'px-2 py-0.5 rounded text-[10px] font-mono uppercase border',
+                          proposal.status === 'approved_sent'
+                            ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                            : proposal.status === 'saved_draft'
+                            ? 'bg-sky-500/15 border-sky-500/30 text-sky-300'
+                            : proposal.status === 'cancelled'
+                            ? 'bg-white/5 border-white/15 text-slate-400'
+                            : 'bg-amber-500/15 border-amber-500/30 text-amber-200'
+                        )}
+                      >
+                        {proposal.status.replace('_', ' ')}
+                      </span>
+                    </div>
+
+                    <div className="rounded-lg bg-black/30 border border-white/8 p-2.5 space-y-1.5 text-[11px]">
+                      <div className="text-slate-300">
+                        <span className="text-slate-400">To: </span>
+                        <span className="font-medium text-white break-all">{recipientDisplay}</span>
+                      </div>
+                      {isEmail && (
+                        <div className="text-slate-300">
+                          <span className="text-slate-400">Subject: </span>
+                          <span className="font-medium text-white">{proposal.exactParams.subject || '(No Subject)'}</span>
+                        </div>
+                      )}
+                      {proposal.exactParams.threadId && (
+                        <div className="text-slate-400 font-mono text-[10px]">
+                          Thread ID: {proposal.exactParams.threadId}
+                        </div>
+                      )}
+                      {proposal.exactParams.attachments.length > 0 && (
+                        <div className="text-slate-300">
+                          <span className="text-slate-400">Attachments: </span>
+                          <span>{proposal.exactParams.attachments.join(', ')}</span>
+                        </div>
+                      )}
+                      <div className="pt-1 border-t border-white/8 text-slate-100 whitespace-pre-wrap leading-relaxed">
+                        {proposal.exactParams.body}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg bg-white/[0.02] border border-white/8 p-2 space-y-1 text-[11px] text-slate-400">
+                      <div>
+                        <span className="text-slate-300 font-medium">Scoped context used: </span>
+                        {contextParts.length > 0 ? contextParts.join(' · ') : 'Current request only'} · Tone: {proposal.contextUsed.toneHint}
+                      </div>
+                      {proposal.contextUsed.relevantMemories.length > 0 && (
+                        <div className="text-[10px] text-slate-400 space-y-0.5 pl-2 border-l border-indigo-400/30">
+                          {proposal.contextUsed.relevantMemories.map((mem) => (
+                            <div key={mem.key} className="truncate">
+                              Memory ({mem.key}): {mem.content}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {proposal.contextUsed.unresolvedQuestions.length > 0 && (
+                        <div className="text-[10px] text-amber-200/90">
+                          Unresolved question(s) in thread: {proposal.contextUsed.unresolvedQuestions.join(' | ')}
+                        </div>
+                      )}
+                    </div>
+
+                    {proposal.safety.warnings.length > 0 && (
+                      <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 p-2 space-y-1 text-[11px] text-amber-200">
+                        {proposal.safety.warnings.map((w, idx) => (
+                          <div key={idx} className="flex items-start gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
+                            <span>{w}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {proposal.resultMessage && (
+                      <div className="text-[11px] text-emerald-300">
+                        {proposal.resultMessage}
+                        {proposal.providerMessageId ? ` (Provider ID: ${proposal.providerMessageId})` : ''}
+                      </div>
+                    )}
+
+                    {proposal.status === 'pending_approval' && (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={isBusy || blockedSend}
+                          onClick={async () => {
+                            if (!onApproveOutboundSend || isBusy || blockedSend) return;
+                            setBusyProposalId(proposal.id);
+                            try {
+                              await onApproveOutboundSend(message.id, proposal);
+                            } finally {
+                              setBusyProposalId(null);
+                            }
+                          }}
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-medium cursor-pointer"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>{isBusy ? 'Sending...' : 'Approve & Send'}</span>
+                        </button>
+
+                        {isEmail && onSaveOutboundDraft && (
+                          <button
+                            type="button"
+                            disabled={isBusy || !proposal.safety.recipientResolved}
+                            onClick={async () => {
+                              if (isBusy) return;
+                              setBusyProposalId(proposal.id);
+                              try {
+                                await onSaveOutboundDraft(message.id, proposal);
+                              } finally {
+                                setBusyProposalId(null);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 disabled:opacity-40 text-slate-200 border border-white/10 cursor-pointer"
+                          >
+                            Save as Draft
+                          </button>
+                        )}
+
+                        {onCancelOutboundSend && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => onCancelOutboundSend(message.id, proposal.id)}
+                            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/8 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>Cancel</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
 

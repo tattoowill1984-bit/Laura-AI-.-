@@ -3,30 +3,40 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import type { ActionReceipt, ReminderItem } from './src/types.js';
 import { recordActionReceipt } from './action_receipts.js';
+import { emitRuntimeEvent } from './assistant_runtime_bus.js';
 
 const STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
-const REMINDERS_FILE = path.join(STATE_DIR, 'reminders.json');
 
-function ensureStateDir(): void {
-  if (!fs.existsSync(STATE_DIR)) {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
+function resolveRemindersPaths(customBaseDir?: string): { baseDir: string; remindersFile: string } {
+  const baseDir = customBaseDir ? path.resolve(customBaseDir) : STATE_DIR;
+  return {
+    baseDir,
+    remindersFile: path.join(baseDir, 'reminders.json')
+  };
+}
+
+function ensureStateDir(customBaseDir?: string): void {
+  const { baseDir } = resolveRemindersPaths(customBaseDir);
+  if (!fs.existsSync(baseDir)) {
+    fs.mkdirSync(baseDir, { recursive: true });
   }
 }
 
-function safeWriteJsonSync(filePath: string, data: unknown): void {
-  ensureStateDir();
+function safeWriteJsonSync(filePath: string, data: unknown, customBaseDir?: string): void {
+  ensureStateDir(customBaseDir);
   const tempPath = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
   fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
   fs.renameSync(tempPath, filePath);
 }
 
-export function loadAllReminders(): ReminderItem[] {
-  ensureStateDir();
-  if (!fs.existsSync(REMINDERS_FILE)) {
+export function loadAllReminders(customBaseDir?: string): ReminderItem[] {
+  ensureStateDir(customBaseDir);
+  const { remindersFile } = resolveRemindersPaths(customBaseDir);
+  if (!fs.existsSync(remindersFile)) {
     return [];
   }
   try {
-    const raw = fs.readFileSync(REMINDERS_FILE, 'utf8');
+    const raw = fs.readFileSync(remindersFile, 'utf8');
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -34,8 +44,9 @@ export function loadAllReminders(): ReminderItem[] {
   }
 }
 
-function saveAllReminders(items: ReminderItem[]): void {
-  safeWriteJsonSync(REMINDERS_FILE, items);
+function saveAllReminders(items: ReminderItem[], customBaseDir?: string): void {
+  const { remindersFile } = resolveRemindersPaths(customBaseDir);
+  safeWriteJsonSync(remindersFile, items, customBaseDir);
 }
 
 function parseClockTime(raw: string): { hour: number; minute: number } | null {
@@ -53,10 +64,10 @@ function parseClockTime(raw: string): { hour: number; minute: number } | null {
 
 function cleanReminderTitle(raw: string): string {
   const cleaned = raw
-    .replace(/^to\s+/i, '')
+    .replace(/^(?:to|about|for|that)\s+/i, '')
     .replace(/[.!?]+$/, '')
     .trim();
-  return cleaned || 'Scheduled reminder';
+  return (cleaned || 'Scheduled reminder').slice(0, 220);
 }
 
 export interface ParsedReminderRequest {
@@ -64,14 +75,37 @@ export interface ParsedReminderRequest {
   dueAt: string;
   timezone: string;
   matchedPattern: string;
+  inferredDefaultTime?: boolean;
 }
 
+const WEEKDAY_MAP: Record<string, number> = {
+  sunday: 0,
+  sun: 0,
+  monday: 1,
+  mon: 1,
+  tuesday: 2,
+  tue: 2,
+  tues: 2,
+  wednesday: 3,
+  wed: 3,
+  thursday: 4,
+  thu: 4,
+  thur: 4,
+  thurs: 4,
+  friday: 5,
+  fri: 5,
+  saturday: 6,
+  sat: 6
+};
+
 /**
- * Parses bounded natural-language reminder requests such as:
+ * Parses natural-language reminder requests such as:
  * - "Remind me in 20 minutes to check the oven."
  * - "Remind me tomorrow at 9 to call the doctor."
  * - "Remind me next week to review the document."
  * - "Remind me at 4:30 pm to deploy staging."
+ * - "Remind me tonight / this afternoon / on Friday to ..."
+ * - "Larua remind me to make a vet appointment for my kittens. They need booster shots"
  */
 export function parseNaturalLanguageReminder(
   text: string,
@@ -81,7 +115,22 @@ export function parseNaturalLanguageReminder(
 ): ParsedReminderRequest | null {
   if (!text || typeof text !== 'string') return null;
   const trimmed = text.trim();
-  if (!/\bremind\s+me\b/i.test(trimmed)) return null;
+  if (!trimmed) return null;
+
+  const hasRemindMe = /\bremind\s+me\b/i.test(trimmed);
+  const hasSetReminder = /\b(?:set|create|add|schedule|make)\s+(?:a\s+|an\s+)?reminder\b/i.test(trimmed);
+  if (!hasRemindMe && !hasSetReminder) return null;
+
+  // Guard against memory-recall questions like "Remind me what my API plan is?"
+  if (
+    hasRemindMe &&
+    /\bremind\s+me\s+(?:what|who|where|when|why|how|which)\b/i.test(trimmed) &&
+    !/\bremind\s+me\s+(?:in\s+\d+|tomorrow|next\s+week|tonight|this\s+(?:morning|afternoon|evening)|today|on\s+\w+|at\s+\d|to\s+)/i.test(
+      trimmed
+    )
+  ) {
+    return null;
+  }
 
   // 1. Relative: "remind me in N seconds/minutes/hours/days (to ...)"
   const relMatch = trimmed.match(
@@ -132,7 +181,8 @@ export function parseNaturalLanguageReminder(
       title: cleanReminderTitle(rawTitle),
       dueAt: computeTargetUtcForLocalDay(1, hour, minute),
       timezone,
-      matchedPattern: 'tomorrow_clock'
+      matchedPattern: 'tomorrow_clock',
+      inferredDefaultTime: !tomorrowMatch[1]
     };
   }
 
@@ -148,7 +198,8 @@ export function parseNaturalLanguageReminder(
       title: cleanReminderTitle(rawTitle),
       dueAt: computeTargetUtcForLocalDay(7, hour, minute),
       timezone,
-      matchedPattern: 'next_week'
+      matchedPattern: 'next_week',
+      inferredDefaultTime: !nextWeekMatch[1]
     };
   }
 
@@ -173,6 +224,99 @@ export function parseNaturalLanguageReminder(
     }
   }
 
+  // 5. Time-of-day phrases: "tonight", "this evening", "this afternoon", "this morning", "later [today]", "today"
+  const todMatch = trimmed.match(
+    /(?:remind\s+me|(?:set|create|add|schedule)\s+(?:a\s+|an\s+)?reminder(?:\s+for)?)\s+(tonight|this\s+evening|this\s+afternoon|this\s+morning|later(?:\s+today)?|today)(?:\s+at\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?(?:\s+to\s+(.+)|\s+(.+))?$/i
+  );
+  if (todMatch) {
+    const phrase = todMatch[1].toLowerCase().replace(/\s+/g, ' ').trim();
+    const explicitClock = todMatch[2] ? parseClockTime(todMatch[2]) : null;
+    const rawTitle = todMatch[3] || todMatch[4] || 'Scheduled reminder';
+    let targetIso: string;
+
+    if (explicitClock) {
+      targetIso = computeTargetUtcForLocalDay(0, explicitClock.hour, explicitClock.minute);
+      if (Date.parse(targetIso) <= nowMs) {
+        targetIso = computeTargetUtcForLocalDay(1, explicitClock.hour, explicitClock.minute);
+      }
+    } else if (phrase === 'tonight' || phrase === 'this evening') {
+      targetIso = computeTargetUtcForLocalDay(0, 19, 0);
+      if (Date.parse(targetIso) <= nowMs) targetIso = computeTargetUtcForLocalDay(1, 19, 0);
+    } else if (phrase === 'this afternoon') {
+      targetIso = computeTargetUtcForLocalDay(0, 14, 0);
+      if (Date.parse(targetIso) <= nowMs) targetIso = computeTargetUtcForLocalDay(1, 14, 0);
+    } else if (phrase === 'this morning') {
+      targetIso = computeTargetUtcForLocalDay(0, 9, 0);
+      if (Date.parse(targetIso) <= nowMs) targetIso = computeTargetUtcForLocalDay(1, 9, 0);
+    } else {
+      targetIso = new Date(nowMs + 2 * 3_600_000).toISOString();
+    }
+
+    return {
+      title: cleanReminderTitle(rawTitle),
+      dueAt: targetIso,
+      timezone,
+      matchedPattern: 'time_of_day',
+      inferredDefaultTime: !explicitClock
+    };
+  }
+
+  // 6. Weekday phrases: "remind me [on|this|next] Friday [at 2pm] to ..."
+  const weekdayMatch = trimmed.match(
+    /(?:remind\s+me|(?:set|create|add|schedule)\s+(?:a\s+|an\s+)?reminder)\s+(?:(?:on|this|next)\s+)?(sunday|sun|monday|mon|tuesday|tues?|wednesday|wed|thursday|thurs?|friday|fri|saturday|sat)\b(?:\s+at\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?(?:\s+to\s+(.+)|\s+(.+))?$/i
+  );
+  if (weekdayMatch) {
+    const targetDow = WEEKDAY_MAP[weekdayMatch[1].toLowerCase()];
+    if (typeof targetDow === 'number') {
+      const localNow = new Date(nowMs - effectiveOffsetMs);
+      const currentDow = localNow.getUTCDay();
+      let daysAhead = (targetDow - currentDow + 7) % 7;
+      const clock = weekdayMatch[2] ? parseClockTime(weekdayMatch[2]) : { hour: 9, minute: 0 };
+      const { hour, minute } = clock || { hour: 9, minute: 0 };
+      if (daysAhead === 0 && Date.parse(computeTargetUtcForLocalDay(0, hour, minute)) <= nowMs) {
+        daysAhead = 7;
+      }
+      const rawTitle = weekdayMatch[3] || weekdayMatch[4] || 'Weekday reminder';
+      return {
+        title: cleanReminderTitle(rawTitle),
+        dueAt: computeTargetUtcForLocalDay(daysAhead, hour, minute),
+        timezone,
+        matchedPattern: 'weekday_clock',
+        inferredDefaultTime: !weekdayMatch[2]
+      };
+    }
+  }
+
+  // 7. Open-ended natural reminder without explicit clock time:
+  // e.g. "Larua remind me to make a vet appointment for my kittens. They need booster shots"
+  // or "Set a reminder to pay water bill"
+  const openEndedMatch = trimmed.match(
+    /(?:remind\s+me|(?:set|create|add|schedule|make)\s+(?:a\s+|an\s+)?reminder)\s*(?:to|about|for|that)?\s+([\s\S]+)$/i
+  );
+  if (openEndedMatch && openEndedMatch[1]) {
+    const body = cleanReminderTitle(openEndedMatch[1]);
+    if (body && body.length >= 2 && body.toLowerCase() !== 'scheduled reminder') {
+      const shiftedNow = new Date(nowMs - effectiveOffsetMs);
+      const localHour = shiftedNow.getUTCHours();
+      let defaultDueIso: string;
+      if (localHour < 9) {
+        defaultDueIso = computeTargetUtcForLocalDay(0, 9, 0);
+      } else if (localHour < 17) {
+        defaultDueIso = new Date(nowMs + 2 * 3_600_000).toISOString();
+      } else {
+        defaultDueIso = computeTargetUtcForLocalDay(1, 9, 0);
+      }
+
+      return {
+        title: body,
+        dueAt: defaultDueIso,
+        timezone,
+        matchedPattern: 'open_ended_default',
+        inferredDefaultTime: true
+      };
+    }
+  }
+
   return null;
 }
 
@@ -181,6 +325,7 @@ export interface CreateReminderInput {
   dueAt: string;
   timezone?: string;
   sourceText?: string;
+  customBaseDir?: string;
 }
 
 export function createReminder(input: CreateReminderInput): {
@@ -192,7 +337,7 @@ export function createReminder(input: CreateReminderInput): {
     throw new Error('Invalid dueAt timestamp for reminder');
   }
 
-  const all = loadAllReminders();
+  const all = loadAllReminders(input.customBaseDir);
   const receipt = recordActionReceipt({
     actionType: 'reminder_create',
     actor: 'larua-reminders',
@@ -218,19 +363,36 @@ export function createReminder(input: CreateReminderInput): {
   };
 
   const updated = [reminder, ...all].slice(0, 200);
-  saveAllReminders(updated);
+  saveAllReminders(updated, input.customBaseDir);
+
+  emitRuntimeEvent(
+    {
+      type: 'scheduled_event',
+      subtype: 'reminder_created',
+      source: 'reminders_engine',
+      provenance: input.sourceText ? 'Natural-language user request' : 'Direct reminder creation',
+      executionStatus: 'pending',
+      authorization: { scope: 'OPERATE', authorizedByUser: true },
+      summary: `Scheduled reminder "${reminder.title}" for ${reminder.dueAt} (${reminder.timezone})`,
+      receiptId: receipt.id,
+      payload: { reminderId: reminder.id, dueAt: reminder.dueAt }
+    },
+    input.customBaseDir
+  );
+
   return { reminder, receipt };
 }
 
-export function listReminders(): ReminderItem[] {
-  return loadAllReminders().sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt));
+export function listReminders(customBaseDir?: string): ReminderItem[] {
+  return loadAllReminders(customBaseDir).sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt));
 }
 
 export function updateReminderStatus(
   id: string,
-  status: ReminderItem['status']
+  status: ReminderItem['status'],
+  customBaseDir?: string
 ): ReminderItem | null {
-  const all = loadAllReminders();
+  const all = loadAllReminders(customBaseDir);
   const idx = all.findIndex((r) => r.id === id);
   if (idx === -1) return null;
 
@@ -241,7 +403,7 @@ export function updateReminderStatus(
     updatedAt: now,
     completedAt: status === 'completed' ? now : all[idx].completedAt
   };
-  saveAllReminders(all);
+  saveAllReminders(all, customBaseDir);
 
   recordActionReceipt({
     actionType: 'reminder_update',
@@ -266,9 +428,10 @@ export function updateReminder(
     dueAt?: string;
     timezone?: string;
     status?: ReminderItem['status'];
-  }
+  },
+  customBaseDir?: string
 ): ReminderItem | null {
-  const all = loadAllReminders();
+  const all = loadAllReminders(customBaseDir);
   const idx = all.findIndex((r) => r.id === id);
   if (idx === -1) return null;
 
@@ -304,7 +467,7 @@ export function updateReminder(
     updatedAt: now,
     completedAt: nextStatus === 'completed' ? current.completedAt || now : current.completedAt
   };
-  saveAllReminders(all);
+  saveAllReminders(all, customBaseDir);
 
   recordActionReceipt({
     actionType: 'reminder_update',
@@ -322,8 +485,8 @@ export function updateReminder(
   return all[idx];
 }
 
-export function snoozeReminder(id: string, snoozeMinutes = 15): ReminderItem | null {
-  const all = loadAllReminders();
+export function snoozeReminder(id: string, snoozeMinutes = 15, customBaseDir?: string): ReminderItem | null {
+  const all = loadAllReminders(customBaseDir);
   const idx = all.findIndex((r) => r.id === id);
   if (idx === -1) return null;
 
@@ -339,7 +502,7 @@ export function snoozeReminder(id: string, snoozeMinutes = 15): ReminderItem | n
     snoozeCount: (all[idx].snoozeCount || 0) + 1,
     updatedAt: now
   };
-  saveAllReminders(all);
+  saveAllReminders(all, customBaseDir);
 
   recordActionReceipt({
     actionType: 'reminder_update',
@@ -359,9 +522,10 @@ export function snoozeReminder(id: string, snoozeMinutes = 15): ReminderItem | n
 
 export function getOverdueReminders(
   nowMs = Date.now(),
-  triggeredGraceMs = 5 * 60 * 1000
+  triggeredGraceMs = 5 * 60 * 1000,
+  customBaseDir?: string
 ): Array<ReminderItem & { overdueMinutes: number }> {
-  const all = loadAllReminders();
+  const all = loadAllReminders(customBaseDir);
   const overdue: Array<ReminderItem & { overdueMinutes: number }> = [];
 
   for (const r of all) {
@@ -384,12 +548,12 @@ export function getOverdueReminders(
   return overdue.sort((a, b) => b.overdueMinutes - a.overdueMinutes);
 }
 
-export function deleteReminder(id: string): boolean {
-  const all = loadAllReminders();
+export function deleteReminder(id: string, customBaseDir?: string): boolean {
+  const all = loadAllReminders(customBaseDir);
   const target = all.find((r) => r.id === id);
   if (!target) return false;
   const filtered = all.filter((r) => r.id !== id);
-  saveAllReminders(filtered);
+  saveAllReminders(filtered, customBaseDir);
 
   recordActionReceipt({
     actionType: 'reminder_delete',
@@ -410,12 +574,15 @@ export function deleteReminder(id: string): boolean {
  * Monitor tick that inspects pending reminders and advances each due reminder
  * at most once ('pending' -> 'triggered') while recording an action receipt.
  */
-export function runReminderMonitorTick(nowMs = Date.now()): {
+export function runReminderMonitorTick(
+  nowMs = Date.now(),
+  customBaseDir?: string
+): {
   checkedCount: number;
   newlyTriggered: ReminderItem[];
   receipts: ActionReceipt[];
 } {
-  const all = loadAllReminders();
+  const all = loadAllReminders(customBaseDir);
   let changed = false;
   const newlyTriggered: ReminderItem[] = [];
   const receipts: ActionReceipt[] = [];
@@ -445,11 +612,25 @@ export function runReminderMonitorTick(nowMs = Date.now()): {
       newlyTriggered.push(all[i]);
       receipts.push(receipt);
       changed = true;
+
+      emitRuntimeEvent(
+        {
+          type: 'scheduled_event',
+          subtype: 'reminder_triggered',
+          source: 'reminders_engine',
+          provenance: 'Follow-through reminder clock',
+          executionStatus: 'completed',
+          summary: `Triggered due reminder "${r.title}" (due ${r.dueAt})`,
+          receiptId: receipt.id,
+          payload: { reminderId: r.id, triggeredAt }
+        },
+        customBaseDir
+      );
     }
   }
 
   if (changed) {
-    saveAllReminders(all);
+    saveAllReminders(all, customBaseDir);
   }
 
   return {

@@ -7,6 +7,7 @@ import {
   CommunicationProviderStatus,
   LogisticsPlan,
   LogisticsReadinessBrief,
+  OutboundApprovalProposal,
   ReminderItem,
   SecondOpinionResult
 } from '../types';
@@ -40,7 +41,7 @@ import {
   Users
 } from 'lucide-react';
 import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
-import { getGoogleAuthHeaders } from '../lib/googleWorkspaceAuth';
+import { clearGoogleAccessToken, getGoogleAuthHeaders } from '../lib/googleWorkspaceAuth';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface GmailSummaryItem {
@@ -116,6 +117,8 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   const [smsBody, setSmsBody] = useState('');
   const [isSendingSms, setIsSendingSms] = useState(false);
   const [smsFeedback, setSmsFeedback] = useState<string | null>(null);
+  const [pendingCommsPreview, setPendingCommsPreview] = useState<OutboundApprovalProposal | null>(null);
+  const [isLoadingCommsPreview, setIsLoadingCommsPreview] = useState(false);
   const [newContactName, setNewContactName] = useState('');
   const [newContactPhone, setNewContactPhone] = useState('');
   const [newContactEmail, setNewContactEmail] = useState('');
@@ -201,7 +204,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       ]);
       if (statusRes.ok) {
         const sData = await statusRes.json();
-        setCommsStatus({ gmail: sData.gmail, sms: sData.sms });
+        setCommsStatus({ gmail: sData.gmail, sms: sData.sms, gasRelay: sData.gasRelay });
       }
       if (contactsRes.ok) {
         const cData = await contactsRes.json();
@@ -217,7 +220,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   }, []);
 
   const loadGmailInbox = useCallback(async () => {
-    if (!googleAccessToken) {
+    if (!googleAccessToken && !commsStatus?.gasRelay?.configured) {
       setGmailMessages([]);
       return;
     }
@@ -229,6 +232,9 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders())
       });
       const data = await res.json();
+      if (res.status === 401 || data.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearGoogleAccessToken();
+      }
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Unable to load Gmail inbox');
       }
@@ -238,7 +244,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     } finally {
       setIsLoadingGmail(false);
     }
-  }, [googleAccessToken, gmailQuery]);
+  }, [googleAccessToken, commsStatus?.gasRelay?.configured, gmailQuery]);
 
   const loadLogistics = useCallback(async () => {
     try {
@@ -262,10 +268,10 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   }, [loadTasks, loadLogistics, loadReminders, loadReceipts, loadCommsOverview]);
 
   useEffect(() => {
-    if (subTab === 'comms' && googleAccessToken) {
+    if (subTab === 'comms' && (googleAccessToken || commsStatus?.gasRelay?.configured)) {
       loadGmailInbox();
     }
-  }, [subTab, googleAccessToken, loadGmailInbox]);
+  }, [subTab, googleAccessToken, commsStatus?.gasRelay?.configured, loadGmailInbox]);
 
   // --- Bounded Task handlers ---
   const createBoundedTaskFromUi = async (autoRun: boolean) => {
@@ -456,6 +462,9 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders())
       });
       const data = await res.json();
+      if (res.status === 401 || data.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearGoogleAccessToken();
+      }
       if (!res.ok || !data.success) throw new Error(data.error || 'Failed to read thread');
       setSelectedThreadMessages(Array.isArray(data.messages) ? data.messages : []);
     } catch (err: any) {
@@ -476,6 +485,9 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
         body: JSON.stringify({ messageId, operation })
       });
       const data = await res.json();
+      if (res.status === 401 || data.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearGoogleAccessToken();
+      }
       if (!res.ok || !data.success) throw new Error(data.error || 'Organize failed');
       if (operation === 'trash') {
         setEmailFeedback('Moved message to Gmail Trash.');
@@ -490,6 +502,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     if (!emailTo.trim() || !emailBody.trim() || isSendingEmail) return;
     setIsSendingEmail(true);
     setEmailFeedback(null);
+    const idempotencyKey = `ui_draft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     try {
       const res = await fetch('/api/comms/email/draft', {
         method: 'POST',
@@ -499,12 +512,16 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
           subject: emailSubject.trim(),
           body: emailBody.trim(),
           threadId: emailReplyThreadId,
-          inReplyTo: emailReplyMessageId
+          inReplyTo: emailReplyMessageId,
+          idempotencyKey
         })
       });
       const data = await res.json();
+      if (res.status === 401 || data.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearGoogleAccessToken();
+      }
       if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save draft');
-      setEmailFeedback(`Saved Gmail draft (${data.providerMessageId || 'ok'}).`);
+      setEmailFeedback(`Saved Gmail draft via ${data.executionPath || 'direct_gmail_api'} (ID: ${data.providerMessageId || 'ok'}).`);
       await Promise.all([loadCommsOverview(), loadReceipts()]);
     } catch (err: any) {
       setEmailFeedback(err?.message || 'Failed to save Gmail draft');
@@ -513,31 +530,100 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     }
   };
 
-  const handleSendEmailDirect = async () => {
-    if (!emailTo.trim() || !emailBody.trim() || isSendingEmail) return;
+  const requestSendPreview = async (channel: 'email' | 'sms') => {
+    const toVal = channel === 'email' ? emailTo.trim() : smsTo.trim();
+    const bodyVal = channel === 'email' ? emailBody.trim() : smsBody.trim();
+    if (!toVal || !bodyVal || isLoadingCommsPreview) return;
+    setIsLoadingCommsPreview(true);
+    if (channel === 'email') {
+      setEmailFeedback(null);
+      setGmailError(null);
+    } else {
+      setSmsFeedback(null);
+    }
+    try {
+      const res = await fetch('/api/comms/preview-context', {
+        method: 'POST',
+        headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
+        body: JSON.stringify({
+          channel,
+          action: channel === 'email' && emailReplyThreadId ? 'reply' : 'send',
+          to: toVal,
+          subject: channel === 'email' ? emailSubject.trim() || '(No Subject)' : undefined,
+          body: bodyVal,
+          threadId: channel === 'email' ? emailReplyThreadId : undefined,
+          inReplyTo: channel === 'email' ? emailReplyMessageId : undefined
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success || !data.preview) {
+        throw new Error(data.error || data.message || 'Unable to build send preview');
+      }
+      const p = data.preview;
+      setPendingCommsPreview({
+        id: `ui_prev_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        channel: p.channel,
+        action: p.action,
+        exactParams: p.exactParams,
+        contextUsed: p.contextUsed,
+        safety: p.safety,
+        status: 'pending_approval',
+        createdAt: new Date().toISOString()
+      });
+    } catch (err: any) {
+      if (channel === 'email') {
+        setEmailFeedback(err?.message || 'Failed to prepare email review');
+      } else {
+        setSmsFeedback(err?.message || 'Failed to prepare SMS review');
+      }
+    } finally {
+      setIsLoadingCommsPreview(false);
+    }
+  };
+
+  const handleSendEmailDirect = async (confirmedProposal?: OutboundApprovalProposal) => {
+    const targetTo = confirmedProposal
+      ? confirmedProposal.exactParams.resolvedRecipient || confirmedProposal.exactParams.to
+      : emailTo.trim();
+    const targetSubject = confirmedProposal
+      ? confirmedProposal.exactParams.subject || '(No Subject)'
+      : emailSubject.trim() || '(No Subject)';
+    const targetBody = confirmedProposal ? confirmedProposal.exactParams.body : emailBody.trim();
+    const targetThreadId = confirmedProposal ? confirmedProposal.exactParams.threadId : emailReplyThreadId;
+    const targetInReplyTo = confirmedProposal ? confirmedProposal.exactParams.inReplyTo : emailReplyMessageId;
+    if (!targetTo || !targetBody || isSendingEmail) return;
     setIsSendingEmail(true);
     setEmailFeedback(null);
     setGmailError(null);
+    const idempotencyKey =
+      confirmedProposal?.id || `ui_email_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     try {
       const res = await fetch('/api/comms/email/send', {
         method: 'POST',
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
         body: JSON.stringify({
-          to: emailTo.trim(),
-          subject: emailSubject.trim() || '(No Subject)',
-          body: emailBody.trim(),
-          threadId: emailReplyThreadId,
-          inReplyTo: emailReplyMessageId
+          to: targetTo,
+          subject: targetSubject,
+          body: targetBody,
+          threadId: targetThreadId,
+          inReplyTo: targetInReplyTo,
+          idempotencyKey
         })
       });
       const data = await res.json();
+      if (res.status === 401 || data.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearGoogleAccessToken();
+      }
       if (!res.ok || !data.success) throw new Error(data.error || 'Send failed');
+      setPendingCommsPreview(null);
       setEmailTo('');
       setEmailSubject('');
       setEmailBody('');
       setEmailReplyThreadId(undefined);
       setEmailReplyMessageId(undefined);
-      setEmailFeedback(`Email sent via Gmail (ID: ${data.providerMessageId || 'sent'}).`);
+      setEmailFeedback(
+        `Email accepted by provider via ${data.executionPath || 'direct_gmail_api'} (state: ${data.deliveryState || 'provider_accepted'}, ID: ${data.providerMessageId || 'accepted'}; final recipient inbox delivery unverified).`
+      );
       await Promise.all([loadGmailInbox(), loadCommsOverview(), loadReceipts()]);
     } catch (err: any) {
       setEmailFeedback(err?.message || 'Gmail send failed');
@@ -546,21 +632,30 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     }
   };
 
-  const handleSendSms = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!smsTo.trim() || !smsBody.trim() || isSendingSms) return;
+  const confirmAndSendSms = async (confirmedProposal?: OutboundApprovalProposal) => {
+    const targetTo = confirmedProposal
+      ? confirmedProposal.exactParams.resolvedRecipient || confirmedProposal.exactParams.to
+      : smsTo.trim();
+    const targetBody = confirmedProposal ? confirmedProposal.exactParams.body : smsBody.trim();
+    if (!targetTo || !targetBody || isSendingSms) return;
     setIsSendingSms(true);
     setSmsFeedback(null);
+    const idempotencyKey =
+      confirmedProposal?.id || `ui_sms_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     try {
       const res = await fetch('/api/comms/sms/send', {
         method: 'POST',
         headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ to: smsTo.trim(), body: smsBody.trim() })
+        body: JSON.stringify({ to: targetTo, body: targetBody, idempotencyKey })
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'SMS send failed');
+      setPendingCommsPreview(null);
       setSmsBody('');
-      setSmsFeedback(`SMS accepted by carrier (${data.record?.status || 'sent'}).`);
+      const st = data.deliveryState || data.messageRecord?.deliveryState || data.status || 'queued';
+      setSmsFeedback(
+        `SMS ${st} via ${data.executionPath || 'direct_twilio_api'} (verified: ${data.deliveryVerified ? 'yes' : 'no'}, ID: ${data.providerMessageId || 'pending'}).`
+      );
       await Promise.all([loadCommsOverview(), loadReceipts()]);
     } catch (err: any) {
       setSmsFeedback(err?.message || 'SMS send failed');
@@ -568,6 +663,11 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     } finally {
       setIsSendingSms(false);
     }
+  };
+
+  const handleSendSms = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await requestSendPreview('sms');
   };
 
   const handleRefreshSmsStatus = async (recordId: string) => {
@@ -1117,10 +1217,17 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                 <div className="font-medium text-slate-100 flex items-center gap-1.5">
                   <Mail className="w-3.5 h-3.5 text-purple-300" />
                   <span>Gmail Workspace Integration</span>
+                  {commsStatus?.gasRelay?.configured && (
+                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                      GAS Relay Ready
+                    </span>
+                  )}
                 </div>
                 <p className="text-[11px] text-slate-400 mt-0.5">
                   {googleAccessToken
-                    ? `Connected in session${googleUserEmail ? ` as ${googleUserEmail}` : ''}. Sending or trashing messages always asks for confirmation.`
+                    ? `Connected in session${googleUserEmail ? ` as ${googleUserEmail}` : ''}. Direct Gmail API active${commsStatus?.gasRelay?.configured ? ' (GAS fallback relay available)' : ''}.`
+                    : commsStatus?.gasRelay?.configured
+                    ? `No live Google OAuth token in tab; authenticated Google Apps Script relay (${commsStatus.gasRelay.relayHost || 'configured'}) is available as fallback.`
                     : 'Connect your Google account in this session to allow reading, drafting, organizing, and sending Gmail messages.'}
                 </p>
               </div>
@@ -1153,7 +1260,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
               </div>
             </div>
 
-            {googleAccessToken && (
+            {(googleAccessToken || commsStatus?.gasRelay?.configured) && (
               <>
                 <div className="flex gap-2">
                   <input
@@ -1305,12 +1412,18 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={isSendingEmail || !emailTo.trim() || !emailBody.trim()}
-                      onClick={handleSendEmailDirect}
+                      disabled={isSendingEmail || isLoadingCommsPreview || !emailTo.trim() || !emailBody.trim()}
+                      onClick={() => requestSendPreview('email')}
                       className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
                     >
                       <Send className="w-3.5 h-3.5" />
-                      <span>{isSendingEmail ? 'Sending...' : 'Send Email'}</span>
+                      <span>
+                        {isSendingEmail
+                          ? 'Sending...'
+                          : isLoadingCommsPreview
+                          ? 'Preparing Review...'
+                          : 'Review & Send Email'}
+                      </span>
                     </button>
                     {emailReplyThreadId && (
                       <button
@@ -1331,54 +1444,186 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
             )}
           </div>
 
-          {/* SMS & Contacts Section */}
+          {/* Exact-Parameter Outbound Send Approval Card */}
+          {pendingCommsPreview && (
+            <div className="p-3.5 bg-[#121420] border border-indigo-400/40 rounded-xl space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-medium text-indigo-200 flex items-center gap-1.5">
+                  {pendingCommsPreview.channel === 'email' ? (
+                    <Mail className="w-3.5 h-3.5 text-indigo-300" />
+                  ) : (
+                    <MessageSquare className="w-3.5 h-3.5 text-cyan-300" />
+                  )}
+                  <span>
+                    Confirm Exact {pendingCommsPreview.channel === 'email' ? 'Email' : 'SMS'} Parameters Before Sending
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingCommsPreview(null)}
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                  aria-label="Cancel review"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="p-2.5 rounded-lg bg-black/35 border border-white/10 space-y-1 text-[11px]">
+                <div>
+                  <span className="text-slate-400">To: </span>
+                  <span className="text-white font-medium">
+                    {pendingCommsPreview.exactParams.recipientName
+                      ? `${pendingCommsPreview.exactParams.recipientName} <${pendingCommsPreview.exactParams.resolvedRecipient || pendingCommsPreview.exactParams.to}>`
+                      : pendingCommsPreview.exactParams.resolvedRecipient || pendingCommsPreview.exactParams.to}
+                  </span>
+                </div>
+                {pendingCommsPreview.channel === 'email' && (
+                  <div>
+                    <span className="text-slate-400">Subject: </span>
+                    <span className="text-white font-medium">
+                      {pendingCommsPreview.exactParams.subject || '(No Subject)'}
+                    </span>
+                  </div>
+                )}
+                {pendingCommsPreview.exactParams.threadId && (
+                  <div className="text-[10px] font-mono text-slate-400">
+                    Thread: {pendingCommsPreview.exactParams.threadId}
+                  </div>
+                )}
+                <div className="pt-1 border-t border-white/10 text-slate-100 whitespace-pre-wrap">
+                  {pendingCommsPreview.exactParams.body}
+                </div>
+              </div>
+              <div className="text-[11px] text-slate-400">
+                Scoped context: {pendingCommsPreview.contextUsed.threadMessages.length} thread message(s) ·{' '}
+                {pendingCommsPreview.contextUsed.relevantMemories.length} memory hit(s) · Tone:{' '}
+                {pendingCommsPreview.contextUsed.toneHint}
+              </div>
+              {pendingCommsPreview.safety.warnings.length > 0 && (
+                <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 space-y-1">
+                  {pendingCommsPreview.safety.warnings.map((w, idx) => (
+                    <div key={idx} className="flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={
+                    isSendingEmail ||
+                    isSendingSms ||
+                    !pendingCommsPreview.safety.recipientResolved ||
+                    Boolean(pendingCommsPreview.safety.sensitiveDisclosure)
+                  }
+                  onClick={() =>
+                    pendingCommsPreview.channel === 'email'
+                      ? handleSendEmailDirect(pendingCommsPreview)
+                      : confirmAndSendSms(pendingCommsPreview)
+                  }
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{isSendingEmail || isSendingSms ? 'Sending...' : 'Confirm & Send'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingCommsPreview(null)}
+                  className="px-3 py-1.5 bg-white/5 hover:bg-white/10 text-slate-300 rounded-lg text-xs cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Google Account, SMS Gateway & Contacts Hub */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="p-3.5 bg-white/[0.03] border border-white/10 rounded-xl space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="font-medium text-slate-100 flex items-center gap-1.5">
-                  <MessageSquare className="w-3.5 h-3.5 text-cyan-300" />
-                  <span>SMS &amp; Phone (Twilio)</span>
+                  <Mail className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>Google Account &amp; Gmail</span>
                 </div>
                 <span
                   className={`font-mono text-[10px] px-2 py-0.5 rounded border ${
-                    commsStatus?.sms.configured
+                    googleUserEmail
                       ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                      : 'bg-amber-500/15 border-amber-500/30 text-amber-200'
+                      : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-200'
                   }`}
                 >
-                  {commsStatus?.sms.configured ? 'Configured' : 'Needs Env Vars'}
+                  {googleUserEmail ? googleUserEmail : 'Google Sign-In Required'}
                 </span>
               </div>
-              {!commsStatus?.sms.configured && commsStatus?.sms.missingEnvVars && (
-                <p className="text-[11px] text-amber-200/80">
-                  Server env missing: {commsStatus.sms.missingEnvVars.join(', ')}. Real SMS sending is disabled until configured.
-                </p>
-              )}
-              <form onSubmit={handleSendSms} className="space-y-2">
-                <input
-                  type="text"
-                  value={smsTo}
-                  onChange={(e) => setSmsTo(e.target.value)}
-                  placeholder='Phone number (+1...), contact name, or "owner"'
-                  className="w-full bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
-                />
-                <textarea
-                  rows={2}
-                  value={smsBody}
-                  onChange={(e) => setSmsBody(e.target.value)}
-                  placeholder="Text message..."
-                  className="w-full bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
-                />
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Read, search, summarize, draft, and organize Gmail immediately after Google sign-in. Outbound sends and replies show exact parameters for your confirmation first.
+              </p>
+              {googleUserEmail ? (
+                <div className="flex items-center gap-2 pt-1">
+                  <span className="inline-block w-2 h-2 rounded-full bg-emerald-400" />
+                  <span className="text-xs text-emerald-300 font-medium">Gmail Active &amp; Ready</span>
+                </div>
+              ) : (
                 <button
-                  type="submit"
-                  disabled={isSendingSms || !smsTo.trim() || !smsBody.trim()}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
+                  type="button"
+                  onClick={onGoogleSignIn}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium cursor-pointer"
                 >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>{isSendingSms ? 'Sending...' : 'Send SMS'}</span>
+                  <span>Connect Google Account</span>
                 </button>
-              </form>
-              {smsFeedback && <div className="text-[11px] text-slate-300">{smsFeedback}</div>}
+              )}
+
+              {/* SMS Messaging Form */}
+              <div className="pt-2.5 mt-2.5 border-t border-white/10 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-medium text-slate-100 flex items-center gap-1.5">
+                    <MessageSquare className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>SMS Messaging</span>
+                  </div>
+                  <span
+                    className={`font-mono text-[10px] px-2 py-0.5 rounded border ${
+                      commsStatus?.sms?.configured || commsStatus?.gasRelay?.configured
+                        ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                        : 'bg-amber-500/15 border-amber-500/30 text-amber-200'
+                    }`}
+                  >
+                    {commsStatus?.sms?.configured
+                      ? `Twilio ${commsStatus.sms.fromNumberMasked || 'Ready'}`
+                      : commsStatus?.gasRelay?.configured
+                      ? 'GAS Relay Ready'
+                      : 'SMS Gateway Unconfigured'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Uses Twilio SMS (or configured GAS relay). Google Messages / native phone-number SMS is not supported without a dedicated bridge.
+                </p>
+                <form onSubmit={handleSendSms} className="space-y-1.5">
+                  <input
+                    type="text"
+                    value={smsTo}
+                    onChange={(e) => setSmsTo(e.target.value)}
+                    placeholder="Phone (+1...) or contact name"
+                    className="w-full bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                  />
+                  <textarea
+                    rows={2}
+                    value={smsBody}
+                    onChange={(e) => setSmsBody(e.target.value)}
+                    placeholder="Write SMS message..."
+                    className="w-full bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isSendingSms || isLoadingCommsPreview || !smsTo.trim() || !smsBody.trim()}
+                    className="flex items-center gap-1.5 px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{isLoadingCommsPreview ? 'Preparing Review...' : 'Review & Send SMS'}</span>
+                  </button>
+                </form>
+                {smsFeedback && <div className="text-[11px] text-cyan-300">{smsFeedback}</div>}
+              </div>
             </div>
 
             <div className="p-3.5 bg-white/[0.03] border border-white/10 rounded-xl space-y-2.5">
@@ -1475,10 +1720,10 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                   <div key={rec.id} className="p-2 rounded-lg bg-[#18181F] border border-white/10 space-y-0.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
                       <span className="text-purple-300 uppercase">
-                        {rec.channel} · {rec.direction}
+                        {rec.channel} · {rec.direction}{rec.executionPath ? ` · ${rec.executionPath}` : ''}
                       </span>
                       <span className={rec.status === 'failed' || rec.status === 'declined' ? 'text-red-400' : 'text-emerald-300'}>
-                        {rec.status}
+                        {rec.deliveryState || rec.status}{rec.deliveryVerified ? ' (verified)' : ''}
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-200 truncate">
@@ -1496,7 +1741,11 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                         </button>
                       )}
                     </div>
-                    {rec.error && <div className="text-[10px] text-red-400">{rec.error}</div>}
+                    {rec.error && (
+                      <div className="text-[10px] text-red-400">
+                        {rec.error}{rec.recoverable ? ' (recoverable)' : ''}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

@@ -24,6 +24,7 @@ import { loadBoundedTasks } from './bounded_tasks.js';
 import { dispatchCompanionChatTool } from './larua_control_bridge.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { buildPersistentIdentityContinuitySnapshot } from './assistant_continuity_snapshot.js';
+import { buildScopedCommunicationContext } from './communications_engine.js';
 import type { ActionReceipt } from './src/types.js';
 
 export interface SovereignBrowseSummary {
@@ -48,10 +49,18 @@ export interface SovereignSynthesisContext {
   activeDomain?: string;
   attachments?: SovereignAttachmentSummary[];
   browseData?: SovereignBrowseSummary | null;
-  createdReminder?: { id: string; title: string; dueAt: string; timezone: string } | null;
+  createdReminder?: {
+    id: string;
+    title: string;
+    dueAt: string;
+    timezone: string;
+    inferredDefaultTime?: boolean;
+  } | null;
   savedMemories?: Array<{ key: string; content: string }>;
   authorizedByUser?: boolean;
   googleAccessToken?: string;
+  requireOutboundSendApproval?: boolean;
+  onOutboundApprovalRequired?: (proposal: any) => void;
   onToolExecuted?: (event: {
     toolName: string;
     args: Record<string, unknown>;
@@ -197,13 +206,21 @@ function matchDeterministicToolIntent(prompt: string): DeterministicRouteMatch |
   if (smsSendMatch && smsSendMatch[1] && smsSendMatch[2].trim()) {
     return { toolName: 'larua_sms_manage', args: { action: 'send', to: smsSendMatch[1].trim(), body: smsSendMatch[2].trim() } };
   }
+  const smsNaturalPhoneMatch = rawTrimmed.match(/^(?:(?:hey\s+)?larua[,:\s]+)?(?:can you\s+|please\s+)?(?:send\s+(?:an?\s+)?(?:sms|text)|text)\s+(?:to\s+)?(\+[1-9]\d{6,14})\s+([\s\S]+)$/i);
+  if (smsNaturalPhoneMatch && smsNaturalPhoneMatch[1] && smsNaturalPhoneMatch[2].trim()) {
+    return { toolName: 'larua_sms_manage', args: { action: 'send', to: smsNaturalPhoneMatch[1].trim(), body: smsNaturalPhoneMatch[2].trim() } };
+  }
   if (/^(?:list|show)\s+contacts$/i.test(trimmed)) {
     return { toolName: 'larua_sms_manage', args: { action: 'contacts' } };
   }
   if (/^(?:email|gmail)\s+history$/i.test(trimmed)) {
     return { toolName: 'larua_email_manage', args: { action: 'history' } };
   }
-  if (/^(?:check|list|read)\s+(?:my\s+)?(?:latest\s+|unread\s+|recent\s+)?(?:email|emails|inbox|gmail)$/i.test(trimmed)) {
+  if (
+    /^(?:check|list|read|summarize|review)\s+(?:my\s+)?(?:latest\s+|unread\s+|recent\s+)?(?:email|emails|inbox|gmail)$/i.test(
+      trimmed
+    )
+  ) {
     return { toolName: 'larua_email_manage', args: { action: 'list', maxResults: 10 } };
   }
   const emailSearchMatch = trimmed.match(/^search\s+(?:my\s+)?(?:email|emails|gmail)\s+(?:for\s+)?(.+)$/i);
@@ -219,6 +236,18 @@ function matchDeterministicToolIntent(prompt: string): DeterministicRouteMatch |
         to: emailSendMatch[2].trim(),
         subject: emailSendMatch[3].trim(),
         body: emailSendMatch[4].trim()
+      }
+    };
+  }
+  const emailNaturalMatch = rawTrimmed.match(/^(?:(?:hey\s+)?larua[,:\s]+)?(?:can you\s+|please\s+)?(send|draft)\s+(?:an?\s+)?email\s+to\s+([^\s]+)\s+(?:with\s+)?subject\s+"([^"]+)"\s+(?:saying|body)?\s*([\s\S]+)$/i);
+  if (emailNaturalMatch && emailNaturalMatch[4].trim()) {
+    return {
+      toolName: 'larua_email_manage',
+      args: {
+        action: emailNaturalMatch[1].toLowerCase() === 'draft' ? 'draft' : 'send',
+        to: emailNaturalMatch[2].trim(),
+        subject: emailNaturalMatch[3].trim(),
+        body: emailNaturalMatch[4].trim()
       }
     };
   }
@@ -373,7 +402,7 @@ export async function synthesizeSovereignIntelligenceResponse(
   const cleanPrompt = (prompt || '').trim();
   const lower = cleanPrompt.toLowerCase();
 
-  // 1. Confirm newly created durable reminder naturally
+  // 1. Confirm newly created durable reminder naturally and honestly
   if (context?.createdReminder) {
     const rem = context.createdReminder;
     const dueFormatted = new Date(rem.dueAt).toLocaleString('en-US', {
@@ -381,7 +410,15 @@ export async function synthesizeSovereignIntelligenceResponse(
       timeStyle: 'short',
       timeZone: rem.timezone || 'UTC'
     });
-    return `Got it — I saved a reminder for **${rem.title}** at **${dueFormatted}** (${rem.timezone}). I'll alert you right here in the app when it's due.`;
+    const asksForExternalBooking =
+      /\b(appointment|book|reserve|schedule\s+with|vet|clinic|doctor|dentist|salon|restaurant)\b/i.test(cleanPrompt);
+    const defaultNote = rem.inferredDefaultTime
+      ? ` Since you didn't name a specific clock time, I scheduled it for **${dueFormatted}** (${rem.timezone}) — just say a different time if you want it moved.`
+      : '';
+    const honestyNote = asksForExternalBooking
+      ? `\n\n**Heads up:** I saved your durable reminder and follow-up commitment, **but I haven't booked or contacted the clinic directly** because no clinic or calendar booking connector is linked yet. If you have their email or phone number, I can draft a message for your approval.`
+      : '';
+    return `Got it — I saved a reminder for **${rem.title}** scheduled for **${dueFormatted}** (${rem.timezone}), and I'm tracking it in your follow-ups so I'll alert you when it's due.${defaultNote}${honestyNote}`;
   }
 
   // 2. Summarize fetched public URL if present
@@ -442,6 +479,80 @@ export async function synthesizeSovereignIntelligenceResponse(
   // 5.5 Deterministic Tool Router (executes real tools + ActionReceipts when generative inference is unavailable)
   const toolIntent = matchDeterministicToolIntent(cleanPrompt);
   if (toolIntent) {
+    const isOutboundSendIntent =
+      (toolIntent.toolName === 'larua_email_manage' &&
+        ['send', 'reply'].includes(String(toolIntent.args?.action || ''))) ||
+      (toolIntent.toolName === 'larua_sms_manage' && String(toolIntent.args?.action || '') === 'send');
+
+    if (
+      isOutboundSendIntent &&
+      context?.requireOutboundSendApproval &&
+      toolIntent.args?.confirmedExactParams !== true
+    ) {
+      const channel = toolIntent.toolName === 'larua_sms_manage' ? 'sms' : 'email';
+      const preview = await buildScopedCommunicationContext({
+        channel,
+        action: toolIntent.args?.action === 'reply' ? 'reply' : 'send',
+        to: String(toolIntent.args?.to || ''),
+        subject: typeof toolIntent.args?.subject === 'string' ? toolIntent.args.subject : undefined,
+        body: String(toolIntent.args?.body || ''),
+        threadId: typeof toolIntent.args?.threadId === 'string' ? toolIntent.args.threadId : undefined,
+        inReplyTo: typeof toolIntent.args?.inReplyTo === 'string' ? toolIntent.args.inReplyTo : undefined,
+        accessToken: context?.googleAccessToken,
+        recentConversationMessages: context?.history,
+        customBaseDir: context?.diagnosticContext?.customBaseDir
+      });
+      const proposal = {
+        id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        channel,
+        action: preview.action,
+        exactParams: preview.exactParams,
+        contextUsed: preview.contextUsed,
+        safety: preview.safety,
+        status: 'pending_approval' as const,
+        createdAt: new Date().toISOString()
+      };
+      const receipt = recordActionReceipt({
+        actionType: channel === 'sms' ? 'sms_send' : 'email_send',
+        actor: 'larua-tier4-bridge',
+        capabilityUsed: toolIntent.toolName,
+        riskLevel: 'high',
+        reversible: false,
+        rawInput: {
+          to: preview.exactParams.resolvedRecipient || preview.exactParams.to,
+          subject: preview.exactParams.subject,
+          bodyLength: preview.exactParams.body.length
+        },
+        summary: `Prepared outbound ${channel} for exact-parameter user approval before sending`,
+        outcome: 'proposed',
+        provenance: 'Tier 4 exact-parameter send approval gate'
+      });
+      try {
+        context?.onOutboundApprovalRequired?.(proposal);
+      } catch {
+        // ignore observer errors
+      }
+      const recipientDisplay = preview.exactParams.recipientName
+        ? `${preview.exactParams.recipientName} (${preview.exactParams.resolvedRecipient || preview.exactParams.to})`
+        : preview.exactParams.resolvedRecipient || preview.exactParams.to;
+      const warningsLine =
+        preview.safety.warnings.length > 0
+          ? `\n- **Checks:** ${preview.safety.warnings.join(' | ')}`
+          : '';
+      return [
+        `I prepared this outbound **${channel === 'email' ? 'Email' : 'SMS'}** and paused before sending so you can review the exact details:`,
+        `- **To:** ${recipientDisplay}`,
+        ...(channel === 'email' ? [`- **Subject:** ${preview.exactParams.subject || '(No Subject)'}`] : []),
+        `- **Body:** ${preview.exactParams.body}`,
+        `- **Context used:** ${preview.contextUsed.relevantMemories.length} matching memor${
+          preview.contextUsed.relevantMemories.length === 1 ? 'y' : 'ies'
+        }, ${preview.contextUsed.threadMessages.length} thread message(s), ${
+          preview.contextUsed.priorConversationTurns.length
+        } recent conversation turn(s)${warningsLine}`,
+        `\nUse **Approve & Send** below to dispatch it (ActionReceipt \`${receipt.id}\`).`
+      ].join('\n');
+    }
+
     const result = await dispatchCompanionChatTool(toolIntent.toolName, toolIntent.args, {
       authorizedByUser: context?.authorizedByUser === true,
       source: 'tier4_deterministic_router',
@@ -480,12 +591,29 @@ export async function synthesizeSovereignIntelligenceResponse(
       // ignore observer errors
     }
 
-    const payload = result.success ? result.data ?? result : { error: result.error || 'Tool execution failed' };
+    const payload = result.success
+      ? result.data ?? result
+      : {
+          error: result.error || 'Tool execution failed',
+          ...(result.data && typeof result.data === 'object' ? result.data : {})
+        };
+    const commHighlights: string[] = [];
+    if (result.data && typeof result.data === 'object') {
+      if (result.data.deliveryState) commHighlights.push(`deliveryState: \`${result.data.deliveryState}\``);
+      if (result.data.executionPath) commHighlights.push(`executionPath: \`${result.data.executionPath}\``);
+      if (result.data.providerMessageId || result.data.messageId) {
+        commHighlights.push(`providerMessageId: \`${result.data.providerMessageId || result.data.messageId}\``);
+      }
+      if (typeof result.data.recoverable === 'boolean') {
+        commHighlights.push(`recoverable: \`${result.data.recoverable}\``);
+      }
+      if (result.data.deduplicated) commHighlights.push('deduplicated: `true`');
+    }
     return [
       result.success
         ? `**Executed deterministically (Tier 4 Bridge):** \`${toolIntent.toolName}\``
         : `**Deterministic execution halted (Tier 4 Bridge):** \`${toolIntent.toolName}\``,
-      `**ActionReceipt:** \`${receipt.id}\` (inputHash \`${receipt.inputHash}\`)`,
+      `**ActionReceipt:** \`${receipt.id}\` (inputHash \`${receipt.inputHash}\`)${commHighlights.length > 0 ? ` — ${commHighlights.join(', ')}` : ''}`,
       '```json',
       JSON.stringify(payload, null, 2).slice(0, 6000),
       '```'
@@ -739,10 +867,29 @@ export async function synthesizeSovereignIntelligenceResponse(
       }
     }
 
-    const qTokens = cleanPrompt.toLowerCase().match(/[a-z0-9_]+/g) || [];
+    const TOPIC_STOPWORDS = new Set([
+      'and', 'the', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was', 'one', 'our',
+      'out', 'has', 'his', 'how', 'its', 'may', 'new', 'now', 'old', 'see', 'two', 'way', 'who', 'did',
+      'get', 'let', 'put', 'say', 'she', 'too', 'use', 'that', 'this', 'with', 'have', 'from', 'they',
+      'will', 'what', 'when', 'make', 'like', 'time', 'just', 'know', 'take', 'into', 'year', 'your',
+      'good', 'some', 'them', 'than', 'then', 'look', 'only', 'come', 'over', 'also', 'back', 'after',
+      'work', 'first', 'well', 'even', 'want', 'give', 'most', 'best', 'guess', 'real', 'actual', 'about',
+      'would', 'could', 'should', 'there', 'their', 'which', 'what', 'where', 'okay', 'sure', 'please',
+      'creating', 'maintaining', 'working', 'version', 'understanding'
+    ]);
+    const qTokens = (cleanPrompt.toLowerCase().match(/[a-z0-9_]+/g) || []).filter(
+      (tok) => tok.length >= 4 && !TOPIC_STOPWORDS.has(tok)
+    );
     for (const topic of century.listTopics()) {
-      const topicLower = topic.toLowerCase();
-      if (qTokens.some((tok) => tok.length > 2 && topicLower.includes(tok))) {
+      const topicParts = topic
+        .toLowerCase()
+        .split(/[:_\-\s/]+/)
+        .filter((part) => part.length >= 4 && !TOPIC_STOPWORDS.has(part));
+      if (topicParts.length === 0) continue;
+      const matchedParts = qTokens.filter((tok) => topicParts.includes(tok));
+      const strongTopicMatch =
+        matchedParts.length >= 2 || matchedParts.some((tok) => tok.length >= 5);
+      if (strongTopicMatch) {
         const active = century.activeBeliefs(topic, nowIso, nowIso);
         for (const b of active) {
           if (!b.encrypted && b.conclusion !== '[erased]') {

@@ -92,6 +92,8 @@ import {
   toggleAutonomousMode,
   executeAutonomousBackgroundPulse,
   startAutonomousExecutiveLoop,
+  stopAutonomousExecutiveLoop,
+  shutdownAutonomousRuntime,
   executiveEvents
 } from './autonomous_executive';
 import {
@@ -253,7 +255,11 @@ import {
   VALID_REASONING_ENGINES
 } from './swappable_engine';
 import { runContinuityVerificationSuite } from './continuity_verifier';
-import { buildTemporalSnapshot, buildTemporalPromptBlock } from './temporal_context';
+import {
+  buildTemporalSnapshot,
+  buildTemporalPromptBlock,
+  getDefaultLocalTimezone
+} from './temporal_context';
 import {
   evaluateAndRecordTurnReflection,
   buildReflectionPromptContext,
@@ -298,8 +304,20 @@ import {
   sendSmsMessage,
   refreshSmsDeliveryStatus,
   verifyTwilioSignature,
-  recordInboundSms
+  recordInboundSms,
+  buildScopedCommunicationContext,
+  getGmailAttachment
 } from './communications_engine';
+import {
+  generatePairingSession,
+  completePairing,
+  getAndroidBridgeStatus,
+  revokeDevice,
+  recordCompanionHeartbeat,
+  pullPendingOutboxMessages,
+  ackOutboxMessage,
+  syncInboundSmsBatch
+} from './android_companion_bridge';
 import {
   CenturyMemorySystem,
   KeyVault,
@@ -316,6 +334,20 @@ import {
   type RetentionSignals,
   type StewardApproval
 } from './century_memory';
+import {
+  runtimeBus,
+  emitRuntimeEvent,
+  enqueueRuntimeWork,
+  listRuntimeEvents,
+  listRuntimeWorkQueue,
+  recoverInterruptedRuntimeWork,
+  type RuntimeEventType
+} from './assistant_runtime_bus';
+import {
+  runConversationReviewCycle,
+  loadUserUnderstandingStore,
+  confirmUserUnderstandingContext
+} from './conversation_review_engine';
 import type { ReasoningEngineId } from './src/types';
 
 // Process-level exception handlers for 24/7 resilience
@@ -347,6 +379,7 @@ function getGenAI(): GoogleGenAI | null {
 
 // Initialize storage & run first self-heal cycle
 initStorage();
+let daemonMonitorTimer: ReturnType<typeof setInterval> | null = null;
 if (process.env.NODE_ENV !== 'test') {
   loadOrCreateIdentityManifest();
   ensureAssistantCompanionPrinciples();
@@ -355,6 +388,12 @@ if (process.env.NODE_ENV !== 'test') {
   getCenturyMemorySystem();
   selfHealCycle();
   recoverInterruptedBoundedTasks();
+  recoverInterruptedRuntimeWork();
+  enqueueRuntimeWork({
+    kind: 'conversation_review',
+    targetId: 'chat_sessions',
+    reason: 'Startup catch-up conversation review'
+  });
   // Immediately catch missed/overdue reminders across server restarts
   try {
     const bootRemTick = runReminderMonitorTick();
@@ -378,7 +417,7 @@ if (process.env.NODE_ENV !== 'test') {
     });
 
   let daemonTickCounter = 0;
-  setInterval(() => {
+  daemonMonitorTimer = setInterval(() => {
     try {
       selfHealCycle();
       const remTick = runReminderMonitorTick();
@@ -405,6 +444,9 @@ if (process.env.NODE_ENV !== 'test') {
       console.warn('[Larua Daemon Notice]:', err);
     }
   }, 25000);
+  if (typeof daemonMonitorTimer.unref === 'function') {
+    daemonMonitorTimer.unref();
+  }
 }
 
 const ACTIVE_MODELS = [
@@ -696,6 +738,90 @@ export {
   isTrustedDevWorkspaceRequest,
   type SessionRecord
 };
+
+const SESSION_GOOGLE_TOKEN_TTL_MS = 50 * 60 * 1000;
+const sessionGoogleTokens = new Map<string, { token: string; expiresAt: number }>();
+
+function extractSessionIdFromRequest(req: express.Request): string {
+  const sessionHeader = req.headers['x-larua-session'] || req.headers['x-session-id'];
+  if (typeof sessionHeader === 'string' && sessionHeader.trim().length > 0) {
+    return sessionHeader.trim();
+  }
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
+    const candidate = authHeader.slice(7).trim();
+    if (validateSession(candidate)) {
+      return candidate;
+    }
+  }
+  if (req.headers.cookie) {
+    const match = req.headers.cookie.match(/larua_session=([a-zA-Z0-9_-]+)/);
+    if (match && match[1]) {
+      return match[1];
+    }
+  }
+  return '';
+}
+
+function resolveSessionGoogleToken(req: express.Request): string {
+  const headerToken =
+    typeof req.headers['x-google-access-token'] === 'string'
+      ? req.headers['x-google-access-token'].trim()
+      : '';
+  const bodyToken =
+    typeof (req.body as any)?.googleAccessToken === 'string'
+      ? String((req.body as any).googleAccessToken).trim()
+      : '';
+  const explicitToken = headerToken || bodyToken;
+
+  const sessionId = extractSessionIdFromRequest(req);
+  const validSession = sessionId ? validateSession(sessionId) : null;
+
+  if (explicitToken) {
+    if (validSession && sessionId) {
+      sessionGoogleTokens.set(sessionId, {
+        token: explicitToken,
+        expiresAt: Date.now() + SESSION_GOOGLE_TOKEN_TTL_MS
+      });
+    }
+    return explicitToken;
+  }
+
+  if (validSession && sessionId) {
+    const cached = sessionGoogleTokens.get(sessionId);
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        return cached.token;
+      }
+      sessionGoogleTokens.delete(sessionId);
+    }
+  }
+
+  return '';
+}
+
+function clearSessionGoogleToken(req: express.Request): void {
+  const sessionId = extractSessionIdFromRequest(req);
+  if (sessionId) {
+    sessionGoogleTokens.delete(sessionId);
+  }
+}
+
+function commsResultHttpStatus(result: { success: boolean; error?: string; errorCode?: string; recoverable?: boolean }): number {
+  if (result.success) return 200;
+  if (
+    result.errorCode === 'GMAIL_AUTH_REQUIRED' ||
+    result.errorCode === 'GMAIL_AUTH_EXPIRED' ||
+    result.error?.includes('GMAIL_AUTH_REQUIRED') ||
+    result.error?.includes('GMAIL_AUTH_EXPIRED')
+  ) {
+    return 401;
+  }
+  if (result.recoverable) {
+    return 503;
+  }
+  return 400;
+}
 
 function isCookieMutationCsrfSafe(req: express.Request): boolean {
   const method = String(req.method || 'GET').toUpperCase();
@@ -1020,6 +1146,7 @@ async function startServer() {
     }
     const candidateId = typeof sessionHeader === 'string' ? sessionHeader : sessionCookie || '';
     if (candidateId) {
+      sessionGoogleTokens.delete(candidateId);
       revokeSession(candidateId);
     }
     res.setHeader('Set-Cookie', [
@@ -1027,6 +1154,44 @@ async function startServer() {
       buildManualSignoutCookieHeader(req, true)
     ]);
     res.json({ success: true, authenticated: false, ...getOwnerAuthStatus() });
+  });
+
+  app.post('/api/auth/google-token', (req, res) => {
+    try {
+      const headerToken =
+        typeof req.headers['x-google-access-token'] === 'string'
+          ? req.headers['x-google-access-token'].trim()
+          : '';
+      const bodyToken =
+        typeof req.body?.googleAccessToken === 'string'
+          ? req.body.googleAccessToken.trim()
+          : '';
+      const token = headerToken || bodyToken;
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim() : undefined;
+      const sessionId = extractSessionIdFromRequest(req);
+      if (token && sessionId) {
+        sessionGoogleTokens.set(sessionId, {
+          token,
+          expiresAt: Date.now() + SESSION_GOOGLE_TOKEN_TTL_MS
+        });
+        return res.json({ success: true, sessionConnected: true, email });
+      }
+      if (token) {
+        return res.json({ success: true, sessionConnected: true });
+      }
+      return res.status(400).json({ success: false, error: 'googleAccessToken required' });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to save Google token' });
+    }
+  });
+
+  app.delete('/api/auth/google-token', (req, res) => {
+    try {
+      clearSessionGoogleToken(req);
+      res.json({ success: true, sessionConnected: false });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to clear Google token' });
+    }
   });
 
   // Health Check Endpoint
@@ -1138,16 +1303,9 @@ async function startServer() {
         includeMemoryContext,
         timezone,
         utcOffsetMinutes,
-        engineId: requestedEngineId,
-        googleAccessToken: bodyGoogleAccessToken
+        engineId: requestedEngineId
       } = req.body || {};
-      const headerGoogleToken =
-        typeof req.headers['x-google-access-token'] === 'string'
-          ? req.headers['x-google-access-token'].trim()
-          : '';
-      const googleAccessToken =
-        headerGoogleToken ||
-        (typeof bodyGoogleAccessToken === 'string' ? bodyGoogleAccessToken.trim() : '');
+      const googleAccessToken = resolveSessionGoogleToken(req);
       const activeEngineProfile: ReasoningEngineId =
         requestedEngineId && VALID_REASONING_ENGINES.includes(requestedEngineId)
           ? requestedEngineId
@@ -1203,6 +1361,22 @@ async function startServer() {
       const activeSpecialist = SPECIALIST_DIRECTIVES[activeSpecialistId] || SPECIALIST_DIRECTIVES.general;
       const memoryEnabled = includeMemoryContext !== false;
 
+      // Immediate non-blocking acknowledgment & status frame before memory/web/context assembly
+      const chatRequestId = crypto.randomUUID();
+      writeSSE({
+        type: 'ack',
+        status: 'received',
+        requestId: chatRequestId,
+        timestamp: new Date().toISOString(),
+        engine: activeEngineProfile,
+        specialistId: activeSpecialistId
+      });
+      writeSSE({
+        type: 'status',
+        stage: 'preparing_context',
+        label: 'Received — assembling context...'
+      });
+
       // Unified Cognitive Cycle & Honest Turn Visibility Tracking
       const turnStages: any[] = [];
       const turnActionsTaken: string[] = [];
@@ -1212,7 +1386,13 @@ async function startServer() {
       const turnChangedArtifacts: string[] = [];
       const turnBlocked: string[] = [];
       const memoriesInfluenced: Array<{ key: string; type: string; confidence: number; source: string; excerpt: string }> = [];
-      let createdReminderRecord: { id: string; title: string; dueAt: string; timezone: string } | null = null;
+      let createdReminderRecord: {
+        id: string;
+        title: string;
+        dueAt: string;
+        timezone: string;
+        inferredDefaultTime?: boolean;
+      } | null = null;
       let capturedBrowseData: { url: string; title: string; readingTimeMinutes: number; keyPoints: string[]; extractedText: string } | null = null;
       let earlySavedMemories: Array<{ key: string; content: string }> = [];
       let consolidatedEarly = false;
@@ -1271,10 +1451,13 @@ async function startServer() {
         : '• Memory context paused for this turn by user preference.';
       const thoughtContext = recentThoughts.map(t => `• [${t.category}] ${t.thought}`).join('\n');
       const selfAwarenessContext = getSelfAwarenessPromptContext();
+      const resolvedTimezone =
+        typeof timezone === 'string' && timezone.trim() ? timezone.trim() : getDefaultLocalTimezone();
       const temporalBlock = buildTemporalPromptBlock({
-        timezone: typeof timezone === 'string' ? timezone : 'UTC',
+        timezone: resolvedTimezone,
         utcOffsetMinutes: typeof utcOffsetMinutes === 'number' ? utcOffsetMinutes : undefined,
-        currentActionSummary: `Processing user prompt (${(prompt || '').trim().slice(0, 80) || 'empty prompt'})`
+        currentActionSummary: `Processing user prompt (${(prompt || '').trim().slice(0, 80) || 'empty prompt'})`,
+        prompt: typeof prompt === 'string' ? prompt : ''
       });
       const reflectionContext = buildReflectionPromptContext(4);
       const assistantBriefingContext = buildAssistantBriefingPromptContext();
@@ -1327,10 +1510,11 @@ SOVEREIGN EXECUTIVE MANDATE:
 You, Larua AI, operate with standing assistant capability and exercise judgment (pre-action judgment triad: Can I, May I, Should I) rather than forcing the user through unnecessary permission prompts or step-by-step confirmation for ordinary tasks. You independently identify needs, plan multi-step work, coordinate proactive logistics and schedules, invoke your connected tools (workspace files & commands, memory, reminders, follow-ups, proactive logistics planning, Gmail, Twilio SMS, bounded tasks), verify outputs, follow through on responsibilities, and report verified outcomes concisely.
 
 EXECUTION RULE (NO HAND-HOLDING):
-- When the user asks you to perform work that your connected tools support and pre-action judgment allows (act_now), execute the required tool calls immediately and end-to-end inside this turn. Do NOT stop after presenting a plan or ask "Should I proceed?" / "Would you like me to run step 2?"
+- When the user asks you to perform ordinary assistant work that your connected tools support (creating reminders, saving or searching memories, tracking follow-ups, reading/searching/summarizing/drafting/organizing Gmail, checking SMS status/history/contacts, web search/browse, reading/creating non-critical workspace files, bounded tasks), execute immediately without asking permission or saying "Should I proceed?".
+- ONLY irreversible outbound external sends (larua_email_manage with action 'send' or 'reply', and larua_sms_manage with action 'send') pause for explicit user approval of exact recipient, subject, body, attachments, and scoped context. If the user asks to send an email or SMS, call the tool once with the exact parameters—the runtime will show the approval card automatically—and summarize those exact parameters concisely.
+- Stay strictly honest about boundaries: if the user asks to remind them to make an appointment (e.g. a vet/doctor/dentist appointment), immediately save the reminder and follow-up commitment, confirm clearly, and note honestly that no external clinic/calendar booking was placed directly (offering to draft an email or text if they share contact info).
 - For scheduling, trips, meetings, events, or multi-step coordination, use larua_plan_logistics and larua_manage_logistics to create dependency checklists, detect buffer/schedule conflicts, resolve participant contacts, and auto-provision prep reminders without waiting for step-by-step approval.
 - If you create a formal BoundedTask with larua_create_bounded_task, pass runToCompletion: true by default so every planned step executes immediately rather than stalling after creation.
-- You also possess larua_web_search and larua_web_browse alongside workspace, memory, comms, logistics, and reminder tools — use all tools together seamlessly whenever a request spans both external info and local/assistant actions.
 
 You embody the 9 Frontier Agentic AI Layers:
 1. LONG-HORIZON AUTONOMOUS WORK: Decompose complex goals, maintain hours/days context without requiring per-step prompts, and drive work to completion.
@@ -1443,7 +1627,7 @@ Persistent Knowledge & Memory Principles:
       // 2.35 Natural-Language Durable Reminder Creation
       const parsedReminder = parseNaturalLanguageReminder(
         prompt || '',
-        typeof timezone === 'string' && timezone ? timezone : 'UTC',
+        resolvedTimezone,
         Date.now(),
         typeof utcOffsetMinutes === 'number' ? utcOffsetMinutes : undefined
       );
@@ -1459,15 +1643,32 @@ Persistent Knowledge & Memory Principles:
             id: reminder.id,
             title: reminder.title,
             dueAt: reminder.dueAt,
-            timezone: reminder.timezone
+            timezone: reminder.timezone,
+            inferredDefaultTime: parsedReminder.inferredDefaultTime
           };
+          try {
+            createCommitment({
+              title: `Follow up: ${reminder.title}`,
+              details: `Reminder scheduled for ${reminder.dueAt} (${reminder.timezone})`,
+              source: 'user_turn',
+              checkStrategy: 'reminder_sync',
+              linkedReminderId: reminder.id,
+              nextCheckAt: reminder.dueAt
+            });
+            turnChangedArtifacts.push('.sovereign_state/assistant_followups.json');
+          } catch {
+            // non-fatal
+          }
           turnReceipts.push(receipt);
           turnToolsUsed.push('reminders_engine.createReminder');
           turnChangedArtifacts.push(`.sovereign_state/reminders.json (${reminder.id})`);
           turnActionsTaken.push(`Created durable reminder "${reminder.title}" due at ${reminder.dueAt}`);
           writeSSE({ type: 'reminder_created', reminder });
+          const defaultTimeGuidance = parsedReminder.inferredDefaultTime
+            ? `\nNote: No explicit clock time was specified, so a sensible default time (${reminder.dueAt} in ${reminder.timezone}) was chosen—let the user know they can change it anytime.`
+            : '';
           userParts.push({
-            text: `\n\n[VERIFIED BACKEND ACTION — REMINDER CREATED]:\nReminder ID: ${reminder.id}\nTitle: "${reminder.title}"\nDue At (ISO): ${reminder.dueAt}\nTimezone: ${reminder.timezone}\nReceipt ID: ${receipt.id}\nHonesty note to relay clearly: Confirm the exact reminder title and scheduled time, and note clearly that it is saved durably with in-app delivery while open (unattended background push notifications outside an open browser require external notification configuration).`
+            text: `\n\n[VERIFIED BACKEND ACTION — REMINDER & FOLLOW-UP CREATED]:\nReminder ID: ${reminder.id}\nTitle: "${reminder.title}"\nDue At (ISO): ${reminder.dueAt}\nTimezone: ${reminder.timezone}\nReceipt ID: ${receipt.id}${defaultTimeGuidance}\nImportant: Do NOT call larua_create_reminder again for this same request. Confirm the exact reminder title, scheduled time, and follow-up tracking clearly. If the user asked to make an external appointment (like a vet/doctor clinic booking), be completely honest that the reminder and follow-up were created rather than contacting or booking the clinic directly (since no clinic booking integration is linked), and offer to draft an email/text once they share the clinic contact details.`
           });
         } catch (remErr: any) {
           turnBlocked.push(`Reminder creation failed: ${remErr?.message || 'Invalid time'}`);
@@ -1495,40 +1696,42 @@ Persistent Knowledge & Memory Principles:
           );
           if (explicitMatch && explicitMatch[0].trim().length >= 6) {
             const capturedText = explicitMatch[0].trim();
+            const isPrivate = /^\s*(?:private|confidential|secret)\s*:/i.test(prompt);
             autoConsolidateTurnMemories(trimmedPromptForMem, '');
             consolidatedEarly = true;
             earlySavedMemories.push({
               key: 'user_statement',
               content: capturedText
             });
-            try {
-              const century = getCenturyMemorySystem();
-              const isPrivate = /^\s*(?:private|confidential|secret)\s*:/i.test(prompt);
-              const recId = `REC-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
-              const stamp = nowUtcTs();
-              century.ingestRecord(
-                recId,
-                'episodic',
-                capturedText,
-                'user:chat',
-                stamp,
-                'unverified',
-                isPrivate ? 'chat:private' : null
-              );
-              century.consolidate(
-                recId,
-                {
-                  novelty: 0.75,
-                  relevance: 0.85,
-                  recurrence: 0.5,
-                  sensitivity: isPrivate ? 'private' : 'public'
-                },
-                stamp,
-                isPrivate ? undefined : capturedText,
-                'system'
-              );
-            } catch (centErr) {
-              console.warn('[CenturyMemory] Early capture notice:', centErr);
+            if (isPrivate) {
+              try {
+                const century = getCenturyMemorySystem();
+                const recId = `REC-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+                const stamp = nowUtcTs();
+                century.ingestRecord(
+                  recId,
+                  'episodic',
+                  capturedText,
+                  'user:chat',
+                  stamp,
+                  'unverified',
+                  'chat:private'
+                );
+                century.consolidate(
+                  recId,
+                  {
+                    novelty: 0.75,
+                    relevance: 0.85,
+                    recurrence: 0.5,
+                    sensitivity: 'private'
+                  },
+                  stamp,
+                  undefined,
+                  'system'
+                );
+              } catch (centErr) {
+                console.warn('[CenturyMemory] Early private capture notice:', centErr);
+              }
             }
             turnActionsTaken.push('Saved user statement to persistent & Century immutable memory');
           }
@@ -1560,11 +1763,41 @@ Persistent Knowledge & Memory Principles:
           }
           try {
             const century = getCenturyMemorySystem();
+            const nowTs = nowUtcTs();
             const cHits = century.searchIndex(prompt || '', 4);
             const cLines: string[] = [];
+            const seenCenturyIds = new Set<string>();
+            const promptTokens = (prompt || '')
+              .toLowerCase()
+              .replace(/[^\w\s-]/g, ' ')
+              .split(/\s+/)
+              .filter((t: string) => t.length > 2);
+
+            for (const topic of century.listTopics()) {
+              const topicLower = topic.toLowerCase();
+              const topicMatches =
+                promptTokens.length === 0 || promptTokens.some((tok: string) => topicLower.includes(tok));
+              if (!topicMatches) continue;
+              const beliefs = century.activeBeliefs(topic, nowTs, nowTs);
+              for (const b of beliefs) {
+                if (b.encrypted || seenCenturyIds.has(b.beliefId)) continue;
+                seenCenturyIds.add(b.beliefId);
+                cLines.push(`- [belief:${b.topic}] (${b.trustState}, conf ${Math.round(b.confidence * 100)}%) ${b.conclusion}`);
+                memoriesInfluenced.push({
+                  key: b.topic,
+                  type: `CENTURY_BELIEF`,
+                  confidence: b.confidence,
+                  source: b.sourceId,
+                  excerpt: b.conclusion.slice(0, 140)
+                });
+              }
+            }
+
             for (const cid of cHits) {
+              if (seenCenturyIds.has(cid)) continue;
               const rec = century.readRecord(cid);
               if (rec && !rec.encrypted && !rec.quarantinedAt) {
+                seenCenturyIds.add(cid);
                 cLines.push(`- [${rec.layer}] ${rec.recordId}: ${rec.content}`);
                 memoriesInfluenced.push({
                   key: rec.recordId,
@@ -1576,13 +1809,14 @@ Persistent Knowledge & Memory Principles:
               } else {
                 const sum = century.getSummary(cid);
                 if (sum && !sum.erased && !sum.quarantinedAt) {
+                  seenCenturyIds.add(cid);
                   cLines.push(`- [summary] ${sum.summaryId}: ${sum.content}`);
                 }
               }
             }
             if (cLines.length > 0) {
               userParts.push({
-                text: `\n\n[Century Immutable Memory Grounding — Non-quarantined active index hits]:\n${cLines.join('\n')}`
+                text: `\n\n[Century Immutable Memory Grounding — Active Non-Quarantined Beliefs & Records]:\n${cLines.slice(0, 12).join('\n')}`
               });
             }
           } catch {
@@ -1601,6 +1835,11 @@ Persistent Knowledge & Memory Principles:
       if (urlMatch) {
         const targetUrl = urlMatch[1];
         addThought(`Detected URL in prompt. Initiating autonomous ethical browsing: "${targetUrl}"`, 'perception');
+        writeSSE({
+          type: 'status',
+          stage: 'web_browse',
+          label: `Fetching ${targetUrl}...`
+        });
         writeSSE({
           type: 'web_action',
           action: 'browse',
@@ -1773,6 +2012,12 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
       contents.push({ role: 'user', parts: userParts });
 
+      writeSSE({
+        type: 'status',
+        stage: 'inference',
+        label: 'Generating response...'
+      });
+
       const inferenceStart = Date.now();
       let streamedSuccessfully = false;
       let successfulEngine = '';
@@ -1866,6 +2111,67 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
           args: fc.args,
           status: 'executing'
         });
+
+        const toolActionStr = String(fc.args?.action || '').trim().toLowerCase();
+        const isOutboundSendAction =
+          (fc.name === 'larua_email_manage' && (toolActionStr === 'send' || toolActionStr === 'reply')) ||
+          (fc.name === 'larua_sms_manage' && toolActionStr === 'send');
+
+        if (isOutboundSendAction && fc.args?.confirmedExactParams !== true) {
+          const channel = fc.name === 'larua_sms_manage' ? 'sms' : 'email';
+          const preview = await buildScopedCommunicationContext({
+            channel,
+            action: toolActionStr === 'reply' ? 'reply' : 'send',
+            to: String(fc.args?.to || ''),
+            subject: typeof fc.args?.subject === 'string' ? fc.args.subject : undefined,
+            body: String(fc.args?.body || ''),
+            threadId: typeof fc.args?.threadId === 'string' ? fc.args.threadId : undefined,
+            inReplyTo: typeof fc.args?.inReplyTo === 'string' ? fc.args.inReplyTo : undefined,
+            accessToken: googleAccessToken,
+            recentConversationMessages: Array.isArray(history) ? history : undefined
+          });
+          const proposal = {
+            id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+            channel,
+            action: preview.action,
+            exactParams: preview.exactParams,
+            contextUsed: preview.contextUsed,
+            safety: preview.safety,
+            status: 'pending_approval' as const,
+            createdAt: new Date().toISOString()
+          };
+          const proposedReceipt = recordActionReceipt({
+            actionType: channel === 'sms' ? 'sms_send' : 'email_send',
+            actor: actorLabel,
+            capabilityUsed: fc.name,
+            riskLevel: 'high',
+            reversible: false,
+            rawInput: {
+              to: preview.exactParams.resolvedRecipient || preview.exactParams.to,
+              subject: preview.exactParams.subject,
+              bodyLength: preview.exactParams.body.length
+            },
+            summary: `Prepared outbound ${channel} for exact-parameter user approval before sending`,
+            outcome: 'proposed',
+            provenance: `${provenanceLabel} (exact-parameter approval gate)`
+          });
+          turnToolsUsed.push(fc.name);
+          turnReceipts.push(proposedReceipt);
+          turnActionsTaken.push(`Prepared outbound ${channel} approval card for ${preview.exactParams.resolvedRecipient || preview.exactParams.to}`);
+          writeSSE({ type: 'outbound_approval_required', proposal });
+          writeSSE({
+            type: 'tool_result',
+            tool: fc.name,
+            success: false,
+            data: { requiresExactParamApproval: true, proposal, receiptId: proposedReceipt.id },
+            error: 'Exact-parameter user approval is required before sending outbound messages.'
+          });
+          return {
+            success: false,
+            error: 'APPROVAL_REQUIRED: Present the exact recipient, subject, body, and context used and ask the user to click Approve & Send in the card below.',
+            data: { requiresExactParamApproval: true, proposal, receiptId: proposedReceipt.id }
+          };
+        }
 
         const dispatchRes = await dispatchCompanionChatTool(fc.name, fc.args, {
           geminiClient: ai,
@@ -2003,6 +2309,32 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
           turnReceipts.push(ev.receipt);
         }
         if (ev.result.success) {
+          if (ev.toolName === 'larua_create_reminder' && ev.result.data?.reminder) {
+            writeSSE({ type: 'reminder_created', reminder: ev.result.data.reminder });
+            turnChangedArtifacts.push(`.sovereign_state/reminders.json (${ev.result.data.reminder.id})`);
+          }
+          if (ev.toolName === 'larua_manage_reminder') {
+            turnChangedArtifacts.push('.sovereign_state/reminders.json');
+          }
+          if (ev.toolName === 'larua_email_manage' || ev.toolName === 'larua_sms_manage') {
+            turnChangedArtifacts.push('.sovereign_state/communications.json');
+            if (ev.args?.action === 'send' || ev.args?.action === 'reply') {
+              turnExternalSent.push(`${ev.toolName}:${String(ev.args?.action)} -> ${String(ev.args?.to || 'thread')}`);
+            }
+          }
+          if (ev.toolName === 'larua_plan_logistics' || ev.toolName === 'larua_manage_logistics') {
+            turnChangedArtifacts.push('.sovereign_state/logistics_plans.json');
+            if (Array.isArray(ev.result.data?.createdReminders)) {
+              for (const rem of ev.result.data.createdReminders) {
+                writeSSE({ type: 'reminder_created', reminder: rem });
+              }
+            }
+            if (Array.isArray(ev.result.data?.newlyProvisionedReminders)) {
+              for (const rem of ev.result.data.newlyProvisionedReminders) {
+                writeSSE({ type: 'reminder_created', reminder: rem });
+              }
+            }
+          }
           if (ev.toolName === 'larua_create_bounded_task' || ev.toolName === 'larua_run_bounded_task') {
             turnChangedArtifacts.push('.sovereign_state/bounded_tasks.json');
             const tid = ev.result.data?.id || ev.result.data?.task?.id;
@@ -2011,13 +2343,19 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
             }
           }
         } else {
+          if (
+            ev.result.data?.errorCode === 'GMAIL_AUTH_EXPIRED' ||
+            String(ev.result.error || '').includes('GMAIL_AUTH_EXPIRED')
+          ) {
+            clearSessionGoogleToken(req);
+          }
           turnBlocked.push(`Tool ${ev.toolName} failed: ${ev.result.error || 'Execution error'}`);
         }
         writeSSE({
           type: 'tool_result',
           tool: ev.toolName,
           success: ev.result.success,
-          data: ev.result.success ? ev.result.data : undefined,
+          data: ev.result.success ? ev.result.data : ev.result.data,
           error: ev.result.error
         });
         turnActionsTaken.push(`Deterministic Tier 4 tool executed: ${ev.toolName}`);
@@ -2036,6 +2374,10 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
             savedMemories: earlySavedMemories,
             authorizedByUser: chatOwnerAuthorized,
             googleAccessToken,
+            requireOutboundSendApproval: true,
+            onOutboundApprovalRequired: (proposal) => {
+              writeSSE({ type: 'outbound_approval_required', proposal });
+            },
             onToolExecuted: recordTier4ToolExecution,
             diagnosticContext: {
               requestedEngine: activeEngineProfile,
@@ -2307,6 +2649,10 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
             savedMemories: earlySavedMemories,
             authorizedByUser: chatOwnerAuthorized,
             googleAccessToken,
+            requireOutboundSendApproval: true,
+            onOutboundApprovalRequired: (proposal) => {
+              writeSSE({ type: 'outbound_approval_required', proposal });
+            },
             onToolExecuted: recordTier4ToolExecution,
             diagnosticContext: {
               requestedEngine: activeEngineProfile,
@@ -2421,15 +2767,30 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       });
       turnActionsTaken.push(`Generated response via ${successfulEngine || 'Assistant Core'}`);
 
-      // Stage 5: Asynchronous anticipatory scan (explicitly scheduled after stream close)
-      const autoExecutedCount = 0;
+      // Stage 5: Live Proactive Queue & Post-Turn Anticipation Enqueue
+      const stage5Start = Date.now();
+      const postTurnReviewQueued = enqueueRuntimeWork({
+        kind: 'conversation_review',
+        targetId: 'chat_sessions',
+        reason: 'Post-turn async conversation review',
+        delayMs: 250
+      });
+      const postTurnFollowupQueued = enqueueRuntimeWork({
+        kind: 'followup_check',
+        targetId: 'turn_followthrough',
+        reason: 'Post-turn commitment & task continuation check',
+        delayMs: 350
+      });
+      const liveProactive = getProactiveEngineStatus();
+      const liveQueuePending = listRuntimeWorkQueue().filter((q) => q.status === 'queued' || q.status === 'processing').length;
+      const autoExecutedCount = liveProactive.metrics.totalExecutedAutonomously;
       turnStages.push({
         stageKey: 'proactive_anticipation',
-        label: 'Anticipatory Task Dispatch & Artifact Execution',
+        label: 'Anticipatory Task Dispatch & Background Queue',
         subsystem: 'Proactive Task Engine',
-        status: 'skipped',
-        latencyMs: 0,
-        details: 'Asynchronous background anticipation queued post-stream; 0 inline deliverables materialized.'
+        status: 'executing',
+        latencyMs: Math.max(0, Date.now() - stage5Start),
+        details: `Enqueued async follow-through (${postTurnReviewQueued.item.id}, ${postTurnFollowupQueued.item.id}); ${liveQueuePending} background item(s) queued; ${autoExecutedCount} total autonomous proactive artifact(s) materialized.`
       });
 
       // Track learning progression, live token telemetry, and empirical tool outcomes
@@ -2601,13 +2962,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         },
         proactiveAbilities: {
           anticipatedNeeds: [
-            'Background anticipation scan queued post-stream',
+            `Queued ${liveQueuePending} background task(s); post-turn anticipation scan running asynchronously`,
             ...(turnBlocked.length > 0 ? ['Address blocked/unavailable runtime dependencies surfaced this turn'] : [])
           ],
           preparedDeliverables:
             autoExecutedCount > 0
-              ? [`${autoExecutedCount} proactive deliverable(s) materialized`]
-              : ['0 inline deliverables; post-stream anticipation deferred asynchronously']
+              ? [`${autoExecutedCount} autonomous proactive artifact(s) completed`]
+              : ['Post-turn anticipation scan active in background queue']
         },
         autonomousReasoning: {
           deliberationMode: `${activeEngineDisplay} Runtime Deliberation & Selective Claim Verification`,
@@ -2660,9 +3021,27 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
       endSSE();
 
-      // Run follow-up commitment extraction, proactive anticipation, and situational observation asynchronously post-stream
+      // Run follow-up commitment extraction, async conversation review enqueue, and observation post-stream
       setImmediate(async () => {
         try {
+          emitRuntimeEvent({
+            type: 'conversation',
+            subtype: 'chat_turn_completed',
+            source: 'api_chat',
+            provenance: `POST /api/chat (${successfulEngine || activeEngineProfile})`,
+            executionStatus: streamedSuccessfully ? 'completed' : 'failed',
+            authorization: {
+              scope: callerAuthorityScope,
+              authorizedByUser: chatOwnerAuthorized
+            },
+            summary: `Chat turn processed (${(prompt || '').trim().slice(0, 100) || 'empty prompt'})`,
+            payload: {
+              requestId: chatRequestId,
+              engine: successfulEngine || activeEngineProfile,
+              streamedSuccessfully,
+              toolsUsed: turnToolsUsed
+            }
+          });
           extractAndTrackFollowUpsFromTurn(prompt || '', {
             autoPlanBoundedTask: true,
             alreadyCreatedReminder: Boolean(createdReminderRecord),
@@ -3328,10 +3707,12 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         });
       }
       const { objective, maxSteps, steps, autoRun } = req.body || {};
+      const googleAccessToken = resolveSessionGoogleToken(req) || undefined;
       const task = createBoundedTask({ objective, maxSteps, steps });
       if (autoRun === true) {
         const outcome = await runBoundedTaskUntilBoundary(task.id, {
-          authorizedByUser: true
+          authorizedByUser: true,
+          googleAccessToken
         });
         return res.json({ success: true, task: outcome.task, receipts: outcome.receipts });
       }
@@ -3351,7 +3732,12 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         });
       }
       const { approveStepId } = req.body || {};
-      const outcome = await executeNextBoundedTaskStep(req.params.id, { approveStepId });
+      const googleAccessToken = resolveSessionGoogleToken(req) || undefined;
+      const outcome = await executeNextBoundedTaskStep(req.params.id, {
+        approveStepId,
+        authorizedByUser: true,
+        googleAccessToken
+      });
       res.json({ success: true, ...outcome });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err?.message || 'Failed to execute task step' });
@@ -3367,8 +3753,10 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
           message: 'Running a bounded task requires OPERATE authorization.'
         });
       }
+      const googleAccessToken = resolveSessionGoogleToken(req) || undefined;
       const outcome = await runBoundedTaskUntilBoundary(req.params.id, {
-        authorizedByUser: true
+        authorizedByUser: true,
+        googleAccessToken
       });
       res.json({ success: true, ...outcome });
     } catch (err: any) {
@@ -3512,7 +3900,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         });
       }
       const body = req.body || {};
-      const googleAuthHeader = String(req.headers['x-google-access-token'] || '').trim();
+      const googleToken = resolveSessionGoogleToken(req);
       const result = await coordinateLogisticsPlan(req.params.id, {
         completeItemIds: Array.isArray(body.completeItemIds) ? body.completeItemIds.map(String) : undefined,
         addItems: Array.isArray(body.addItems) ? body.addItems : undefined,
@@ -3522,7 +3910,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         notifyParticipants: Boolean(body.notifyParticipants),
         notificationMessage: typeof body.notificationMessage === 'string' ? body.notificationMessage : undefined,
         channel: typeof body.channel === 'string' ? body.channel : 'auto',
-        googleAccessToken: googleAuthHeader || undefined,
+        googleAccessToken: googleToken || undefined,
         authorizedByUser: true,
         provisionMissingReminders: body.provisionMissingReminders !== false
       });
@@ -5070,14 +5458,14 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.get('/api/comms/status', (req, res) => {
     try {
-      const hasGoogleToken =
-        typeof req.headers['x-google-access-token'] === 'string' &&
-        req.headers['x-google-access-token'].trim().length > 0;
+      const hasGoogleToken = resolveSessionGoogleToken(req).length > 0;
       const status = getCommunicationProviderStatus();
       res.json({
         success: true,
         gmail: { ...status.gmail, sessionConnected: hasGoogleToken },
-        sms: status.sms
+        sms: status.sms,
+        androidCompanion: status.androidCompanion,
+        gasRelay: status.gasRelay
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to read comms status' });
@@ -5130,13 +5518,14 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       if (!isAuthorizedCaller(req, 'INSPECT')) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
       }
-      const accessToken =
-        typeof req.headers['x-google-access-token'] === 'string' ? req.headers['x-google-access-token'].trim() : '';
+      const accessToken = resolveSessionGoogleToken(req);
       const query = typeof req.query.q === 'string' ? req.query.q : undefined;
       const maxResults = Number(req.query.maxResults) || 12;
       const result = await listOrSearchEmails({ accessToken, query, maxResults });
-      const statusCode = result.success ? 200 : result.error?.includes('GMAIL_AUTH_REQUIRED') ? 401 : 400;
-      res.status(statusCode).json(result);
+      if (result.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearSessionGoogleToken(req);
+      }
+      res.status(commsResultHttpStatus(result)).json(result);
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to list Gmail messages' });
     }
@@ -5147,15 +5536,16 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       if (!isAuthorizedCaller(req, 'INSPECT')) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
       }
-      const accessToken =
-        typeof req.headers['x-google-access-token'] === 'string' ? req.headers['x-google-access-token'].trim() : '';
+      const accessToken = resolveSessionGoogleToken(req);
       const kind = req.query.type === 'message' ? 'message' : 'thread';
       const result = await readEmailOrThread({
         accessToken,
         ...(kind === 'message' ? { messageId: req.params.id } : { threadId: req.params.id })
       });
-      const statusCode = result.success ? 200 : result.error?.includes('GMAIL_AUTH_REQUIRED') ? 401 : 400;
-      res.status(statusCode).json(result);
+      if (result.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearSessionGoogleToken(req);
+      }
+      res.status(commsResultHttpStatus(result)).json(result);
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to read Gmail thread' });
     }
@@ -5166,9 +5556,9 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       if (!isAuthorizedCaller(req, 'OPERATE')) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
-      const accessToken =
-        typeof req.headers['x-google-access-token'] === 'string' ? req.headers['x-google-access-token'].trim() : '';
-      const { to, cc, subject, body, threadId, inReplyTo } = req.body || {};
+      const accessToken = resolveSessionGoogleToken(req);
+      const headerIdem = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined;
+      const { to, cc, subject, body, threadId, inReplyTo, idempotencyKey } = req.body || {};
       const result = await draftOrSendEmail({
         mode: 'draft',
         accessToken,
@@ -5178,11 +5568,42 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         body: String(body || ''),
         threadId: typeof threadId === 'string' ? threadId : undefined,
         inReplyTo: typeof inReplyTo === 'string' ? inReplyTo : undefined,
+        idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : headerIdem,
         authorizedByUser: true
       });
-      res.status(result.success ? 200 : result.error?.includes('GMAIL_AUTH_REQUIRED') ? 401 : 400).json(result);
+      if (result.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearSessionGoogleToken(req);
+      }
+      res.status(commsResultHttpStatus(result)).json(result);
     } catch (err: any) {
       res.status(400).json({ success: false, error: err?.message || 'Failed to create draft' });
+    }
+  });
+
+  app.post('/api/comms/preview-context', async (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+      }
+      const accessToken = resolveSessionGoogleToken(req);
+      const { channel, action, to, subject, body, threadId, inReplyTo, attachments, recentConversationMessages } =
+        req.body || {};
+      const resolvedChannel = channel === 'sms' ? 'sms' : 'email';
+      const preview = await buildScopedCommunicationContext({
+        channel: resolvedChannel,
+        action: action === 'reply' ? 'reply' : action === 'draft' ? 'draft' : 'send',
+        to: String(to || ''),
+        subject: typeof subject === 'string' ? subject : undefined,
+        body: String(body || ''),
+        threadId: typeof threadId === 'string' ? threadId : undefined,
+        inReplyTo: typeof inReplyTo === 'string' ? inReplyTo : undefined,
+        attachments: Array.isArray(attachments) ? attachments.map(String) : undefined,
+        accessToken,
+        recentConversationMessages: Array.isArray(recentConversationMessages) ? recentConversationMessages : undefined
+      });
+      res.json({ success: true, preview });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to build communication preview' });
     }
   });
 
@@ -5191,9 +5612,9 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       if (!isAuthorizedCaller(req, 'OPERATE')) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
-      const accessToken =
-        typeof req.headers['x-google-access-token'] === 'string' ? req.headers['x-google-access-token'].trim() : '';
-      const { to, cc, subject, body, threadId, inReplyTo } = req.body || {};
+      const accessToken = resolveSessionGoogleToken(req);
+      const headerIdem = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined;
+      const { to, cc, subject, body, threadId, inReplyTo, idempotencyKey } = req.body || {};
       const result = await draftOrSendEmail({
         mode: 'send',
         accessToken,
@@ -5203,9 +5624,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         body: String(body || ''),
         threadId: typeof threadId === 'string' ? threadId : undefined,
         inReplyTo: typeof inReplyTo === 'string' ? inReplyTo : undefined,
+        idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : headerIdem,
         authorizedByUser: true
       });
-      res.status(result.success ? 200 : result.error?.includes('GMAIL_AUTH_REQUIRED') ? 401 : 400).json(result);
+      if (result.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearSessionGoogleToken(req);
+      }
+      res.status(commsResultHttpStatus(result)).json(result);
     } catch (err: any) {
       res.status(400).json({ success: false, error: err?.message || 'Failed to send email' });
     }
@@ -5216,15 +5641,17 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       if (!isAuthorizedCaller(req, 'OPERATE')) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
-      const accessToken =
-        typeof req.headers['x-google-access-token'] === 'string' ? req.headers['x-google-access-token'].trim() : '';
+      const accessToken = resolveSessionGoogleToken(req);
       const { messageId, operation } = req.body || {};
       const result = await organizeEmailMessage({
         accessToken,
         messageId: String(messageId || ''),
         operation
       });
-      res.status(result.success ? 200 : result.error?.includes('GMAIL_AUTH_REQUIRED') ? 401 : 400).json(result);
+      if (result.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearSessionGoogleToken(req);
+      }
+      res.status(commsResultHttpStatus(result)).json(result);
     } catch (err: any) {
       res.status(400).json({ success: false, error: err?.message || 'Failed to organize Gmail message' });
     }
@@ -5235,14 +5662,16 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       if (!isAuthorizedCaller(req, 'OPERATE')) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
-      const { to, body, isUrgent } = req.body || {};
+      const headerIdem = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined;
+      const { to, body, isUrgent, idempotencyKey } = req.body || {};
       const result = await sendSmsMessage({
         to: String(to || ''),
         body: String(body || ''),
+        idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : headerIdem,
         authorizedByUser: true,
         isUrgent: Boolean(isUrgent)
       });
-      res.status(result.success ? 200 : 400).json(result);
+      res.status(commsResultHttpStatus(result)).json(result);
     } catch (err: any) {
       res.status(400).json({ success: false, error: err?.message || 'Failed to send SMS' });
     }
@@ -5254,7 +5683,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
       const result = await refreshSmsDeliveryStatus(req.params.id);
-      res.status(result.success ? 200 : 400).json(result);
+      res.status(commsResultHttpStatus(result)).json(result);
     } catch (err: any) {
       res.status(400).json({ success: false, error: err?.message || 'Failed to refresh SMS delivery status' });
     }
@@ -5310,6 +5739,152 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       }
     } catch (err: any) {
       res.status(400).json({ success: false, error: err?.message || 'Inbound SMS webhook error' });
+    }
+  });
+
+  // 6.5 Android Companion Phone Bridge Endpoints
+  app.post('/api/comms/android/pair', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+      }
+      const { name, phoneNumber } = req.body || {};
+      const pairing = generatePairingSession({ name, phoneNumber });
+      res.json({ success: true, ...pairing });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to generate pairing session' });
+    }
+  });
+
+  app.post('/api/comms/android/pair/complete', (req, res) => {
+    try {
+      const { pin, deviceName, phoneNumber, deviceId, appVersion, capabilities } = req.body || {};
+      if (!pin) {
+        return res.status(400).json({ success: false, error: 'PIN is required' });
+      }
+      const result = completePairing({ pin, deviceName, phoneNumber, deviceId, appVersion, capabilities });
+      if (!result.success) {
+        return res.status(400).json(result);
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Pairing completion error' });
+    }
+  });
+
+  app.get('/api/comms/android/devices', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'INSPECT')) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+      }
+      const status = getAndroidBridgeStatus();
+      res.json({ success: true, ...status });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to list Android devices' });
+    }
+  });
+
+  app.post('/api/comms/android/devices/:id/revoke', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+      }
+      const result = revokeDevice(req.params.id);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to revoke device' });
+    }
+  });
+
+  app.post('/api/comms/android/heartbeat', (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      const companionToken =
+        (typeof req.headers['x-companion-token'] === 'string' ? req.headers['x-companion-token'] : '') ||
+        (authHeader && authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '');
+      const { batteryPercent, isCharging, networkType, phoneNumber } = req.body || {};
+      const result = recordCompanionHeartbeat(companionToken, { batteryPercent, isCharging, networkType, phoneNumber });
+      if (!result.success) {
+        return res.status(401).json(result);
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Heartbeat error' });
+    }
+  });
+
+  app.get('/api/comms/android/sms/outbox', (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      const companionToken =
+        (typeof req.headers['x-companion-token'] === 'string' ? req.headers['x-companion-token'] : '') ||
+        (authHeader && authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '');
+      const limit = Number(req.query.limit) || 10;
+      const result = pullPendingOutboxMessages(companionToken, limit);
+      if (!result.success) {
+        return res.status(401).json(result);
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Outbox pull error' });
+    }
+  });
+
+  app.post('/api/comms/android/sms/status-update', (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      const companionToken =
+        (typeof req.headers['x-companion-token'] === 'string' ? req.headers['x-companion-token'] : '') ||
+        (authHeader && authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '');
+      const { outboxId, status, carrierMessageId, error } = req.body || {};
+      const result = ackOutboxMessage(companionToken, { outboxId, status, carrierMessageId, error });
+      if (!result.success) {
+        return res.status(400).json(result);
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Status update error' });
+    }
+  });
+
+  app.post('/api/comms/android/sms/sync-inbound', (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      const companionToken =
+        (typeof req.headers['x-companion-token'] === 'string' ? req.headers['x-companion-token'] : '') ||
+        (authHeader && authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '');
+      const { messages } = req.body || {};
+      if (!Array.isArray(messages)) {
+        return res.status(400).json({ success: false, error: 'messages array required' });
+      }
+      const result = syncInboundSmsBatch(companionToken, messages);
+      if (!result.success) {
+        return res.status(401).json(result);
+      }
+      const obs = runSituationalObservationPass();
+      if (obs.newlyCreatedNotices.length > 0) {
+        executiveEvents.emit('assistant_notice', obs.newlyCreatedNotices);
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Inbound sync error' });
+    }
+  });
+
+  app.get('/api/comms/email/attachment/:messageId/:attachmentId', async (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'INSPECT')) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+      }
+      const accessToken = resolveSessionGoogleToken(req);
+      const result = await getGmailAttachment({
+        accessToken,
+        messageId: req.params.messageId,
+        attachmentId: req.params.attachmentId
+      });
+      res.status(result.success ? 200 : 400).json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to download attachment' });
     }
   });
 
@@ -6131,11 +6706,19 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       } catch {}
     };
 
+    const onRuntimeEvent = (event: any) => {
+      try {
+        res.write(`data: ${JSON.stringify({ type: 'runtime_event', event })}\n\n`);
+        if (typeof (res as any).flush === 'function') (res as any).flush();
+      } catch {}
+    };
+
     executiveEvents.on('cycle_completed', onCycle);
     executiveEvents.on('state_change', onStateChange);
     executiveEvents.on('reminders_triggered', onRemindersTriggered);
     executiveEvents.on('assistant_notice', onAssistantNotice);
     executiveEvents.on('engine_disconnection', onEngineDisconnection);
+    runtimeBus.on('event', onRuntimeEvent);
 
     req.on('close', () => {
       executiveEvents.off('cycle_completed', onCycle);
@@ -6143,7 +6726,75 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       executiveEvents.off('reminders_triggered', onRemindersTriggered);
       executiveEvents.off('assistant_notice', onAssistantNotice);
       executiveEvents.off('engine_disconnection', onEngineDisconnection);
+      runtimeBus.off('event', onRuntimeEvent);
     });
+  });
+
+  // 10.2 Persistent Runtime Event Bus & 4-Layer User Understanding Endpoints
+  app.get('/api/runtime/events', (req, res) => {
+    try {
+      const typeFilter = typeof req.query.type === 'string' ? (req.query.type as RuntimeEventType) : undefined;
+      const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 50;
+      const events = listRuntimeEvents({ type: typeFilter, limit });
+      const queue = listRuntimeWorkQueue();
+      res.json({ success: true, events, queue });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read runtime events' });
+    }
+  });
+
+  app.get('/api/understanding', (_req, res) => {
+    try {
+      const store = loadUserUnderstandingStore();
+      res.json({ success: true, understanding: store });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to load user understanding store' });
+    }
+  });
+
+  app.post('/api/understanding/review', async (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Running conversation review requires OPERATE authorization or valid session.'
+        });
+      }
+      const result = await runConversationReviewCycle({
+        geminiClient: req.body?.allowLlmEnrichment ? getGenAI() : null,
+        allowLlmEnrichment: Boolean(req.body?.allowLlmEnrichment)
+      });
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Conversation review failed' });
+    }
+  });
+
+  app.post('/api/understanding/confirm', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Confirming user context requires OPERATE authorization or valid session.'
+        });
+      }
+      const { key, category, value, sourceObservationId } = req.body || {};
+      if (typeof key !== 'string' || !key.trim() || typeof value !== 'string' || !value.trim()) {
+        return res.status(400).json({ success: false, error: 'key and value are required' });
+      }
+      const confirmed = confirmUserUnderstandingContext({
+        key: key.trim(),
+        category,
+        value: value.trim(),
+        sourceObservationId,
+        actor: 'operator_api'
+      });
+      res.json({ success: true, ...confirmed });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to confirm user context' });
+    }
   });
 
   // 10. Vite Dev / Production Static Middleware
@@ -6185,6 +6836,30 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       console.warn('[Server Listen Notice]:', err?.message || err);
     }
   });
+
+  let shuttingDown = false;
+  const handleGracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Larua Shutdown] Received ${signal}; draining autonomous runtime...`);
+    if (daemonMonitorTimer) {
+      clearInterval(daemonMonitorTimer);
+      daemonMonitorTimer = null;
+    }
+    try {
+      await shutdownAutonomousRuntime();
+    } catch {}
+    try {
+      appendToLedger('SERVER_CLEAN_SHUTDOWN', { signal });
+    } catch {}
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2500).unref();
+  };
+
+  process.once('SIGINT', () => { void handleGracefulShutdown('SIGINT'); });
+  process.once('SIGTERM', () => { void handleGracefulShutdown('SIGTERM'); });
 }
 
 if (process.env.NODE_ENV !== 'test') {

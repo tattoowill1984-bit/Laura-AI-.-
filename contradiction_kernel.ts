@@ -4,6 +4,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import crypto from 'node:crypto';
 import {
   ContradictionItem,
   ContradictionProtocol,
@@ -12,6 +13,14 @@ import {
   ContradictionSource,
   ContradictionBranch
 } from './src/types';
+import { withCenturyMemory, nowUtcTs } from './century_memory';
+import { recordActionReceipt } from './action_receipts';
+import {
+  correctMemory,
+  deleteOrArchiveMemory,
+  loadUnifiedMemoryStore,
+  searchMemories
+} from './larua_memory_engine';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const CONTRADICTIONS_PATH = path.join(STORAGE_PATH, 'contradictions.json');
@@ -209,6 +218,31 @@ export function persistContradictions(items: ContradictionItem[]): void {
  */
 export function recordContradiction(item: Omit<ContradictionItem, 'id' | 'timestamp'>): ContradictionItem {
   const all = loadContradictions();
+  const normA = (item.sourceA?.content || '').trim().toLowerCase();
+  const normB = (item.sourceB?.content || '').trim().toLowerCase();
+  const normTitle = (item.title || '').trim().toLowerCase();
+
+  const existingIdx = all.findIndex(
+    (c) =>
+      c.status !== 'resolved' &&
+      c.status !== 'deferred' &&
+      c.title.trim().toLowerCase() === normTitle &&
+      c.sourceA?.content?.trim().toLowerCase() === normA &&
+      c.sourceB?.content?.trim().toLowerCase() === normB
+  );
+
+  if (existingIdx !== -1) {
+    const updated: ContradictionItem = {
+      ...all[existingIdx],
+      ...item,
+      id: all[existingIdx].id,
+      timestamp: new Date().toISOString()
+    };
+    all[existingIdx] = updated;
+    persistContradictions(all);
+    return updated;
+  }
+
   const newItem: ContradictionItem = {
     id: 'ck_' + Math.random().toString(36).substring(2, 10),
     timestamp: new Date().toISOString(),
@@ -219,6 +253,155 @@ export function recordContradiction(item: Omit<ContradictionItem, 'id' | 'timest
   return newItem;
 }
 
+function extractContradictionMemoryKey(item: ContradictionItem): string | null {
+  const bracketMatch = item.sourceA.source.match(/\[([a-zA-Z0-9_-]{2,80})\]/);
+  if (bracketMatch?.[1]) return bracketMatch[1].trim().toLowerCase();
+  if (item.sourceA.type === 'memory') {
+    const matches = searchMemories({ query: item.sourceA.content, limit: 1 });
+    if (matches.length > 0 && matches[0].relevanceScore >= 60) {
+      return matches[0].item.key;
+    }
+  }
+  return null;
+}
+
+export function enforceDialecticalOutcome(
+  item: ContradictionItem,
+  opts?: { customBaseDir?: string; syncCentury?: boolean }
+): { enforced: boolean; summary: string; receiptId?: string; quarantinedIds: string[] } {
+  const shouldEnforce =
+    Boolean(opts?.customBaseDir) || Boolean(opts?.syncCentury) || process.env.NODE_ENV !== 'test';
+  if (!shouldEnforce || (item.protocol !== 'REJECT' && item.protocol !== 'REVISE')) {
+    return { enforced: false, summary: `Protocol ${item.protocol} recorded without quarantine mutation`, quarantinedIds: [] };
+  }
+
+  const stamp = nowUtcTs();
+  const matchedKey = extractContradictionMemoryKey(item);
+  const topic = (matchedKey || item.title.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64)) || `dialectic_${item.id}`;
+  const quarantinedIds: string[] = [];
+  let unifiedUpdated = false;
+
+  if (item.protocol === 'REJECT' && matchedKey) {
+    const existingMem =
+      searchMemories({ query: matchedKey, limit: 5 }).find(
+        (m) => m.item.key.toLowerCase() === matchedKey.toLowerCase()
+      )?.item ||
+      loadUnifiedMemoryStore().items.find(
+        (i) => i.status === 'active' && i.key.toLowerCase() === matchedKey.toLowerCase()
+      );
+    if (existingMem && (existingMem.type === 'INFERENCE' || existingMem.type === 'UNCERTAIN')) {
+      const arch = deleteOrArchiveMemory(
+        existingMem.key,
+        false,
+        `Dialectical REJECT: ${item.title}`,
+        'larua-contradiction-kernel',
+        opts
+      );
+      if (arch.success) unifiedUpdated = true;
+    }
+  } else if (item.protocol === 'REVISE' && matchedKey) {
+    const updatedContent = item.sourceB.content || item.resolution;
+    const corr = correctMemory(
+      matchedKey,
+      updatedContent,
+      `Dialectical REVISE (${item.id}): ${item.resolution}`,
+      'larua-contradiction-kernel',
+      opts
+    );
+    if (corr.success) unifiedUpdated = true;
+  }
+
+  withCenturyMemory(opts?.customBaseDir, (century) => {
+    const activeBelief = century.latestActiveBelief(topic);
+
+    if (item.protocol === 'REJECT') {
+      if (activeBelief && !activeBelief.quarantinedAt) {
+        try {
+          century.quarantineRecord(activeBelief.sourceId, stamp, `Dialectical REJECT: ${item.analysis}`, 'larua-contradiction-kernel');
+          quarantinedIds.push(activeBelief.sourceId);
+        } catch {
+          // source might be summary/external
+        }
+      }
+
+      const rejectRecordId = `CK-REJ-${item.id}-${crypto.randomBytes(2).toString('hex')}`;
+      century.ingestRecord(
+        rejectRecordId,
+        'semantic',
+        `FALSIFIED CLAIM (${topic}): ${item.sourceA.content}`,
+        `contradiction_kernel:${item.id}`,
+        stamp,
+        'contradicted',
+        null
+      );
+      century.quarantineRecord(
+        rejectRecordId,
+        stamp,
+        `Automatic dialectical quarantine (REJECT): ${item.resolution}`,
+        'larua-contradiction-kernel'
+      );
+      quarantinedIds.push(rejectRecordId);
+    } else if (item.protocol === 'REVISE') {
+      if (activeBelief && !activeBelief.quarantinedAt) {
+        try {
+          century.quarantineRecord(
+            activeBelief.sourceId,
+            stamp,
+            `Superseded by dialectical REVISE (${item.id})`,
+            'larua-contradiction-kernel'
+          );
+          quarantinedIds.push(activeBelief.sourceId);
+        } catch {
+          // ignore if summary/non-record
+        }
+      }
+
+      const revRecordId = `CK-REV-${item.id}-${crypto.randomBytes(2).toString('hex')}`;
+      const revisedClaim = item.sourceB.content || item.resolution;
+      century.ingestRecord(
+        revRecordId,
+        'semantic',
+        revisedClaim,
+        `contradiction_kernel:${item.id}`,
+        stamp,
+        'corroborated',
+        null
+      );
+      century.consolidate(
+        revRecordId,
+        { novelty: 0.7, relevance: 0.9, recurrence: 0.6, evidence: true, sensitivity: 'public' },
+        stamp,
+        revisedClaim,
+        'larua-contradiction-kernel'
+      );
+      century.upsertBelief(
+        topic,
+        revisedClaim,
+        revRecordId,
+        Math.max(0.75, Math.min(1, item.sourceB.confidence || 0.9)),
+        `Dialectical REVISE (${item.id}): ${item.resolution}`,
+        { txFrom: stamp, validFrom: stamp, trustState: 'corroborated' }
+      );
+    }
+  });
+
+  const summary = `Dialectical ${item.protocol} enforced on [${topic}]: ${quarantinedIds.length} record(s) quarantined${unifiedUpdated ? '; unified memory updated' : ''}`;
+  const receipt = recordActionReceipt({
+    actionType: 'judgment_eval',
+    actor: 'larua-contradiction-kernel',
+    capabilityUsed: `contradiction_kernel.${item.protocol}`,
+    riskLevel: 'low',
+    reversible: true,
+    rawInput: { contradictionId: item.id, protocol: item.protocol, topic, quarantinedIds },
+    summary,
+    outcome: 'executed',
+    changedTarget: '.sovereign_state/century_memory.db',
+    provenance: `Contradiction Kernel (${item.id})`
+  });
+
+  return { enforced: true, summary, receiptId: receipt.id, quarantinedIds };
+}
+
 /**
  * Resolve an existing contradiction using one of the five formal protocols
  */
@@ -226,7 +409,8 @@ export function resolveContradiction(
   id: string,
   protocol: ContradictionProtocol,
   customResolution?: string,
-  branches?: ContradictionBranch[]
+  branches?: ContradictionBranch[],
+  opts?: { customBaseDir?: string; syncCentury?: boolean }
 ): ContradictionItem | null {
   const all = loadContradictions();
   const index = all.findIndex(c => c.id === id);
@@ -241,7 +425,10 @@ export function resolveContradiction(
   if (branches) {
     item.branches = branches;
   }
-  item.appliedActionNotes = `Resolved via ${protocol} protocol at ${new Date().toISOString()}`;
+  const enforced = enforceDialecticalOutcome(item, opts);
+  item.appliedActionNotes = enforced.enforced
+    ? `${enforced.summary} [Receipt: ${enforced.receiptId}]`
+    : `Resolved via ${protocol} protocol at ${new Date().toISOString()}`;
 
   all[index] = item;
   persistContradictions(all);
@@ -267,6 +454,8 @@ export interface ContradictionDetectionInput {
   modelResponses?: { model: string; response: string }[];
   observation?: string;
   geminiClient?: any;
+  customBaseDir?: string;
+  syncCentury?: boolean;
 }
 
 export interface ContradictionDetectionResult {
@@ -285,7 +474,8 @@ export interface ContradictionDetectionResult {
 export async function detectAndAnalyzeContradictions(
   input: ContradictionDetectionInput
 ): Promise<ContradictionDetectionResult> {
-  const { prompt, evidence, memories, modelResponses, observation, geminiClient } = input;
+  const { prompt, evidence, memories, modelResponses, observation, geminiClient, customBaseDir, syncCentury } = input;
+  const enforcementOpts = { customBaseDir, syncCentury };
 
   // 1. Direct Model Dissonance Check (when multi-model responses diverge significantly)
   if (modelResponses && modelResponses.length >= 2) {
@@ -385,6 +575,11 @@ export async function detectAndAnalyzeContradictions(
             resolution: `Revised memory [${mem.key}] in accordance with direct user instruction.`,
             status: 'resolved'
           });
+          const enforced = enforceDialecticalOutcome(item, enforcementOpts);
+          if (enforced.enforced) {
+            item.appliedActionNotes = `${enforced.summary} [Receipt: ${enforced.receiptId}]`;
+            persistContradictions(loadContradictions().map((c) => (c.id === item.id ? item : c)));
+          }
 
           return {
             detected: true,
@@ -392,7 +587,9 @@ export async function detectAndAnalyzeContradictions(
             conflictSummary: `Conflict between stored memory "${mem.key}" and current prompt statement.`,
             protocol: 'REVISE',
             antiConsensusDirective: item.antiConsensusDirective,
-            recommendedAction: 'Apply REVISE protocol: supersede the outdated memory fact with the fresh directive.'
+            recommendedAction: enforced.enforced
+              ? enforced.summary
+              : 'Apply REVISE protocol: supersede the outdated memory fact with the fresh directive.'
           };
         }
       }
@@ -471,13 +668,21 @@ Respond ONLY with valid JSON in this exact structure:
               status: parsed.protocol === 'BRANCH' ? 'branched' : parsed.protocol === 'DEFER' ? 'deferred' : 'resolved'
             });
 
+            const enforced = enforceDialecticalOutcome(item, enforcementOpts);
+            if (enforced.enforced) {
+              item.appliedActionNotes = `${enforced.summary} [Receipt: ${enforced.receiptId}]`;
+              persistContradictions(loadContradictions().map((c) => (c.id === item.id ? item : c)));
+            }
+
             return {
               detected: true,
               item,
               conflictSummary: parsed.title,
               protocol: parsed.protocol,
               antiConsensusDirective: item.antiConsensusDirective,
-              recommendedAction: `Execute protocol: ${parsed.protocol}`
+              recommendedAction: enforced.enforced
+                ? enforced.summary
+                : `Execute protocol: ${parsed.protocol}`
             };
           }
         } catch {

@@ -305,7 +305,7 @@ export const UnifiedExecutiveView: React.FC<UnifiedExecutiveViewProps> = ({ onNa
             {
               key: 'metacognitive_scan',
               title: '1. Inward Metacognitive Scan',
-              subsystem: 'Simulated Self-Awareness',
+              subsystem: 'Metacognitive Self-Model',
               role: 'Monitors V8 heap utilization, event loop lag, and tracks learning proficiency trajectory.'
             },
             {

@@ -29,6 +29,8 @@ import {
 import { recordEmpiricalLearningOutcome } from './self_awareness_module.js';
 import { autonomousSearch } from './autonomous_web_engine.js';
 import { analyzeScheduleAndConflicts, buildLogisticsPromptContext } from './logistics_planner.js';
+import { emitRuntimeEvent } from './assistant_runtime_bus.js';
+import { buildUserUnderstandingPromptContext } from './conversation_review_engine.js';
 
 const DEFAULT_STATE_DIR = path.join(process.cwd(), '.sovereign_state');
 const FOLLOWUPS_FILENAME = 'assistant_followups.json';
@@ -405,11 +407,16 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
   const store = loadFollowUpStore(options.customBaseDir);
   const newlyCreatedNotices: AssistantNotice[] = [];
 
+  const hasScopedReminders =
+    Boolean(options.customBaseDir) &&
+    fs.existsSync(path.join(path.resolve(options.customBaseDir!), 'reminders.json'));
+  const reminderBaseDir = hasScopedReminders ? options.customBaseDir : undefined;
+
   // 1. Triggered & overdue reminders
-  const reminders = options.remindersOverride ?? listReminders();
+  const reminders = options.remindersOverride ?? listReminders(reminderBaseDir);
   const activeReminderKeys = new Set<string>();
   const activeOverdueKeys = new Set<string>();
-  const overdueReminders = options.remindersOverride ? [] : getOverdueReminders();
+  const overdueReminders = options.remindersOverride ? [] : getOverdueReminders(Date.now(), 5 * 60 * 1000, reminderBaseDir);
   for (const r of reminders) {
     if (r.status === 'triggered') {
       const key = `reminder:${r.id}`;
@@ -529,7 +536,10 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
   }
 
   // 2. LLM Connection health & active disconnections
-  const connState = loadLlmConnectionState(options.customBaseDir);
+  const hasScopedLlm =
+    Boolean(options.customBaseDir) &&
+    fs.existsSync(path.join(path.resolve(options.customBaseDir!), 'llm_connections.json'));
+  const connState = loadLlmConnectionState(hasScopedLlm ? options.customBaseDir : undefined);
   const activeHealthKeys = new Set<string>();
   const activeHealth = connState.health?.[connState.activeEngineId];
   if (activeHealth && (activeHealth.status === 'disconnected' || activeHealth.status === 'degraded')) {
@@ -549,7 +559,10 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
   resolveNoticesNotInSet(store, 'model_health', activeHealthKeys);
 
   // 3. Bounded tasks awaiting approval, failed, or newly completed
-  const boundedTasks = options.boundedTasksOverride ?? loadBoundedTasks();
+  const hasScopedTasks =
+    Boolean(options.customBaseDir) &&
+    fs.existsSync(path.join(path.resolve(options.customBaseDir!), 'bounded_tasks.json'));
+  const boundedTasks = options.boundedTasksOverride ?? loadBoundedTasks(hasScopedTasks ? options.customBaseDir : undefined);
   const activeApprovalKeys = new Set<string>();
   for (const bt of boundedTasks.slice(0, 15)) {
     if (bt.status === 'awaiting_approval') {
@@ -604,10 +617,13 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
     }
   }
 
-  // 5. Unresolved contradiction branches
+  // 5. Unresolved contradiction branches (ignore built-in seed demos so users aren't nagged by sample physics branches)
   const ck = getContradictionKernelStatus();
   const activeConflictKeys = new Set<string>();
-  const activeBranches = ck.metrics?.activeBranchesCount || 0;
+  const nonSeedBranched = (ck.recentContradictions || []).filter(
+    (c) => c.status === 'branched' && !c.id.startsWith('ck_seed_')
+  );
+  const activeBranches = nonSeedBranched.length;
   if (activeBranches > 0) {
     const key = `contradiction:active:${activeBranches}`;
     activeConflictKeys.add(key);
@@ -756,11 +772,40 @@ export interface FollowThroughCycleOptions {
   nowMs?: number;
   allowWebExplore?: boolean;
   skipBoundedTasks?: boolean;
+  retryCooldownMs?: number;
+}
+
+function isPausedTaskEligibleForAutoResume(
+  task: BoundedTask,
+  nowMs: number,
+  retryCooldownMsOverride?: number
+): boolean {
+  if (task.status !== 'paused') return false;
+  if (task.stopReason === 'Paused by user') return false;
+
+  const nextStep = task.steps.find((s) => s.status === 'pending');
+  if (!nextStep || nextStep.requiresApproval) return false;
+
+  // Crash recovery paused task -> immediately eligible to resume safely
+  if (task.stopReason && /recovered interrupted execution/i.test(task.stopReason)) {
+    return true;
+  }
+
+  // Recoverable external error paused task -> eligible after exponential backoff within retry budget
+  if (nextStep.recoverable && (nextStep.retryCount || 0) < 3) {
+    const updatedMs = Date.parse(task.updatedAt);
+    const defaultCooldown = 30_000 * Math.pow(2, Math.max(0, (nextStep.retryCount || 1) - 1));
+    const effectiveCooldown =
+      typeof retryCooldownMsOverride === 'number' ? retryCooldownMsOverride : defaultCooldown;
+    return Number.isNaN(updatedMs) || nowMs - updatedMs >= effectiveCooldown;
+  }
+
+  return false;
 }
 
 /**
  * Executes real autonomous follow-through work:
- * 1) Advances safe (`requiresApproval: false`) pending steps on active BoundedTasks.
+ * 1) Advances safe (`requiresApproval: false`) pending/running/eligible-paused steps on active BoundedTasks.
  * 2) Runs concrete follow-up checks on due open AssistantCommitments and notifies the user.
  */
 export async function executeFollowThroughCycle(options: FollowThroughCycleOptions = {}): Promise<{
@@ -774,20 +819,44 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
   const newlyCreatedNotices: AssistantNotice[] = [];
   let advancedTask: BoundedTask | undefined;
 
-  // A. Run active pending/running BoundedTask to completion/boundary automatically
+  // A. Run active pending/running/eligible-paused BoundedTask to completion or approval boundary
+  const hasScopedTasksForExec =
+    Boolean(options.customBaseDir) &&
+    fs.existsSync(path.join(path.resolve(options.customBaseDir!), 'bounded_tasks.json'));
+  const taskDirForExec = hasScopedTasksForExec ? options.customBaseDir : undefined;
+
   if (isAutonomousRunning && !options.skipBoundedTasks) {
-    const tasks = loadBoundedTasks();
+    const tasks = loadBoundedTasks(taskDirForExec);
     const eligible = tasks.find((t) => {
-      if (t.status !== 'pending' && t.status !== 'running') return false;
       if (t.stepsExecuted >= t.maxSteps) return false;
       const nextStep = t.steps.find((s) => s.status === 'pending');
-      return Boolean(nextStep && !nextStep.requiresApproval);
+      if (!nextStep || nextStep.requiresApproval) return false;
+      if (t.status === 'pending' || t.status === 'running') return true;
+      return isPausedTaskEligibleForAutoResume(t, nowMs, options.retryCooldownMs);
     });
 
     if (eligible) {
       try {
+        if (eligible.status === 'paused') {
+          const { controlBoundedTask } = await import('./bounded_tasks.js');
+          controlBoundedTask(eligible.id, 'resume', taskDirForExec);
+          emitRuntimeEvent(
+            {
+              type: 'recovery',
+              subtype: 'paused_task_auto_resumed',
+              source: 'assistant_followup_engine',
+              provenance: 'Follow-through clock',
+              executionStatus: 'recovered',
+              summary: `Auto-resumed paused bounded task "${eligible.objective.slice(0, 72)}"`,
+              payload: { taskId: eligible.id, previousStopReason: eligible.stopReason }
+            },
+            taskDirForExec
+          );
+        }
+        // Strictly pass authorizedByUser: false so autonomous follow-through NEVER bypasses requiresApproval steps!
         const runResult = await runBoundedTaskUntilBoundary(eligible.id, {
-          authorizedByUser: true
+          authorizedByUser: false,
+          customBaseDir: taskDirForExec
         });
         advancedTask = runResult.task;
         const lastReceipt = runResult.receipts[runResult.receipts.length - 1];
@@ -849,7 +918,7 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
     let receiptOutcome: 'executed' | 'blocked' = 'executed';
 
     if (c.checkStrategy === 'reminder_sync') {
-      const matchingReminders = listReminders().filter(
+      const matchingReminders = listReminders(options.customBaseDir).filter(
         (r) => r.id === c.linkedReminderId || r.title.toLowerCase().includes(c.title.toLowerCase().slice(0, 20))
       );
       if (matchingReminders.length > 0) {
@@ -961,8 +1030,8 @@ export function getAssistantBriefingSnapshot(customBaseDir?: string): AssistantB
     (c) => c.status === 'open' || c.status === 'in_progress' || c.status === 'needs_attention'
   );
   const completedCommitmentsCount = store.commitments.filter((c) => c.status === 'completed').length;
-  const triggeredRemindersCount = listReminders().filter((r) => r.status === 'triggered').length;
-  const pendingBoundedTasksCount = loadBoundedTasks().filter(
+  const triggeredRemindersCount = listReminders(customBaseDir).filter((r) => r.status === 'triggered').length;
+  const pendingBoundedTasksCount = loadBoundedTasks(customBaseDir).filter(
     (t) => t.status === 'pending' || t.status === 'running' || t.status === 'awaiting_approval'
   ).length;
 
@@ -986,18 +1055,19 @@ export function getAssistantBriefingSnapshot(customBaseDir?: string): AssistantB
 
 export function buildAssistantBriefingPromptContext(customBaseDir?: string): string {
   const briefing = getAssistantBriefingSnapshot(customBaseDir);
-  const reminders = listReminders();
+  const reminders = listReminders(customBaseDir);
   const soonReminders = reminders.filter((r) => r.status === 'pending').slice(0, 3);
   const triggeredReminders = reminders.filter((r) => r.status === 'triggered').slice(0, 3);
-  const activeTasks = loadBoundedTasks()
-    .filter((t) => t.status === 'pending' || t.status === 'running' || t.status === 'awaiting_approval')
-    .slice(0, 3);
+  const activeTasks = loadBoundedTasks(customBaseDir)
+    .filter((t) => t.status === 'pending' || t.status === 'running' || t.status === 'awaiting_approval' || t.status === 'paused')
+    .slice(0, 4);
   const conn = loadLlmConnectionState(customBaseDir);
   const activeHealth = conn.health?.[conn.activeEngineId];
   const workingWin = getWorkingWindow(customBaseDir);
   const recentEpisodes = listExperientialJournal(4, customBaseDir).filter(
     (e) => e.episodeType === 'conversation' || e.episodeType === 'tool_execution'
   );
+  const understandingBlock = buildUserUnderstandingPromptContext(customBaseDir);
 
   const lines: string[] = [
     '[LIVE ASSISTANT SITUATIONAL BRIEFING — Real Runtime State & Continuity]',
@@ -1048,6 +1118,10 @@ export function buildAssistantBriefingPromptContext(customBaseDir?: string): str
   }
 
   lines.push(buildLogisticsPromptContext(customBaseDir));
+
+  if (understandingBlock) {
+    lines.push(understandingBlock);
+  }
 
   lines.push(
     '- Assistant Initiative Rule: You have access to larua_plan_logistics, larua_manage_logistics, larua_manage_followup, larua_create_reminder, larua_manage_reminder, larua_email_manage, larua_sms_manage, larua_evaluate_judgment, larua_create_bounded_task, larua_run_bounded_task, larua_web_search, and larua_record_memory. Use sound judgment before external actions and never claim an unexecuted action.',

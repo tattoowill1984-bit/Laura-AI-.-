@@ -207,28 +207,44 @@ export function ProactiveTaskEngineView() {
               <h2 className="text-base font-bold text-white tracking-wide">
                 Proactive Task Execution Engine
               </h2>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono uppercase tracking-wider bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                Sovereign Executive: Full Autonomy
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-mono uppercase tracking-wider border ${
+                  status?.autonomousMode
+                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                    : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                }`}
+              >
+                {status?.autonomousMode ? 'Autonomous Mode: Active' : 'Autonomous Mode: Paused'}
               </span>
             </div>
             <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
-              Larua AI holds complete decision-making authority on how to assist you—autonomously identifying needs, setting structured goals, and initiating full-lifecycle actions (code generation, security auditing, edge-case test synthesis, and web research) without waiting for manual guidance.
+              Continuously scans workspace state, operational attention items, security hygiene, and schedule readiness to run low-risk proactive tasks and generate inspectable artifacts.
             </p>
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            {/* Autonomous Mode Display */}
-            <div className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-black/40 border border-white/10">
+            <button
+              type="button"
+              onClick={handleToggleAutonomous}
+              className={`flex items-center gap-2.5 px-3 py-2 rounded-xl border transition-colors cursor-pointer ${
+                status?.autonomousMode
+                  ? 'bg-emerald-950/40 border-emerald-500/30 hover:bg-emerald-950/60'
+                  : 'bg-black/40 border-white/10 hover:bg-white/5'
+              }`}
+              title="Toggle live server autonomous execution mode"
+            >
               <div className="text-right">
-                <div className="text-[11px] font-semibold text-purple-300">Executive Sovereignty</div>
-                <div className="text-[10px] text-emerald-400 font-mono">
-                  Autonomous Decision-Making Active
+                <div className="text-[11px] font-semibold text-purple-300">Autonomous Execution</div>
+                <div className={`text-[10px] font-mono ${status?.autonomousMode ? 'text-emerald-400' : 'text-amber-300'}`}>
+                  {status?.autonomousMode
+                    ? `Enabled (≥${Math.round((status.autoExecutionConfidenceThreshold ?? 0.75) * 100)}% conf)`
+                    : 'Paused (Manual Run)'}
                 </div>
               </div>
               <div className="w-8 h-8 rounded-lg bg-purple-500/20 border border-purple-500/30 flex items-center justify-center text-purple-300">
-                <Zap className="w-4 h-4 text-emerald-400 animate-pulse" />
+                <Zap className={`w-4 h-4 ${status?.autonomousMode ? 'text-emerald-400' : 'text-slate-400'}`} />
               </div>
-            </div>
+            </button>
           </div>
         </div>
 
@@ -377,6 +393,8 @@ export function ProactiveTaskEngineView() {
                           className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold border ${
                             isCompleted
                               ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                              : task.status === 'failed'
+                              ? 'bg-red-500/10 text-red-300 border-red-500/30'
                               : task.status === 'requires_confirmation'
                               ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
                               : 'bg-blue-500/10 text-blue-300 border-blue-500/30'

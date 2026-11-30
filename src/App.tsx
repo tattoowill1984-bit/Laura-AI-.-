@@ -9,7 +9,8 @@ import {
   ChatSession,
   ReminderItem,
   AssistantNotice,
-  AssistantCommitment
+  AssistantCommitment,
+  OutboundApprovalProposal
 } from './types';
 import { ChatMessage } from './components/ChatMessage';
 import { ChatInput } from './components/ChatInput';
@@ -19,7 +20,8 @@ import {
   initGoogleAuth,
   googleSignIn,
   googleSignOut,
-  getGoogleAuthHeaders
+  getGoogleAuthHeaders,
+  clearGoogleAccessToken
 } from './lib/googleWorkspaceAuth';
 import {
   RotateCcw,
@@ -86,6 +88,7 @@ export function sanitizeMessagesForStorage(msgs: Message[]): Message[] {
     citations: m.citations?.slice(0, 10),
     pinnedMemoryId: m.pinnedMemoryId,
     reminderCreated: m.reminderCreated,
+    pendingOutboundApprovals: m.pendingOutboundApprovals?.slice(0, 5),
     ...(m.attachments && m.attachments.length > 0
       ? {
           attachments: m.attachments.map((att) => ({
@@ -338,6 +341,16 @@ export default function App() {
       const { user, accessToken } = await googleSignIn();
       setGoogleUserEmail(user.email || null);
       setGoogleAccessToken(accessToken);
+      // Synchronize token to server session so it survives page reloads seamlessly
+      fetch('/api/auth/google-token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-google-access-token': accessToken,
+          ...(sessionData?.sessionId ? { 'x-larua-session': sessionData.sessionId } : {})
+        },
+        body: JSON.stringify({ googleAccessToken: accessToken, email: user.email })
+      }).catch(() => {});
     } catch (err) {
       console.warn('Google sign-in canceled or failed:', err);
     }
@@ -345,6 +358,10 @@ export default function App() {
 
   const handleGoogleSignOut = async () => {
     try {
+      fetch('/api/auth/google-token', {
+        method: 'DELETE',
+        headers: sessionData?.sessionId ? { 'x-larua-session': sessionData.sessionId } : {}
+      }).catch(() => {});
       await googleSignOut();
     } finally {
       setGoogleUserEmail(null);
@@ -914,6 +931,145 @@ export default function App() {
     }
   };
 
+  const patchProposalInSessions = (
+    messageId: string,
+    proposalId: string,
+    patch: Partial<OutboundApprovalProposal>
+  ) => {
+    setSessions((prev) =>
+      prev.map((s) => ({
+        ...s,
+        messages: s.messages.map((m) =>
+          m.id !== messageId
+            ? m
+            : {
+                ...m,
+                pendingOutboundApprovals: (m.pendingOutboundApprovals || []).map((p) =>
+                  p.id === proposalId ? { ...p, ...patch } : p
+                )
+              }
+        )
+      }))
+    );
+  };
+
+  const handleApproveOutboundSend = async (messageId: string, proposal: OutboundApprovalProposal) => {
+    const isEmail = proposal.channel === 'email';
+    const endpoint = isEmail ? '/api/comms/email/send' : '/api/comms/sms/send';
+    const recipient = proposal.exactParams.resolvedRecipient || proposal.exactParams.to;
+    const payload = isEmail
+      ? {
+          to: recipient,
+          subject: proposal.exactParams.subject || '(No Subject)',
+          body: proposal.exactParams.body,
+          threadId: proposal.exactParams.threadId,
+          inReplyTo: proposal.exactParams.inReplyTo,
+          idempotencyKey: proposal.id
+        }
+      : {
+          to: recipient,
+          body: proposal.exactParams.body,
+          idempotencyKey: proposal.id
+        };
+    const buildHeaders = () =>
+      isEmail
+        ? getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' }))
+        : getLaruaAuthHeaders({ 'Content-Type': 'application/json' });
+
+    try {
+      let res = await fetch(endpoint, {
+        method: 'POST',
+        headers: buildHeaders(),
+        body: JSON.stringify(payload)
+      });
+      let data = await res.json().catch(() => ({}));
+      if ((res.status === 401 || res.status === 403) && data?.errorCode !== 'GMAIL_AUTH_EXPIRED' && data?.errorCode !== 'GMAIL_AUTH_REQUIRED') {
+        if (await tryAutoReconnectSession()) {
+          res = await fetch(endpoint, {
+            method: 'POST',
+            headers: buildHeaders(),
+            body: JSON.stringify(payload)
+          });
+          data = await res.json().catch(() => ({}));
+        }
+      }
+      if (data?.errorCode === 'GMAIL_AUTH_EXPIRED' || (isEmail && res.status === 401)) {
+        clearGoogleAccessToken();
+        setGoogleAccessToken(null);
+      }
+      if (!res.ok || !data?.success) {
+        if (res.status === 403 && data?.error === 'FORBIDDEN') {
+          setAuthError('Owner sign-in is required to approve outbound sends.');
+          setShowAuthModal(true);
+        }
+        patchProposalInSessions(messageId, proposal.id, {
+          resultMessage: data?.error || data?.message || `Dispatch failed (${res.status})`
+        });
+        return;
+      }
+      patchProposalInSessions(messageId, proposal.id, {
+        status: 'approved_sent',
+        providerMessageId: data.providerMessageId,
+        receiptId: data.receiptId,
+        resultMessage: isEmail
+          ? `Email sent via ${data.executionPath || 'direct_gmail_api'} (${data.deliveryState || 'provider_accepted'}).`
+          : `SMS ${data.deliveryState || data.status || 'queued'} via ${data.executionPath || 'direct_twilio_api'}.`
+      });
+      refreshBriefing();
+    } catch (err: any) {
+      patchProposalInSessions(messageId, proposal.id, {
+        resultMessage: err?.message || 'Network error while dispatching message'
+      });
+    }
+  };
+
+  const handleSaveOutboundDraft = async (messageId: string, proposal: OutboundApprovalProposal) => {
+    if (proposal.channel !== 'email') return;
+    const recipient = proposal.exactParams.resolvedRecipient || proposal.exactParams.to;
+    try {
+      const res = await fetch('/api/comms/email/draft', {
+        method: 'POST',
+        headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
+        body: JSON.stringify({
+          to: recipient,
+          subject: proposal.exactParams.subject || '(No Subject)',
+          body: proposal.exactParams.body,
+          threadId: proposal.exactParams.threadId,
+          inReplyTo: proposal.exactParams.inReplyTo,
+          idempotencyKey: `draft_${proposal.id}`
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data?.errorCode === 'GMAIL_AUTH_EXPIRED' || res.status === 401) {
+        clearGoogleAccessToken();
+        setGoogleAccessToken(null);
+      }
+      if (!res.ok || !data?.success) {
+        patchProposalInSessions(messageId, proposal.id, {
+          resultMessage: data?.error || `Failed to save draft (${res.status})`
+        });
+        return;
+      }
+      patchProposalInSessions(messageId, proposal.id, {
+        status: 'saved_draft',
+        providerMessageId: data.providerMessageId,
+        receiptId: data.receiptId,
+        resultMessage: `Saved Gmail draft (${data.executionPath || 'direct_gmail_api'}).`
+      });
+    } catch (err: any) {
+      patchProposalInSessions(messageId, proposal.id, {
+        resultMessage: err?.message || 'Failed to save Gmail draft'
+      });
+    }
+  };
+
+  const handleCancelOutboundSend = (messageId: string, proposalId: string) => {
+    patchProposalInSessions(messageId, proposalId, {
+      status: 'cancelled',
+      resultMessage: 'Cancelled before sending.'
+    });
+  };
+
   const handleSendMessage = async (
     content: string,
     attachments?: { mimeType: string; data: string; name?: string }[]
@@ -1017,12 +1173,28 @@ export default function App() {
         try {
           const data = JSON.parse(dataStr);
 
-          if (data.type === 'text') {
+          if (data.type === 'ack') {
+            updateTargetMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === botMessageId
+                  ? { ...msg, pendingStatus: 'Received — assembling context...', engine: data.engine || msg.engine }
+                  : msg
+              )
+            );
+          } else if (data.type === 'status') {
+            updateTargetMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === botMessageId && !msg.content
+                  ? { ...msg, pendingStatus: data.label || 'Working...' }
+                  : msg
+              )
+            );
+          } else if (data.type === 'text') {
             fullBotResponse += data.text || '';
             updateTargetMessages((prev) =>
               prev.map((msg) =>
                 msg.id === botMessageId
-                  ? { ...msg, content: fullBotResponse, citations: accumulatedCitations }
+                  ? { ...msg, content: fullBotResponse, pendingStatus: undefined, citations: accumulatedCitations }
                   : msg
               )
             );
@@ -1044,11 +1216,28 @@ export default function App() {
               )
             );
             refreshReminders();
+          } else if (data.type === 'outbound_approval_required' && data.proposal) {
+            updateTargetMessages((prev) =>
+              prev.map((msg) => {
+                if (msg.id !== botMessageId) return msg;
+                const existing = msg.pendingOutboundApprovals || [];
+                if (existing.some((p) => p.id === data.proposal.id)) return msg;
+                return {
+                  ...msg,
+                  pendingOutboundApprovals: [...existing, data.proposal as OutboundApprovalProposal]
+                };
+              })
+            );
+          } else if (data.type === 'tool_result') {
+            const errStr = typeof data.error === 'string' ? data.error : '';
+            if (errStr.includes('GMAIL_AUTH_EXPIRED') || data.data?.errorCode === 'GMAIL_AUTH_EXPIRED') {
+              clearGoogleAccessToken();
+            }
           } else if (data.type === 'error') {
             updateTargetMessages((prev) =>
               prev.map((msg) =>
                 msg.id === botMessageId
-                  ? { ...msg, content: `Error: ${data.error || 'Server error'}`, isError: true }
+                  ? { ...msg, content: `Error: ${data.error || 'Server error'}`, pendingStatus: undefined, isError: true }
                   : msg
               )
             );
@@ -1219,6 +1408,19 @@ export default function App() {
                   <Mail className="w-3.5 h-3.5 text-slate-400" />
                   <span>Email &amp; SMS {googleAccessToken ? '(Gmail Connected)' : ''}</span>
                 </button>
+                {!googleAccessToken && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMenu(false);
+                      handleGoogleSignIn();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-indigo-200 hover:bg-indigo-500/15 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Mail className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>Connect Gmail Account</span>
+                  </button>
+                )}
                 <div className="my-1 border-t border-white/8" />
                 {authStatus.authenticated ? (
                   <button
@@ -1532,6 +1734,9 @@ export default function App() {
                     key={message.id}
                     message={message}
                     onPinToMemory={handlePinMessageToMemory}
+                    onApproveOutboundSend={handleApproveOutboundSend}
+                    onSaveOutboundDraft={handleSaveOutboundDraft}
+                    onCancelOutboundSend={handleCancelOutboundSend}
                   />
                 ))}
                 <div ref={messagesEndRef} className="h-2" />

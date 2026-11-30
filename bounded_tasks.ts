@@ -7,18 +7,27 @@ import { dispatchCompanionChatTool } from './larua_control_bridge.js';
 import { autonomousSearch } from './autonomous_web_engine.js';
 import { updateWorkingMemory } from './persistent_knowledge_base.js';
 import { recordEmpiricalLearningOutcome } from './self_awareness_module.js';
+import { emitRuntimeEvent, enqueueRuntimeWork } from './assistant_runtime_bus.js';
 
 const STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
-const TASKS_FILE = path.join(STATE_DIR, 'bounded_tasks.json');
 
-function ensureStateDir(): void {
-  if (!fs.existsSync(STATE_DIR)) {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
+function resolveStatePaths(customBaseDir?: string): { baseDir: string; tasksFile: string } {
+  const baseDir = customBaseDir ? path.resolve(customBaseDir) : STATE_DIR;
+  return {
+    baseDir,
+    tasksFile: path.join(baseDir, 'bounded_tasks.json')
+  };
+}
+
+function ensureStateDir(customBaseDir?: string): void {
+  const { baseDir } = resolveStatePaths(customBaseDir);
+  if (!fs.existsSync(baseDir)) {
+    fs.mkdirSync(baseDir, { recursive: true });
   }
 }
 
-function safeWriteJsonSync(filePath: string, data: unknown): void {
-  ensureStateDir();
+function safeWriteJsonSync(filePath: string, data: unknown, customBaseDir?: string): void {
+  ensureStateDir(customBaseDir);
   const tempPath = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
   fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
   fs.renameSync(tempPath, filePath);
@@ -27,13 +36,14 @@ function safeWriteJsonSync(filePath: string, data: unknown): void {
 // In-process atomic claim lock to prevent duplicate concurrent execution of the same task step
 const activeStepClaims = new Set<string>();
 
-export function loadBoundedTasks(): BoundedTask[] {
-  ensureStateDir();
-  if (!fs.existsSync(TASKS_FILE)) {
+export function loadBoundedTasks(customBaseDir?: string): BoundedTask[] {
+  ensureStateDir(customBaseDir);
+  const { tasksFile } = resolveStatePaths(customBaseDir);
+  if (!fs.existsSync(tasksFile)) {
     return [];
   }
   try {
-    const raw = fs.readFileSync(TASKS_FILE, 'utf8');
+    const raw = fs.readFileSync(tasksFile, 'utf8');
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -41,16 +51,18 @@ export function loadBoundedTasks(): BoundedTask[] {
   }
 }
 
-function saveBoundedTasks(tasks: BoundedTask[]): void {
-  safeWriteJsonSync(TASKS_FILE, tasks.slice(0, 150));
+function saveBoundedTasks(tasks: BoundedTask[], customBaseDir?: string): void {
+  const { tasksFile } = resolveStatePaths(customBaseDir);
+  safeWriteJsonSync(tasksFile, tasks.slice(0, 150), customBaseDir);
 }
 
 /**
  * Recovers any steps left in 'running' state after an unexpected process interruption.
  */
-export function recoverInterruptedBoundedTasks(): number {
-  const tasks = loadBoundedTasks();
+export function recoverInterruptedBoundedTasks(customBaseDir?: string): number {
+  const tasks = loadBoundedTasks(customBaseDir);
   let recoveredCount = 0;
+  const recoveredTaskIds: string[] = [];
   for (const task of tasks) {
     let taskModified = false;
     for (const step of task.steps) {
@@ -67,10 +79,33 @@ export function recoverInterruptedBoundedTasks(): number {
       task.status = 'paused';
       task.stopReason = 'Recovered interrupted execution — ready to resume safely';
       task.updatedAt = new Date().toISOString();
+      recoveredTaskIds.push(task.id);
     }
   }
   if (recoveredCount > 0) {
-    saveBoundedTasks(tasks);
+    saveBoundedTasks(tasks, customBaseDir);
+    emitRuntimeEvent(
+      {
+        type: 'recovery',
+        subtype: 'bounded_task_recovery',
+        source: 'bounded_tasks',
+        provenance: 'Process startup interruption recovery',
+        executionStatus: 'recovered',
+        summary: `Recovered ${recoveredCount} interrupted task step(s) across ${recoveredTaskIds.length} task(s)`,
+        payload: { recoveredCount, recoveredTaskIds }
+      },
+      customBaseDir
+    );
+    for (const tid of recoveredTaskIds) {
+      enqueueRuntimeWork(
+        {
+          kind: 'task_resume',
+          targetId: tid,
+          reason: 'Resume interrupted bounded task safely after restart recovery'
+        },
+        customBaseDir
+      );
+    }
   }
   return recoveredCount;
 }
@@ -230,6 +265,47 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
     });
   }
 
+  // Optional Step: Explicit outbound email or SMS specified in objective
+  const explicitEmailMatch = cleanGoal.match(
+    /\b(send|draft)\s+(?:an?\s+)?email\s+to\s+([^\s,;]+)\s+subject\s+([^:]+)\s*:\s*([\s\S]+?)(?:\s+(?:and\s+then|then)\s+(?:record|save|log)\b[\s\S]*)?$/i
+  );
+  if (explicitEmailMatch && steps.length < maxSteps) {
+    const action = explicitEmailMatch[1].toLowerCase() === 'draft' ? 'draft' : 'send';
+    steps.push({
+      id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
+      index: steps.length + 1,
+      title: `${action === 'draft' ? 'Draft' : 'Send'} email to ${explicitEmailMatch[2].trim()}`,
+      toolName: 'larua_email_manage',
+      toolArgs: {
+        action,
+        to: explicitEmailMatch[2].trim(),
+        subject: explicitEmailMatch[3].trim(),
+        body: explicitEmailMatch[4].trim()
+      },
+      requiresApproval: !isAutoApprovedTool('larua_email_manage'),
+      status: 'pending'
+    });
+  } else {
+    const explicitSmsMatch = cleanGoal.match(
+      /\b(?:send\s+(?:an?\s+)?(?:sms|text)|text)\s+(?:to\s+)?([^\s:]+)\s*:\s*([\s\S]+?)(?:\s+(?:and\s+then|then)\s+(?:record|save|log)\b[\s\S]*)?$/i
+    );
+    if (explicitSmsMatch && steps.length < maxSteps) {
+      steps.push({
+        id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
+        index: steps.length + 1,
+        title: `Send SMS to ${explicitSmsMatch[1].trim()}`,
+        toolName: 'larua_sms_manage',
+        toolArgs: {
+          action: 'send',
+          to: explicitSmsMatch[1].trim(),
+          body: explicitSmsMatch[2].trim()
+        },
+        requiresApproval: !isAutoApprovedTool('larua_sms_manage'),
+        status: 'pending'
+      });
+    }
+  }
+
   // Optional Step: Independent second-opinion check when requested
   if (/second opinion|review|critique|validate decision/i.test(lower) && steps.length < maxSteps) {
     steps.push({
@@ -253,7 +329,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
       toolArgs: {
         type: 'PROJECT_DECISION',
         key: `task_${crypto.createHash('sha256').update(cleanGoal).digest('hex').slice(0, 8)}`,
-        content: `Completed bounded research/inspection plan for: ${cleanGoal.slice(0, 180)}`,
+        content: `Completed bounded task execution for: ${cleanGoal.slice(0, 180)}`,
         confidence: 0.9
       },
       requiresApproval: !isAutoApprovedTool('larua_record_memory'),
@@ -268,6 +344,7 @@ export function createBoundedTask(input: {
   objective: string;
   maxSteps?: number;
   steps?: Array<{ title: string; toolName: string; toolArgs?: Record<string, any>; requiresApproval?: boolean }>;
+  customBaseDir?: string;
 }): BoundedTask {
   const objective = String(input.objective || '').trim();
   if (!objective) {
@@ -304,10 +381,10 @@ export function createBoundedTask(input: {
     updatedAt: now
   };
 
-  const tasks = loadBoundedTasks();
-  saveBoundedTasks([task, ...tasks]);
+  const tasks = loadBoundedTasks(input.customBaseDir);
+  saveBoundedTasks([task, ...tasks], input.customBaseDir);
 
-  recordActionReceipt({
+  const createReceipt = recordActionReceipt({
     actionType: 'tool_exec',
     actor: 'larua-task-planner',
     capabilityUsed: 'bounded_tasks.createBoundedTask',
@@ -320,6 +397,20 @@ export function createBoundedTask(input: {
     provenance: 'Bounded task planner'
   });
 
+  emitRuntimeEvent(
+    {
+      type: 'task_lifecycle',
+      subtype: 'task_created',
+      source: 'bounded_tasks',
+      provenance: 'Bounded task planner',
+      executionStatus: 'pending',
+      summary: `Created bounded task "${objective.slice(0, 80)}" (${plannedSteps.length} step(s))`,
+      receiptId: createReceipt.id,
+      payload: { taskId: task.id, maxSteps, stepCount: plannedSteps.length }
+    },
+    input.customBaseDir
+  );
+
   return task;
 }
 
@@ -328,14 +419,20 @@ export function createBoundedTask(input: {
  */
 export async function executeNextBoundedTaskStep(
   taskId: string,
-  options: { approveStepId?: string; workerId?: string; authorizedByUser?: boolean } = {}
+  options: {
+    approveStepId?: string;
+    workerId?: string;
+    authorizedByUser?: boolean;
+    googleAccessToken?: string;
+    customBaseDir?: string;
+  } = {}
 ): Promise<{
   task: BoundedTask;
   executedStep?: BoundedTaskStep;
   receipt?: ActionReceipt;
   haltedReason?: string;
 }> {
-  const tasks = loadBoundedTasks();
+  const tasks = loadBoundedTasks(options.customBaseDir);
   const idx = tasks.findIndex((t) => t.id === taskId);
   if (idx === -1) {
     throw new Error('Bounded task not found');
@@ -352,7 +449,7 @@ export async function executeNextBoundedTaskStep(
     task.status = 'completed';
     task.stopReason = `Step budget reached (${task.stepsExecuted}/${task.maxSteps})`;
     task.updatedAt = new Date().toISOString();
-    saveBoundedTasks(tasks);
+    saveBoundedTasks(tasks, options.customBaseDir);
     return { task, haltedReason: task.stopReason };
   }
 
@@ -361,7 +458,7 @@ export async function executeNextBoundedTaskStep(
     task.status = 'completed';
     task.stopReason = 'All planned steps completed';
     task.updatedAt = new Date().toISOString();
-    saveBoundedTasks(tasks);
+    saveBoundedTasks(tasks, options.customBaseDir);
     return { task, haltedReason: task.stopReason };
   }
 
@@ -370,11 +467,24 @@ export async function executeNextBoundedTaskStep(
     task.status = 'awaiting_approval';
     task.stopReason = `Approval required before running step ${nextStep.index}: ${nextStep.title}`;
     task.updatedAt = new Date().toISOString();
-    saveBoundedTasks(tasks);
+    saveBoundedTasks(tasks, options.customBaseDir);
+    emitRuntimeEvent(
+      {
+        type: 'task_lifecycle',
+        subtype: 'task_awaiting_approval',
+        source: 'bounded_tasks',
+        provenance: `Bounded task ${task.id}`,
+        executionStatus: 'blocked',
+        authorization: { scope: 'OPERATE', authorizedByUser: false, approvalRequired: true },
+        summary: task.stopReason,
+        payload: { taskId: task.id, stepId: nextStep.id, toolName: nextStep.toolName }
+      },
+      options.customBaseDir
+    );
     return { task, haltedReason: task.stopReason };
   }
 
-  const claimKey = `${task.id}:${nextStep.id}`;
+  const claimKey = `${options.customBaseDir || STATE_DIR}:${task.id}:${nextStep.id}`;
   if (activeStepClaims.has(claimKey) || nextStep.status === 'running') {
     throw new Error(`Step ${nextStep.index} is already claimed by an active worker`);
   }
@@ -388,11 +498,13 @@ export async function executeNextBoundedTaskStep(
     task.status = 'running';
     task.stopReason = undefined;
     task.updatedAt = new Date().toISOString();
-    saveBoundedTasks(tasks);
+    saveBoundedTasks(tasks, options.customBaseDir);
 
     let stepSuccess = false;
     let stepResultSummary = '';
     let stepError: string | undefined;
+    let stepErrorCode: string | undefined;
+    let stepRecoverable: boolean | undefined;
 
     if (nextStep.toolName === 'web_search') {
       try {
@@ -403,49 +515,88 @@ export async function executeNextBoundedTaskStep(
         nextStep.output = searchItems;
         if (!stepSuccess && searchRes.error) {
           stepError = searchRes.error;
+          stepRecoverable = true;
         }
       } catch (err: any) {
         stepSuccess = false;
         stepError = err?.message || 'Web search failed';
+        stepRecoverable = true;
       }
     } else {
-      const dispatch = await dispatchCompanionChatTool(nextStep.toolName, nextStep.toolArgs || {}, {
+      const effectiveArgs: Record<string, any> = { ...(nextStep.toolArgs || {}) };
+      const isOutboundCommStep =
+        (nextStep.toolName === 'larua_email_manage' &&
+          ['send', 'reply', 'draft'].includes(String(effectiveArgs.action || ''))) ||
+        (nextStep.toolName === 'larua_sms_manage' && String(effectiveArgs.action || '') === 'send');
+      if (isOutboundCommStep && !effectiveArgs.idempotencyKey) {
+        effectiveArgs.idempotencyKey = `bt_${task.id}_${nextStep.id}`;
+      }
+
+      const dispatch = await dispatchCompanionChatTool(nextStep.toolName, effectiveArgs, {
         authorizedByUser: options.authorizedByUser,
-        source: nextStep.claimedBy
+        source: nextStep.claimedBy,
+        googleAccessToken: options.googleAccessToken,
+        customRoot:
+          options.customBaseDir && path.basename(path.resolve(options.customBaseDir)) === '.sovereign_state'
+            ? path.dirname(path.resolve(options.customBaseDir))
+            : undefined
       });
       stepSuccess = dispatch.success;
-      if (dispatch.success) {
+      if (dispatch.data !== undefined) {
         nextStep.output = dispatch.data;
+      }
+      if (dispatch.success) {
         stepResultSummary =
           typeof dispatch.data === 'string'
             ? dispatch.data.slice(0, 200)
             : JSON.stringify(dispatch.data ?? {}).slice(0, 200);
       } else {
         stepError = dispatch.error || 'Tool execution failed';
+        stepErrorCode =
+          typeof dispatch.data?.errorCode === 'string' ? dispatch.data.errorCode : undefined;
+        if (typeof dispatch.data?.recoverable === 'boolean') {
+          stepRecoverable = dispatch.data.recoverable;
+        }
       }
     }
 
     const receipt = recordActionReceipt({
-      actionType: nextStep.toolName === 'web_search' ? 'web_search' : 'tool_exec',
+      actionType:
+        nextStep.toolName === 'web_search'
+          ? 'web_search'
+          : nextStep.toolName === 'larua_email_manage' &&
+            ['send', 'reply'].includes(String(nextStep.toolArgs?.action || ''))
+          ? 'email_send'
+          : nextStep.toolName === 'larua_sms_manage' && String(nextStep.toolArgs?.action || '') === 'send'
+          ? 'sms_send'
+          : 'tool_exec',
       actor: nextStep.claimedBy,
       capabilityUsed: nextStep.toolName,
-      riskLevel: nextStep.toolName.includes('write') ? 'medium' : 'low',
+      riskLevel:
+        nextStep.toolName.includes('write') ||
+        nextStep.toolName === 'larua_email_manage' ||
+        nextStep.toolName === 'larua_sms_manage'
+          ? 'medium'
+          : 'low',
       reversible: true,
       rawInput: nextStep.toolArgs,
       summary: stepSuccess
         ? `Task step ${nextStep.index}: ${nextStep.title} -> ${stepResultSummary}`
-        : `Task step ${nextStep.index} failed: ${stepError}`,
+        : `Task step ${nextStep.index} ${stepRecoverable ? 'paused (recoverable)' : 'failed'}: ${stepError}`,
       outcome: stepSuccess ? 'executed' : 'failed',
       reasonIfBlocked: stepError,
       provenance: `Bounded task ${task.id}`
     });
 
-    nextStep.completedAt = new Date().toISOString();
     nextStep.receiptId = receipt.id;
     task.receiptIds.push(receipt.id);
 
     if (stepSuccess) {
+      nextStep.completedAt = new Date().toISOString();
       nextStep.status = 'completed';
+      nextStep.error = undefined;
+      nextStep.errorCode = undefined;
+      nextStep.recoverable = undefined;
       task.stepsExecuted += 1;
       const morePending = task.steps.some((s) => s.status === 'pending' || s.status === 'awaiting_approval');
       if (!morePending) {
@@ -457,48 +608,103 @@ export async function executeNextBoundedTaskStep(
       } else {
         task.status = 'pending';
       }
+    } else if (stepRecoverable) {
+      nextStep.status = 'pending';
+      nextStep.claimedBy = undefined;
+      nextStep.claimedAt = undefined;
+      nextStep.error = stepError;
+      nextStep.errorCode = stepErrorCode;
+      nextStep.recoverable = true;
+      nextStep.retryCount = (nextStep.retryCount || 0) + 1;
+      nextStep.notes = 'Paused on recoverable external service failure; ready to resume safely.';
+      task.status = 'paused';
+      task.stopReason = `Paused at step ${nextStep.index} (recoverable): ${stepError}`;
     } else {
+      nextStep.completedAt = new Date().toISOString();
       nextStep.status = 'failed';
       nextStep.error = stepError;
+      nextStep.errorCode = stepErrorCode;
+      nextStep.recoverable = false;
       task.status = 'failed';
       task.stopReason = `Stopped at step ${nextStep.index} due to tool failure: ${stepError}`;
     }
 
     task.updatedAt = new Date().toISOString();
-    saveBoundedTasks(tasks);
+    saveBoundedTasks(tasks, options.customBaseDir);
 
-    try {
-      updateWorkingMemory({
-        activeGoal: task.objective,
-        subtasks: task.steps.map((s) => ({
-          id: s.id,
-          title: `${s.index}. ${s.title}`,
-          status:
-            s.status === 'completed'
-              ? 'completed'
-              : s.status === 'running'
-              ? 'in_progress'
-              : s.status === 'failed'
-              ? 'blocked'
-              : 'pending'
-        })),
-        scratchpadNotes: [
-          `Task ${task.id} status=${task.status}, stepsExecuted=${task.stepsExecuted}/${task.maxSteps}`,
-          stepSuccess
-            ? `Step ${nextStep.index} [${nextStep.toolName}] ok: ${stepResultSummary.slice(0, 120)}`
-            : `Step ${nextStep.index} [${nextStep.toolName}] failed: ${stepError || 'error'}`
-        ]
-      });
-      recordEmpiricalLearningOutcome({
-        domain: 'bounded_task_execution',
-        category: 'systems_concurrency',
-        success: stepSuccess,
-        verificationPassed: stepSuccess,
-        summary: stepSuccess ? stepResultSummary : (stepError || nextStep.title),
-        toolName: nextStep.toolName
-      });
-    } catch {
-      // keep task completion resilient even if telemetry write fails
+    if (stepSuccess) {
+      emitRuntimeEvent(
+        {
+          type: 'task_lifecycle',
+          subtype: task.status === 'completed' ? 'task_completed' : 'step_completed',
+          source: 'bounded_tasks',
+          provenance: `Bounded task ${task.id}`,
+          executionStatus: 'completed',
+          authorization: { scope: 'OPERATE', authorizedByUser: Boolean(options.authorizedByUser) },
+          summary: `Task ${task.id} step ${nextStep.index} [${nextStep.toolName}] succeeded (${task.stepsExecuted}/${task.maxSteps})`,
+          receiptId: receipt.id,
+          payload: { taskId: task.id, stepId: nextStep.id, taskStatus: task.status }
+        },
+        options.customBaseDir
+      );
+    } else {
+      emitRuntimeEvent(
+        {
+          type: 'execution_failure',
+          subtype: stepRecoverable ? 'step_paused_recoverable' : 'step_failed',
+          source: 'bounded_tasks',
+          provenance: `Bounded task ${task.id}`,
+          executionStatus: 'failed',
+          summary: `Task ${task.id} step ${nextStep.index} [${nextStep.toolName}] ${
+            stepRecoverable ? 'paused (recoverable)' : 'failed'
+          }: ${stepError || 'error'}`,
+          receiptId: receipt.id,
+          payload: {
+            taskId: task.id,
+            stepId: nextStep.id,
+            recoverable: Boolean(stepRecoverable),
+            retryCount: nextStep.retryCount || 0,
+            errorCode: stepErrorCode
+          }
+        },
+        options.customBaseDir
+      );
+    }
+
+    if (!options.customBaseDir) {
+      try {
+        updateWorkingMemory({
+          activeGoal: task.objective,
+          subtasks: task.steps.map((s) => ({
+            id: s.id,
+            title: `${s.index}. ${s.title}`,
+            status:
+              s.status === 'completed'
+                ? 'completed'
+                : s.status === 'running'
+                ? 'in_progress'
+                : s.status === 'failed'
+                ? 'blocked'
+                : 'pending'
+          })),
+          scratchpadNotes: [
+            `Task ${task.id} status=${task.status}, stepsExecuted=${task.stepsExecuted}/${task.maxSteps}`,
+            stepSuccess
+              ? `Step ${nextStep.index} [${nextStep.toolName}] ok: ${stepResultSummary.slice(0, 120)}`
+              : `Step ${nextStep.index} [${nextStep.toolName}] ${stepRecoverable ? 'paused' : 'failed'}: ${stepError || 'error'}`
+          ]
+        });
+        recordEmpiricalLearningOutcome({
+          domain: 'bounded_task_execution',
+          category: 'systems_concurrency',
+          success: stepSuccess,
+          verificationPassed: stepSuccess,
+          summary: stepSuccess ? stepResultSummary : (stepError || nextStep.title),
+          toolName: nextStep.toolName
+        });
+      } catch {
+        // keep task completion resilient even if telemetry write fails
+      }
     }
 
     return { task, executedStep: nextStep, receipt };
@@ -509,18 +715,20 @@ export async function executeNextBoundedTaskStep(
 
 export async function runBoundedTaskUntilBoundary(
   taskId: string,
-  options: { authorizedByUser?: boolean } = {}
+  options: { authorizedByUser?: boolean; googleAccessToken?: string; customBaseDir?: string } = {}
 ): Promise<{
   task: BoundedTask;
   receipts: ActionReceipt[];
 }> {
   const receipts: ActionReceipt[] = [];
-  let latest = loadBoundedTasks().find((t) => t.id === taskId);
+  let latest = loadBoundedTasks(options.customBaseDir).find((t) => t.id === taskId);
   if (!latest) throw new Error('Bounded task not found');
 
   for (let i = 0; i < latest.maxSteps; i++) {
     const res = await executeNextBoundedTaskStep(taskId, {
-      authorizedByUser: options.authorizedByUser
+      authorizedByUser: options.authorizedByUser,
+      googleAccessToken: options.googleAccessToken,
+      customBaseDir: options.customBaseDir
     });
     if (res.receipt) receipts.push(res.receipt);
     latest = res.task;
@@ -539,9 +747,10 @@ export async function runBoundedTaskUntilBoundary(
 
 export function controlBoundedTask(
   taskId: string,
-  action: 'pause' | 'resume' | 'stop'
+  action: 'pause' | 'resume' | 'stop',
+  customBaseDir?: string
 ): BoundedTask | null {
-  const tasks = loadBoundedTasks();
+  const tasks = loadBoundedTasks(customBaseDir);
   const task = tasks.find((t) => t.id === taskId);
   if (!task) return null;
 
@@ -556,14 +765,14 @@ export function controlBoundedTask(
     task.stopReason = 'Stopped by user';
   }
   task.updatedAt = new Date().toISOString();
-  saveBoundedTasks(tasks);
+  saveBoundedTasks(tasks, customBaseDir);
   return task;
 }
 
-export function deleteBoundedTask(taskId: string): boolean {
-  const tasks = loadBoundedTasks();
+export function deleteBoundedTask(taskId: string, customBaseDir?: string): boolean {
+  const tasks = loadBoundedTasks(customBaseDir);
   const filtered = tasks.filter((t) => t.id !== taskId);
   if (filtered.length === tasks.length) return false;
-  saveBoundedTasks(filtered);
+  saveBoundedTasks(filtered, customBaseDir);
   return true;
 }
