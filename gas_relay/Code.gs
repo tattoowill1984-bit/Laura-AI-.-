@@ -170,8 +170,30 @@ function executeEmailOp(operation, payload) {
     opts.cc = cc;
   }
 
+  if (Array.isArray(payload.attachments) && payload.attachments.length > 0) {
+    var blobs = [];
+    for (var i = 0; i < Math.min(payload.attachments.length, 5); i++) {
+      var att = payload.attachments[i];
+      if (!att || typeof att.filename !== 'string' || typeof att.dataBase64 !== 'string') continue;
+      try {
+        var decoded = Utilities.base64Decode(att.dataBase64);
+        blobs.push(Utilities.newBlob(decoded, att.mimeType || 'application/octet-stream', stripHeaderNewlines(att.filename)));
+      } catch (attErr) {
+        // skip malformed attachment
+      }
+    }
+    if (blobs.length > 0) {
+      opts.attachments = blobs;
+    }
+  }
+
+  var threadId = payload.threadId ? String(payload.threadId).trim() : '';
+  var existingThread = threadId ? GmailApp.getThreadById(threadId) : null;
+
   if (operation === 'email_draft') {
-    var draft = GmailApp.createDraft(to, subject, body, opts);
+    var draft = existingThread
+      ? existingThread.createDraftReply(body, opts)
+      : GmailApp.createDraft(to, subject, body, opts);
     var draftMsg = draft.getMessage();
     return {
       ok: true,
@@ -180,12 +202,14 @@ function executeEmailOp(operation, payload) {
       deliveryVerified: false,
       provider: 'gas_relay',
       providerMessageId: draft.getId(),
-      threadId: draftMsg && draftMsg.getThread ? draftMsg.getThread().getId() : ''
+      threadId: draftMsg && draftMsg.getThread ? draftMsg.getThread().getId() : threadId
     };
   }
 
   // Create draft + send returns a GmailMessage with real Gmail Message ID and Thread ID
-  var sendDraft = GmailApp.createDraft(to, subject, body, opts);
+  var sendDraft = existingThread
+    ? existingThread.createDraftReply(body, opts)
+    : GmailApp.createDraft(to, subject, body, opts);
   var sentMsg = sendDraft.send();
   return {
     ok: true,
@@ -194,7 +218,7 @@ function executeEmailOp(operation, payload) {
     deliveryVerified: false,
     provider: 'gas_relay',
     providerMessageId: sentMsg ? sentMsg.getId() : '',
-    threadId: sentMsg && sentMsg.getThread ? sentMsg.getThread().getId() : ''
+    threadId: sentMsg && sentMsg.getThread ? sentMsg.getThread().getId() : threadId
   };
 }
 

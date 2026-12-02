@@ -14,6 +14,7 @@ import {
   buildLogisticsReadinessBrief,
   runProactiveLogisticsScan
 } from './logistics_planner.js';
+import { getCommunicationHistory, runProactiveInboundTriage } from './communications_engine.js';
 
 const STATE_DIR = path.join(process.cwd(), '.sovereign_state');
 const TASKS_FILE = path.join(STATE_DIR, 'proactive_tasks.json');
@@ -280,16 +281,19 @@ export async function scanAndAnticipateTasks(context: {
     });
   }
 
-  // Real Signal 2: Unresolved Contradictions Check
+  // Real Signal 2: Unresolved Contradictions Check (only non-seed active branches)
   const ck = getContradictionKernelStatus();
+  const nonSeedBranchesCount = (ck.recentContradictions || []).filter(
+    (c) => c.status === 'branched' && !c.id.startsWith('ck_seed_')
+  ).length;
   if (
-    (ck.metrics?.activeBranchesCount || 0) > 0 &&
+    nonSeedBranchesCount > 0 &&
     !hasSimilarActiveOrRecentTask(['Dialectical Branch Digest'])
   ) {
     newlyAnticipated.push({
       id: generateTaskId('dialectic'),
       title: 'Dialectical Branch Digest',
-      description: `Synthesize summary of ${ck.metrics.activeBranchesCount} active contradiction branches.`,
+      description: `Synthesize summary of ${nonSeedBranchesCount} active contradiction branches.`,
       category: 'knowledge_synthesis',
       triggerContext: 'Contradiction Kernel active branches telemetry',
       confidence: 0.9,
@@ -300,9 +304,9 @@ export async function scanAndAnticipateTasks(context: {
     });
   }
 
-  // Real Signal 3: Security / Credential Hygiene Check when requested or touched in context
+  // Real Signal 3: Security / Credential Hygiene Check only when workspace secret hygiene is discussed
   if (
-    /\b(token|key|auth|secret|password|security)\b/i.test(fullContext) &&
+    /\b(secret|credential|hygiene|env|vite_|expose|leak|api\s*key)\b/i.test(fullContext) &&
     !hasSimilarActiveOrRecentTask(['Workspace Secret & Client Hygiene Audit'])
   ) {
     newlyAnticipated.push({
@@ -319,9 +323,9 @@ export async function scanAndAnticipateTasks(context: {
     });
   }
 
-  // Real Signal 4: Code/Workspace Inspection when code/tests/bugs discussed
+  // Real Signal 4: Code/Workspace Inspection only when code/tests/bugs are explicitly discussed
   if (
-    /\b(code|function|bug|error|api|test|refactor)\b/i.test(fullContext) &&
+    /\b(codebase|typescript|tsconfig|test\s+suite|refactor|compile|source\s+file|server\.ts)\b/i.test(fullContext) &&
     !hasSimilarActiveOrRecentTask(['Workspace Code & Test Inventory'])
   ) {
     newlyAnticipated.push({
@@ -368,7 +372,7 @@ export async function scanAndAnticipateTasks(context: {
       newlyAnticipated.push({
         id: generateTaskId('logistics_prep'),
         title: 'Proactive Logistics Preparation Brief',
-        description: `Compile 72h schedule readiness brief (${logisticsBrief.activePlansCount} active plan(s), ${logisticsBrief.upcomingEventsCount} upcoming item(s)) and provision missing prep reminders.`,
+        description: `Compile 72h schedule readiness brief (${logisticsBrief.activePlansCount} active plan(s), ${logisticsBrief.upcomingEventsCount} upcoming item(s)) and execute Larua prep steps.`,
         category: 'anticipation',
         triggerContext: 'Logistics planner & upcoming 72h schedule horizon',
         confidence: 0.9,
@@ -382,10 +386,33 @@ export async function scanAndAnticipateTasks(context: {
     // non-fatal if logistics store not yet initialized
   }
 
+  // Real Signal 5b: Inbound Email/SMS Triage & Draft Reply Preparation
+  try {
+    const inboundRecent = getCommunicationHistory({ limit: 8 }).messages.filter((m) => m.direction === 'inbound');
+    if (
+      (inboundRecent.length > 0 || /\b(email|gmail|inbox|sms|text|reply|messages?)\b/i.test(fullContext)) &&
+      !hasSimilarActiveOrRecentTask(['Inbound Communications Triage'])
+    ) {
+      newlyAnticipated.push({
+        id: generateTaskId('comms_triage'),
+        title: 'Inbound Communications Triage & Reply Prep',
+        description: `Inspect ${inboundRecent.length} recent inbound message(s), extract time commitments into reminders, and stage reply drafts for 1-click approval.`,
+        category: 'anticipation',
+        triggerContext: 'Inbound email & SMS history check',
+        confidence: 0.9,
+        estimatedComputeMs: 0,
+        executionPolicy: 'autonomous',
+        status: 'anticipated',
+        createdAt: new Date().toISOString()
+      });
+    }
+  } catch {
+    // non-fatal
+  }
+
   // Real Signal 6: Reasoning/Topic Synthesis on user explicit prompt
   if (
     userPrompt.trim().length > 15 &&
-    newlyAnticipated.length === 0 &&
     !hasSimilarActiveOrRecentTask([userPrompt.trim().slice(0, 32)])
   ) {
     newlyAnticipated.push({
@@ -528,10 +555,19 @@ async function synthesizeRealTaskArtifact(
     task.title.includes('Schedule Conflict & Logistics Readiness') ||
     task.title.includes('Proactive Logistics Preparation Brief')
   ) {
-    const scan = await runProactiveLogisticsScan({ autoProvisionMissingPrep: true });
+    const scan = await runProactiveLogisticsScan({
+      autoProvisionMissingPrep: true,
+      autoExecuteLaruaSteps: true
+    });
     actions.push(
       `Evaluated ${scan.brief.upcomingEventsCount} upcoming item(s), ${scan.brief.activePlansCount} active plan(s), and ${scan.brief.conflictsCount} conflict(s)`
     );
+    if (scan.completedItemsCount > 0) {
+      actions.push(`Auto-completed ${scan.completedItemsCount} Larua-owned plan step(s)`);
+    }
+    if (scan.stagedProposalsCount > 0) {
+      actions.push(`Prepared ${scan.stagedProposalsCount} outreach draft(s) awaiting approval`);
+    }
     if (scan.newlyProvisionedReminders.length > 0) {
       actions.push(`Provisioned ${scan.newlyProvisionedReminders.length} preparation reminder(s)`);
     }
@@ -544,6 +580,7 @@ async function synthesizeRealTaskArtifact(
           `### Live Schedule & Logistics Readiness Brief (${scan.brief.generatedAt})`,
           `- **Summary:** ${scan.brief.summaryLine}`,
           `- **Active Plans:** ${scan.brief.activePlansCount} (Average Readiness: ${scan.brief.averageReadinessScore}%)`,
+          `- **Auto-Actions Completed:** ${scan.autoActionsTaken.join('; ') || 'All Larua prep items up to date'}`,
           `- **Schedule Conflicts (${scan.brief.conflicts.length}):** ${
             scan.brief.conflicts.length > 0
               ? scan.brief.conflicts.map((c) => `[${c.severity}] ${c.summary}`).join('; ')
@@ -555,6 +592,31 @@ async function synthesizeRealTaskArtifact(
               .map((u) => `${u.title} (in ${u.hoursUntil}h, prep=${u.hasPrepCoverage ? 'covered' : 'needs prep'})`)
               .join('; ') || 'No upcoming events'
           }`
+        ].join('\n')
+      },
+      actions
+    };
+  }
+
+  if (task.title.includes('Inbound Communications Triage')) {
+    const triage = await runProactiveInboundTriage();
+    actions.push(`Evaluated ${triage.triagedCount} untriaged inbound message(s)`);
+    if (triage.createdReminders.length > 0) {
+      actions.push(`Created ${triage.createdReminders.length} reminder(s) from inbound requests`);
+    }
+    if (triage.stagedProposals.length > 0) {
+      actions.push(`Staged ${triage.stagedProposals.length} reply draft(s) for 1-click approval`);
+    }
+    return {
+      artifact: {
+        type: 'report',
+        title: 'Inbound Communications Triage Summary',
+        language: 'markdown',
+        content: [
+          `### Inbound Communications Triage (${new Date().toISOString()})`,
+          `- **Messages Evaluated:** ${triage.triagedCount}`,
+          `- **Reminders Extracted:** ${triage.createdReminders.map((r) => r.title).join('; ') || 'None'}`,
+          `- **Reply Drafts Staged:** ${triage.stagedProposals.map((p) => p.reasonSummary || p.exactParams.to).join('; ') || 'None'}`
         ].join('\n')
       },
       actions

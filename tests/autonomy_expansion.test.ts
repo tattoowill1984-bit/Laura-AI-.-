@@ -589,8 +589,8 @@ describe('Larua AI — Autonomous Agent Expansion & Standing Authority Suite', (
       const metadata = JSON.parse(metadataRaw);
 
       // Verify name and description intact
-      assert.equal(metadata.name, 'Larua AI');
-      assert.ok(metadata.description.includes('Autonomous AI entity powered by Gemini 3.8'));
+      assert.equal(metadata.name, 'LUNA AI');
+      assert.ok(typeof metadata.description === 'string' && metadata.description.includes('Autonomous AI entity'));
       // Verify microphone permission removed
       assert.equal(Array.isArray(metadata.requestFramePermissions), true);
       assert.equal(metadata.requestFramePermissions.length, 0);

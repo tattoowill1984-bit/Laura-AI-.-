@@ -270,9 +270,9 @@ describe('Larua AI — Real Enforced Assistant Companion Verification', () => {
     assert.equal(blockedEscape.success, false);
   });
 
-  it('9. Preserves Larua AI branding in metadata.json', () => {
+  it('9. Preserves LUNA AI branding in metadata.json', () => {
     const metadata = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'metadata.json'), 'utf8'));
-    assert.equal(metadata.name, 'Larua AI');
+    assert.equal(metadata.name, 'LUNA AI');
   });
 
   it('10. Appends P11 temporal and P12 reflective principles with valid cryptographic chain', () => {

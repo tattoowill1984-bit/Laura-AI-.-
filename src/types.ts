@@ -111,6 +111,10 @@ export interface ActionReceipt {
     | 'email_send'
     | 'sms_send'
     | 'sms_receive'
+    | 'sms_delivery_status'
+    | 'pairing_generate'
+    | 'pairing_complete'
+    | 'device_revoke'
     | 'judgment_eval';
   actor: string;
   capabilityUsed: string;
@@ -168,6 +172,131 @@ export interface ReminderItem {
   receiptId?: string;
 }
 
+export type PolicyTier =
+  | 'autonomous_internal'
+  | 'owner_authorized_workspace'
+  | 'explicit_approval_external';
+
+export interface TaskLedgerEvidence {
+  id: string;
+  timestamp: string;
+  stepId?: string;
+  toolName: string;
+  summary: string;
+  receiptId?: string;
+  source?: string;
+}
+
+export interface TaskLedgerUnresolvedQuestion {
+  id: string;
+  question: string;
+  stepId?: string;
+  createdAt: string;
+  resolvedAt?: string;
+  answer?: string;
+}
+
+export interface TaskLedgerPermissionSnapshot {
+  stepId: string;
+  toolName: string;
+  tier: PolicyTier;
+  decision: 'allow' | 'require_approval' | 'deny';
+  reason: string;
+  evaluatedAt: string;
+}
+
+export interface TaskLedgerFailureRecord {
+  id: string;
+  timestamp: string;
+  stepId?: string;
+  toolName?: string;
+  error: string;
+  errorCode?: string;
+  recoverable: boolean;
+  recoveryAction?: string;
+}
+
+export interface TaskLedgerNextAction {
+  kind: 'run_step' | 'await_approval' | 'await_answer' | 'retry_backoff' | 'none';
+  stepId?: string;
+  toolName?: string;
+  title?: string;
+  notBefore?: string;
+  blockingReason?: string;
+}
+
+export interface StandingPermissionPolicy {
+  version: 1;
+  updatedAt: string;
+  updatedBy: string;
+  tiers: {
+    autonomousInternal: boolean;
+    ownerAuthorizedWorkspace: boolean;
+    explicitApprovalExternalSends: boolean;
+  };
+  quietHours?: {
+    enabled: boolean;
+    startHour: number;
+    endHour: number;
+  };
+  toolOverrides: Record<string, 'allow' | 'require_approval' | 'deny'>;
+  immutableGuardrails: string[];
+}
+
+export interface PolicyEvaluationResult {
+  allowed: boolean;
+  decision: 'allow' | 'require_approval' | 'deny';
+  tier: PolicyTier;
+  reason: string;
+  riskLevel: 'low' | 'medium' | 'high';
+  blockingQuestion?: string;
+  immutableGuardrailTriggered?: boolean;
+  receiptId?: string;
+  evaluatedAt: string;
+}
+
+export interface RuntimeHeartbeatDeliveryRecord {
+  id: string;
+  source: 'in_process' | 'external_http' | 'manual_ui';
+  verified: boolean;
+  timestamp: string;
+  durationMs: number;
+  staleLeasesRecovered: number;
+  workClaimedCount: number;
+  skippedDuplicate: boolean;
+  windowBucket: string;
+  note?: string;
+}
+
+export interface ScheduledIdempotencyRecord {
+  key: string;
+  jobKind: string;
+  windowBucket: string;
+  status: 'completed' | 'skipped_duplicate';
+  executedAt: string;
+  receiptId?: string;
+  summary?: string;
+}
+
+export interface RuntimeHeartbeatStatusSnapshot {
+  externalSecretConfigured: boolean;
+  inProcessLoopActive: boolean;
+  expectedIntervalMs: number;
+  lastInProcessAt?: string;
+  lastExternalHttpAt?: string;
+  lastAnyHeartbeatAt?: string;
+  externalDeliveryVerified: boolean;
+  totalInProcessCount: number;
+  totalExternalHttpCount: number;
+  totalStaleLeasesRecovered: number;
+  totalIdempotentSkips: number;
+  missedWindowsDetected: number;
+  activeQueueLeasesCount: number;
+  activeTaskLeasesCount: number;
+  recentDeliveries: RuntimeHeartbeatDeliveryRecord[];
+  recentScheduledWindows: ScheduledIdempotencyRecord[];
+}
+
 export interface BoundedTaskStep {
   id: string;
   index: number;
@@ -175,9 +304,15 @@ export interface BoundedTaskStep {
   toolName: string;
   toolArgs?: Record<string, any>;
   requiresApproval: boolean;
-  status: 'pending' | 'running' | 'completed' | 'failed' | 'awaiting_approval';
+  status: 'pending' | 'ready' | 'running' | 'completed' | 'failed' | 'awaiting_approval' | 'blocked';
   claimedBy?: string;
   claimedAt?: string;
+  leaseOwner?: string;
+  leaseToken?: string;
+  leaseExpiresAt?: string;
+  lastHeartbeatAt?: string;
+  policyDecision?: 'allow' | 'require_approval' | 'deny';
+  policyReason?: string;
   completedAt?: string;
   output?: any;
   error?: string;
@@ -191,12 +326,24 @@ export interface BoundedTaskStep {
 export interface BoundedTask {
   id: string;
   objective: string;
-  status: 'pending' | 'running' | 'paused' | 'stopped' | 'completed' | 'failed' | 'awaiting_approval';
+  status: 'ready' | 'pending' | 'running' | 'paused' | 'stopped' | 'completed' | 'failed' | 'awaiting_approval' | 'blocked';
   maxSteps: number;
   stepsExecuted: number;
   steps: BoundedTaskStep[];
   stopReason?: string;
   receiptIds: string[];
+  budget?: {
+    maxSteps: number;
+    maxRetriesPerStep: number;
+    maxStepRuntimeMs: number;
+    leaseDurationMs: number;
+  };
+  evidence?: TaskLedgerEvidence[];
+  unresolvedQuestions?: TaskLedgerUnresolvedQuestion[];
+  permissionsSnapshot?: TaskLedgerPermissionSnapshot[];
+  failures?: TaskLedgerFailureRecord[];
+  nextEligibleAction?: TaskLedgerNextAction;
+  leaseRecoveryCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -231,6 +378,8 @@ export interface OutboundApprovalProposal {
     threadId?: string;
     inReplyTo?: string;
     attachments: string[];
+    attachmentPayloads?: Array<{ filename: string; mimeType?: string; dataBase64: string }>;
+    provider?: 'android' | 'twilio';
   };
   contextUsed: {
     contact?: {
@@ -273,6 +422,11 @@ export interface OutboundApprovalProposal {
     warnings: string[];
   };
   status: 'pending_approval' | 'approved_sent' | 'saved_draft' | 'cancelled';
+  sourceMessageId?: string;
+  sourceNoticeId?: string;
+  linkedPlanId?: string;
+  reasonSummary?: string;
+  dedupeKey?: string;
   resultMessage?: string;
   receiptId?: string;
   providerMessageId?: string;
@@ -301,6 +455,12 @@ export interface Message {
   visibility?: TurnVisibilityReport;
   reminderCreated?: ReminderItem;
   pendingOutboundApprovals?: OutboundApprovalProposal[];
+  coordinatedActions?: Array<{
+    label: string;
+    category: 'reminder' | 'logistics' | 'memory' | 'email' | 'sms' | 'task' | 'followup' | 'web';
+    detail?: string;
+    receiptId?: string;
+  }>;
 }
 
 export interface ChatSession {
@@ -1710,6 +1870,7 @@ export type AssistantNoticeCategory =
   | 'exploration_learned'
   | 'communication_failed'
   | 'sms_received'
+  | 'email_received'
   | 'schedule_conflict'
   | 'logistics_readiness';
 
@@ -1747,6 +1908,17 @@ export interface AssistantCommitment {
   lastReceiptId?: string;
 }
 
+export interface AssistantSuggestedDelegation {
+  id: string;
+  label: string;
+  description: string;
+  prompt: string;
+  kind: 'briefing' | 'schedule' | 'communications' | 'followup' | 'task';
+  urgency: 'normal' | 'attention' | 'critical';
+  actionType?: 'coordinate' | 'chat_prompt' | 'connect_gmail';
+  workflow?: 'daily_briefing' | 'triage_communications' | 'resolve_schedule';
+}
+
 export interface AssistantBriefingSnapshot {
   generatedAt: string;
   unreadNotices: AssistantNotice[];
@@ -1756,6 +1928,57 @@ export interface AssistantBriefingSnapshot {
   triggeredRemindersCount: number;
   pendingBoundedTasksCount: number;
   summaryLine: string;
+  // Unified cross-feature coordination view (optional for backward compatibility)
+  pendingRemindersCount?: number;
+  overdueRemindersCount?: number;
+  upcomingReminders?: ReminderItem[];
+  activeLogisticsPlansCount?: number;
+  scheduleConflictsCount?: number;
+  activeLogisticsPlans?: Array<{
+    id: string;
+    title: string;
+    category: string;
+    readinessScore: number;
+    targetAt?: string;
+    pendingItemsCount: number;
+    conflictsCount: number;
+  }>;
+  scheduleConflicts?: Array<{
+    id: string;
+    severity: 'attention' | 'critical';
+    type: string;
+    summary: string;
+  }>;
+  activeBoundedTasks?: Array<{
+    id: string;
+    objective: string;
+    status: string;
+    stepsExecuted: number;
+    maxSteps: number;
+  }>;
+  channels?: {
+    gmailConnected: boolean;
+    androidPairedCount: number;
+    twilioConfigured: boolean;
+    recentInboundSms: Array<{
+      id: string;
+      from: string;
+      preview: string;
+      timestamp: string;
+    }>;
+    recentFailedCommsCount: number;
+  };
+  suggestedDelegations?: AssistantSuggestedDelegation[];
+  pendingProposals?: OutboundApprovalProposal[];
+  runtimeSummary?: {
+    inProcessLoopActive: boolean;
+    externalDeliveryVerified: boolean;
+    lastHeartbeatAt?: string;
+    lastExternalHttpAt?: string;
+    activeLeasesCount: number;
+    staleLeasesRecovered: number;
+    readyTasksCount: number;
+  };
 }
 
 // -------------------------------------------------------------
@@ -1938,6 +2161,7 @@ export interface CommunicationProviderStatus {
     mode: 'client_oauth_bearer';
     description: string;
     requiresSignInPerSession: true;
+    sessionConnected?: boolean;
   };
   sms: {
     provider: 'twilio';

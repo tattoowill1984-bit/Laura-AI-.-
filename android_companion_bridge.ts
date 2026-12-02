@@ -12,6 +12,7 @@ import {
   loadCommunicationsStore,
   normalizePhoneNumber,
   recordInboundSms,
+  saveCommunicationsStore,
   upsertContact
 } from './communications_engine.js';
 import { sanitizeCredentialText } from './llm_connection_manager.js';
@@ -20,6 +21,8 @@ const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const ANDROID_STATE_FILE = 'android_companion.json';
 const PAIRING_PIN_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const DEVICE_OFFLINE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+const STALE_IN_FLIGHT_MS = 2 * 60 * 1000; // 2 minutes offline recovery threshold
+const MAX_OUTBOX_ATTEMPTS = 5;
 
 export interface AndroidDeviceRecord {
   id: string;
@@ -160,7 +163,7 @@ export function generatePairingSession(
 
   recordActionReceipt({
     actionType: 'pairing_generate',
-    actor: 'luna-android-bridge',
+    actor: 'larua-android-bridge',
     capabilityUsed: 'android_companion_bridge.generatePairingSession',
     riskLevel: 'low',
     reversible: true,
@@ -173,7 +176,7 @@ export function generatePairingSession(
   return {
     pin,
     expiresAt,
-    instructions: `Open the LUNA AI Android Companion on your phone, enter PIN ${pin}, and confirm pairing.`
+    instructions: `Open the LARUA AI Android Companion on your phone, enter PIN ${pin}, and confirm pairing.`
   };
 }
 
@@ -204,14 +207,14 @@ export function completePairing(
   if (sessionIdx === -1) {
     return {
       success: false,
-      error: 'Invalid or expired pairing code. Please generate a new pairing PIN in the LUNA AI dashboard.'
+      error: 'Invalid or expired pairing code. Please generate a new pairing PIN in the LARUA AI dashboard.'
     };
   }
 
   const session = store.pairingSessions[sessionIdx];
   store.pairingSessions.splice(sessionIdx, 1); // consume PIN
 
-  const rawToken = `luna_and_${Date.now().toString(36)}_${crypto.randomBytes(24).toString('hex')}`;
+  const rawToken = `larua_and_${Date.now().toString(36)}_${crypto.randomBytes(24).toString('hex')}`;
   const tokenHash = hashToken(rawToken);
   const id = input.deviceId?.trim() || `and_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
   const normPhone = input.phoneNumber
@@ -248,12 +251,12 @@ export function completePairing(
 
   recordActionReceipt({
     actionType: 'pairing_complete',
-    actor: 'luna-android-bridge',
+    actor: 'larua-android-bridge',
     capabilityUsed: 'android_companion_bridge.completePairing',
     riskLevel: 'medium',
     reversible: true,
     rawInput: { deviceId: id, name, phoneNumber: normPhone },
-    summary: `Paired Android device "${name}" (${id}) with LUNA AI communication bridge`,
+    summary: `Paired Android device "${name}" (${id}) with LARUA AI communication bridge`,
     outcome: 'executed',
     provenance: 'Android Companion Manager'
   });
@@ -289,7 +292,7 @@ export function revokeDevice(
 
   recordActionReceipt({
     actionType: 'device_revoke',
-    actor: 'luna-android-bridge',
+    actor: 'larua-android-bridge',
     capabilityUsed: 'android_companion_bridge.revokeDevice',
     riskLevel: 'medium',
     reversible: true,
@@ -386,11 +389,65 @@ export function enqueueAndroidOutboundSms(
   return item;
 }
 
+export function recoverStaleOutboxItems(
+  store: AndroidCompanionStoreData,
+  customBaseDir?: string,
+  staleThresholdMs = STALE_IN_FLIGHT_MS
+): { recoveredCount: number; failedCount: number } {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  let recoveredCount = 0;
+  let failedCount = 0;
+  const failedCommsIds = new Map<string, string>();
+
+  for (const item of store.outbox) {
+    if (item.status !== 'in_flight') continue;
+    const updatedMs = Date.parse(item.updatedAt || item.queuedAt || '');
+    if (!Number.isFinite(updatedMs) || nowMs - updatedMs >= staleThresholdMs) {
+      if (item.attempts < MAX_OUTBOX_ATTEMPTS) {
+        item.status = 'queued';
+        item.error = 'Recovered to queue after companion timeout/offline reconnect';
+        item.updatedAt = nowIso;
+        recoveredCount += 1;
+      } else {
+        item.status = 'failed';
+        item.error = 'Exceeded maximum Android companion delivery retries';
+        item.updatedAt = nowIso;
+        failedCount += 1;
+        if (item.commsRecordId) {
+          failedCommsIds.set(item.commsRecordId, item.error);
+        }
+      }
+    }
+  }
+
+  if (failedCommsIds.size > 0) {
+    const commsStore = loadCommunicationsStore(customBaseDir);
+    let dirty = false;
+    for (const msg of commsStore.messages) {
+      const errMsg = failedCommsIds.get(msg.id);
+      if (errMsg) {
+        msg.status = 'failed';
+        msg.deliveryState = 'failed';
+        msg.deliveryVerified = false;
+        msg.error = errMsg;
+        msg.updatedAt = nowIso;
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      saveCommunicationsStore(commsStore, customBaseDir);
+    }
+  }
+
+  return { recoveredCount, failedCount };
+}
+
 export function pullPendingOutboxMessages(
   rawToken: string,
   limit = 10,
   customBaseDir?: string
-): { success: boolean; messages?: AndroidOutboxItem[]; error?: string } {
+): { success: boolean; messages?: AndroidOutboxItem[]; recoveredCount?: number; error?: string } {
   const device = authenticateDeviceToken(rawToken, customBaseDir);
   if (!device) {
     return { success: false, error: 'Unauthorized companion token' };
@@ -398,8 +455,14 @@ export function pullPendingOutboxMessages(
 
   const store = loadAndroidStore(customBaseDir);
   const now = new Date().toISOString();
-  device.status = 'active';
-  device.lastSeenAt = now;
+  const storeDevice = store.devices.find((d) => d.id === device.id);
+  if (storeDevice) {
+    storeDevice.status = 'active';
+    storeDevice.lastSeenAt = now;
+    storeDevice.updatedAt = now;
+  }
+
+  const recovery = recoverStaleOutboxItems(store, customBaseDir);
 
   const pending = store.outbox.filter(
     (item) => item.status === 'queued' && (!item.deviceId || item.deviceId === device.id)
@@ -413,7 +476,7 @@ export function pullPendingOutboxMessages(
 
   saveAndroidStore(store, customBaseDir);
 
-  return { success: true, messages: pending };
+  return { success: true, messages: pending, recoveredCount: recovery.recoveredCount };
 }
 
 export function ackOutboxMessage(
@@ -483,15 +546,13 @@ export function ackOutboxMessage(
         }
       }
 
-      // Save communications store using internal safe write
-      const p = path.join(customBaseDir || DEFAULT_STATE_DIR, 'communications.json');
-      safeWriteJson(p, commsStore);
+      saveCommunicationsStore(commsStore, customBaseDir);
     }
   }
 
   recordActionReceipt({
     actionType: 'sms_delivery_status',
-    actor: 'luna-android-companion',
+    actor: 'larua-android-companion',
     capabilityUsed: 'android_companion_bridge.ackOutboxMessage',
     riskLevel: 'low',
     reversible: true,
@@ -530,9 +591,20 @@ export function syncInboundSmsBatch(
     return { success: false, syncedCount: 0, duplicateCount: 0, error: 'Unauthorized companion token' };
   }
 
+  const store = loadAndroidStore(customBaseDir);
+  const storeDevice = store.devices.find((d) => d.id === device.id);
+  const nowIso = new Date().toISOString();
+  if (storeDevice) {
+    storeDevice.status = 'active';
+    storeDevice.lastSeenAt = nowIso;
+    storeDevice.updatedAt = nowIso;
+    saveAndroidStore(store, customBaseDir);
+  }
+
   const commsStore = loadCommunicationsStore(customBaseDir);
   let syncedCount = 0;
   let duplicateCount = 0;
+  const seenInBatch = new Set<string>();
 
   for (const msg of messages) {
     const rawFrom = String(msg.from || '').trim();
@@ -541,13 +613,20 @@ export function syncInboundSmsBatch(
 
     const normFrom = normalizePhoneNumber(rawFrom) || rawFrom;
     const normTo = msg.to ? normalizePhoneNumber(msg.to) || msg.to.trim() : device.phoneNumber;
+    const batchKey = msg.messageId
+      ? `id:${msg.messageId}`
+      : `body:${normFrom}:${rawBody.slice(0, 220)}:${msg.timestamp || ''}`;
+    if (seenInBatch.has(batchKey)) {
+      duplicateCount += 1;
+      continue;
+    }
 
     // Check for duplicate in recent communications store
     const isDup = commsStore.messages.some((m) => {
       if (m.channel !== 'sms' || m.direction !== 'inbound') return false;
+      if (msg.messageId && m.providerMessageId === msg.messageId) return true;
       if (m.participant !== normFrom) return false;
       if (m.bodyPreview.trim() !== rawBody.slice(0, 220).trim()) return false;
-      if (msg.messageId && m.providerMessageId === msg.messageId) return true;
       // If timestamps match within 2 minutes
       if (msg.timestamp && m.timestamp) {
         const diff = Math.abs(Date.parse(msg.timestamp) - Date.parse(m.timestamp));
@@ -558,16 +637,20 @@ export function syncInboundSmsBatch(
 
     if (isDup) {
       duplicateCount += 1;
+      seenInBatch.add(batchKey);
       continue;
     }
 
+    seenInBatch.add(batchKey);
     // Ingest the message via recordInboundSms
     recordInboundSms(
       {
         from: normFrom,
         to: normTo,
         body: rawBody,
-        messageSid: msg.messageId || `and_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`
+        messageSid: msg.messageId || `and_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        provider: 'android_bridge',
+        executionPath: 'android_companion'
       },
       customBaseDir
     );
@@ -583,6 +666,10 @@ export function syncInboundSmsBatch(
 
 export function getAndroidBridgeStatus(customBaseDir?: string): AndroidCompanionBridgeStatus {
   const store = loadAndroidStore(customBaseDir);
+  const recovery = recoverStaleOutboxItems(store, customBaseDir);
+  if (recovery.recoveredCount > 0 || recovery.failedCount > 0) {
+    saveAndroidStore(store, customBaseDir);
+  }
   const now = Date.now();
 
   const devices: AndroidCompanionDevice[] = store.devices.map((d) => {

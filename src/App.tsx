@@ -10,10 +10,12 @@ import {
   ReminderItem,
   AssistantNotice,
   AssistantCommitment,
+  AssistantBriefingSnapshot,
   OutboundApprovalProposal
 } from './types';
 import { ChatMessage } from './components/ChatMessage';
 import { ChatInput } from './components/ChatInput';
+import { AssistantHubPanel } from './components/AssistantHubPanel';
 import { fetchWithRetry, getLaruaAuthHeaders } from './lib/fetchWithRetry';
 import { setInMemorySessionId } from './lib/authSession';
 import {
@@ -31,6 +33,7 @@ import {
   Trash2,
   Plus,
   PanelLeft,
+  PanelRight,
   Pencil,
   Bell,
   MoreHorizontal,
@@ -89,6 +92,7 @@ export function sanitizeMessagesForStorage(msgs: Message[]): Message[] {
     pinnedMemoryId: m.pinnedMemoryId,
     reminderCreated: m.reminderCreated,
     pendingOutboundApprovals: m.pendingOutboundApprovals?.slice(0, 5),
+    coordinatedActions: m.coordinatedActions?.slice(0, 8),
     ...(m.attachments && m.attachments.length > 0
       ? {
           attachments: m.attachments.map((att) => ({
@@ -203,12 +207,21 @@ export default function App() {
   const [showMenu, setShowMenu] = useState(false);
   const [showMemoryVault, setShowMemoryVault] = useState(false);
   const [drawerPanel, setDrawerPanel] = useState<'continuity' | 'operations' | null>(null);
-  const [operationsInitialTab, setOperationsInitialTab] = useState<'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review'>('tasks');
+  const [operationsInitialTab, setOperationsInitialTab] = useState<'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime'>('tasks');
+  const [isRunningHeartbeat, setIsRunningHeartbeat] = useState(false);
   const [googleUserEmail, setGoogleUserEmail] = useState<string | null>(null);
   const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
+  const [gmailServerConnected, setGmailServerConnected] = useState(false);
   const [dueReminders, setDueReminders] = useState<ReminderItem[]>([]);
   const [assistantNotices, setAssistantNotices] = useState<AssistantNotice[]>([]);
   const [openCommitments, setOpenCommitments] = useState<AssistantCommitment[]>([]);
+  const [briefingSnapshot, setBriefingSnapshot] = useState<AssistantBriefingSnapshot | null>(null);
+  const [showCoordinatorHub, setShowCoordinatorHub] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1100 : false
+  );
+  const [isCoordinating, setIsCoordinating] = useState(false);
+  const [resolvingProposalId, setResolvingProposalId] = useState<string | null>(null);
+  const [lastCoordSummary, setLastCoordSummary] = useState<string | null>(null);
   const [expandedNoticeId, setExpandedNoticeId] = useState<string | null>(null);
   const [copiedExport, setCopiedExport] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -236,6 +249,8 @@ export default function App() {
   const menuRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const hasHydratedFromServerRef = useRef(false);
+  const hasRunInitialCatchupRef = useRef(false);
+  const lastTriagedGoogleTokenRef = useRef<string | null>(null);
   const dragDepthRef = useRef(0);
 
   const activeSession = useMemo(
@@ -315,6 +330,7 @@ export default function App() {
         if (res.ok && data.authenticated && typeof data.sessionId === 'string' && data.sessionId) {
           setInMemorySessionId(data.sessionId);
         }
+        setGmailServerConnected(Boolean(res.ok && data.gmailSessionConnected));
         setAuthStatus({
           authenticated: Boolean(res.ok && data.authenticated),
           role: data.role,
@@ -341,16 +357,25 @@ export default function App() {
       const { user, accessToken } = await googleSignIn();
       setGoogleUserEmail(user.email || null);
       setGoogleAccessToken(accessToken);
-      // Synchronize token to server session so it survives page reloads seamlessly
-      fetch('/api/auth/google-token', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-google-access-token': accessToken,
-          ...(sessionData?.sessionId ? { 'x-larua-session': sessionData.sessionId } : {})
-        },
-        body: JSON.stringify({ googleAccessToken: accessToken, email: user.email })
-      }).catch(() => {});
+      const syncTokenToServer = async () =>
+        fetch('/api/auth/google-token', {
+          method: 'POST',
+          credentials: 'include',
+          headers: getLaruaAuthHeaders({
+            'Content-Type': 'application/json',
+            'x-google-access-token': accessToken
+          }),
+          body: JSON.stringify({ googleAccessToken: accessToken, email: user.email })
+        }).catch(() => null);
+
+      let syncRes = await syncTokenToServer();
+      if (syncRes && (syncRes.status === 401 || syncRes.status === 403) && (await tryAutoReconnectSession())) {
+        syncRes = await syncTokenToServer();
+      }
+      if (syncRes && syncRes.ok) {
+        const syncData = await syncRes.json().catch(() => null);
+        setGmailServerConnected(Boolean(syncData?.sessionConnected));
+      }
     } catch (err) {
       console.warn('Google sign-in canceled or failed:', err);
     }
@@ -358,14 +383,16 @@ export default function App() {
 
   const handleGoogleSignOut = async () => {
     try {
-      fetch('/api/auth/google-token', {
+      await fetch('/api/auth/google-token', {
         method: 'DELETE',
-        headers: sessionData?.sessionId ? { 'x-larua-session': sessionData.sessionId } : {}
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
       }).catch(() => {});
       await googleSignOut();
     } finally {
       setGoogleUserEmail(null);
       setGoogleAccessToken(null);
+      setGmailServerConnected(false);
     }
   };
 
@@ -511,10 +538,13 @@ export default function App() {
 
   const refreshBriefing = useCallback(async () => {
     try {
-      const res = await fetch('/api/assistant/briefing', { headers: getLaruaAuthHeaders() });
+      const res = await fetch('/api/assistant/briefing', {
+        headers: getLaruaAuthHeaders(getGoogleAuthHeaders())
+      });
       if (res.ok) {
         const data = await res.json();
         if (data?.briefing) {
+          setBriefingSnapshot(data.briefing);
           setAssistantNotices(
             Array.isArray(data.briefing.unreadNotices)
               ? data.briefing.unreadNotices.filter((n: AssistantNotice) => n.category !== 'reminder_due')
@@ -541,6 +571,7 @@ export default function App() {
         if (typeof data.sessionId === 'string' && data.sessionId) {
           setInMemorySessionId(data.sessionId);
         }
+        setGmailServerConnected(Boolean(data.gmailSessionConnected));
         setAuthStatus({
           authenticated: true,
           role: data.role,
@@ -605,6 +636,163 @@ export default function App() {
     }
   };
 
+  const handleRunCoordinate = useCallback(async (
+    workflow: 'daily_briefing' | 'triage_communications' | 'resolve_schedule'
+  ) => {
+    setIsCoordinating(true);
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+      const offset = new Date().getTimezoneOffset();
+      let res = await fetch('/api/assistant/coordinate', {
+        method: 'POST',
+        headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
+        body: JSON.stringify({ workflow, timezone: tz, utcOffsetMinutes: offset })
+      });
+      if ((res.status === 401 || res.status === 403) && (await tryAutoReconnectSession())) {
+        res = await fetch('/api/assistant/coordinate', {
+          method: 'POST',
+          headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
+          body: JSON.stringify({ workflow, timezone: tz, utcOffsetMinutes: offset })
+        });
+      }
+      if (res.status === 401 || res.status === 403) {
+        setAuthError('Owner sign-in is required to coordinate assistant workflows.');
+        setShowAuthModal(true);
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.success) {
+        if (data.briefing) setBriefingSnapshot(data.briefing);
+        setLastCoordSummary(data.summary || 'Coordinated active workflows.');
+        await Promise.all([refreshReminders(), refreshBriefing()]);
+      }
+    } catch {
+      setLastCoordSummary('Unable to complete coordination pass right now.');
+    } finally {
+      setIsCoordinating(false);
+    }
+  }, [refreshBriefing, refreshReminders, tryAutoReconnectSession]);
+
+  const handleResolveStagedProposal = useCallback(async (
+    proposalId: string,
+    action: 'approve_send' | 'save_draft' | 'dismiss',
+    edits?: { to?: string; subject?: string; body?: string }
+  ) => {
+    setResolvingProposalId(proposalId);
+    try {
+      let res = await fetch(`/api/assistant/proposals/${encodeURIComponent(proposalId)}/resolve`, {
+        method: 'POST',
+        headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
+        body: JSON.stringify({ action, ...(edits || {}) })
+      });
+      if ((res.status === 401 || res.status === 403) && (await tryAutoReconnectSession())) {
+        res = await fetch(`/api/assistant/proposals/${encodeURIComponent(proposalId)}/resolve`, {
+          method: 'POST',
+          headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
+          body: JSON.stringify({ action, ...(edits || {}) })
+        });
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearGoogleAccessToken();
+        setGoogleAccessToken(null);
+        setGmailServerConnected(false);
+      }
+      if (res.status === 401 || res.status === 403) {
+        setAuthError('Owner sign-in is required to approve staged drafts.');
+        setShowAuthModal(true);
+        return;
+      }
+      if (data?.briefing) {
+        setBriefingSnapshot(data.briefing);
+      } else {
+        await refreshBriefing();
+      }
+      if (data?.resultMessage || data?.error) {
+        setLastCoordSummary(data.resultMessage || data.error);
+      }
+    } catch {
+      setLastCoordSummary('Network error while resolving staged draft.');
+    } finally {
+      setResolvingProposalId(null);
+    }
+  }, [refreshBriefing, tryAutoReconnectSession]);
+
+  const handleAdvanceLogisticsPlan = useCallback(async (planId: string) => {
+    setIsCoordinating(true);
+    try {
+      let res = await fetch(`/api/logistics/plans/${encodeURIComponent(planId)}/coordinate`, {
+        method: 'POST',
+        headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
+        body: JSON.stringify({ autoAdvanceLarua: true, provisionMissingReminders: true })
+      });
+      if ((res.status === 401 || res.status === 403) && (await tryAutoReconnectSession())) {
+        res = await fetch(`/api/logistics/plans/${encodeURIComponent(planId)}/coordinate`, {
+          method: 'POST',
+          headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
+          body: JSON.stringify({ autoAdvanceLarua: true, provisionMissingReminders: true })
+        });
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.success) {
+        const actionsList = Array.isArray(data.autoActionsTaken) ? data.autoActionsTaken : [];
+        setLastCoordSummary(
+          actionsList[0] || `Advanced "${data.plan?.title || 'plan'}" (${data.plan?.readinessScore ?? 0}% ready).`
+        );
+        await Promise.all([refreshReminders(), refreshBriefing()]);
+      }
+    } catch {
+      setLastCoordSummary('Unable to advance logistics plan right now.');
+    } finally {
+      setIsCoordinating(false);
+    }
+  }, [refreshBriefing, refreshReminders, tryAutoReconnectSession]);
+
+  // Proactive catch-up: run daily briefing + inbound triage + Larua prep automatically on workspace load
+  useEffect(() => {
+    if (!authResolved || !authStatus.authenticated) return;
+    if (hasRunInitialCatchupRef.current) return;
+    hasRunInitialCatchupRef.current = true;
+    void handleRunCoordinate('daily_briefing');
+  }, [authResolved, authStatus.authenticated, handleRunCoordinate]);
+
+  // Auto-triage live Gmail inbox as soon as Google OAuth connects in the session
+  useEffect(() => {
+    if (!authResolved || !authStatus.authenticated) return;
+    if (!googleAccessToken || googleAccessToken === lastTriagedGoogleTokenRef.current) return;
+    lastTriagedGoogleTokenRef.current = googleAccessToken;
+    void handleRunCoordinate('triage_communications');
+  }, [authResolved, authStatus.authenticated, googleAccessToken, handleRunCoordinate]);
+
+  const handleRunHeartbeatTick = async () => {
+    if (isRunningHeartbeat) return;
+    setIsRunningHeartbeat(true);
+    try {
+      let res = await fetch('/api/runtime/heartbeat', {
+        method: 'POST',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ force: true })
+      });
+      if ((res.status === 401 || res.status === 403) && (await tryAutoReconnectSession())) {
+        res = await fetch('/api/runtime/heartbeat', {
+          method: 'POST',
+          headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ force: true })
+        });
+      }
+      if (res.status === 401 || res.status === 403) {
+        setAuthError('Owner sign-in is required to trigger a runtime heartbeat tick.');
+        setShowAuthModal(true);
+        return;
+      }
+      await Promise.all([refreshReminders(), refreshBriefing()]);
+    } catch {
+      // keep UI resilient
+    } finally {
+      setIsRunningHeartbeat(false);
+    }
+  };
+
   useEffect(() => {
     refreshReminders();
     refreshBriefing();
@@ -627,7 +815,11 @@ export default function App() {
               }
               return Array.from(map.values());
             });
-          } else if (payload?.type === 'assistant_notice' || payload?.type === 'engine_disconnection') {
+          } else if (
+            payload?.type === 'assistant_notice' ||
+            payload?.type === 'engine_disconnection' ||
+            payload?.type === 'heartbeat_recorded'
+          ) {
             refreshBriefing();
           }
         } catch {
@@ -853,6 +1045,7 @@ export default function App() {
       }
     } catch {}
     setInMemorySessionId('');
+    setGmailServerConnected(false);
     const nextStatus = { authenticated: false, ...latestConfig };
     setAuthStatus(nextStatus);
     setShowMenu(false);
@@ -964,11 +1157,13 @@ export default function App() {
           body: proposal.exactParams.body,
           threadId: proposal.exactParams.threadId,
           inReplyTo: proposal.exactParams.inReplyTo,
+          ...(proposal.exactParams.attachmentPayloads ? { attachments: proposal.exactParams.attachmentPayloads } : {}),
           idempotencyKey: proposal.id
         }
       : {
           to: recipient,
           body: proposal.exactParams.body,
+          ...(proposal.exactParams.provider ? { provider: proposal.exactParams.provider } : {}),
           idempotencyKey: proposal.id
         };
     const buildHeaders = () =>
@@ -996,6 +1191,7 @@ export default function App() {
       if (data?.errorCode === 'GMAIL_AUTH_EXPIRED' || (isEmail && res.status === 401)) {
         clearGoogleAccessToken();
         setGoogleAccessToken(null);
+        setGmailServerConnected(false);
       }
       if (!res.ok || !data?.success) {
         if (res.status === 403 && data?.error === 'FORBIDDEN') {
@@ -1036,6 +1232,7 @@ export default function App() {
           body: proposal.exactParams.body,
           threadId: proposal.exactParams.threadId,
           inReplyTo: proposal.exactParams.inReplyTo,
+          ...(proposal.exactParams.attachmentPayloads ? { attachments: proposal.exactParams.attachmentPayloads } : {}),
           idempotencyKey: `draft_${proposal.id}`
         })
       });
@@ -1043,6 +1240,7 @@ export default function App() {
       if (data?.errorCode === 'GMAIL_AUTH_EXPIRED' || res.status === 401) {
         clearGoogleAccessToken();
         setGoogleAccessToken(null);
+        setGmailServerConnected(false);
       }
       if (!res.ok || !data?.success) {
         patchProposalInSessions(messageId, proposal.id, {
@@ -1228,10 +1426,17 @@ export default function App() {
                 };
               })
             );
+          } else if (data.type === 'coordinated_actions' && Array.isArray(data.actions)) {
+            updateTargetMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === botMessageId ? { ...msg, coordinatedActions: data.actions } : msg
+              )
+            );
           } else if (data.type === 'tool_result') {
             const errStr = typeof data.error === 'string' ? data.error : '';
             if (errStr.includes('GMAIL_AUTH_EXPIRED') || data.data?.errorCode === 'GMAIL_AUTH_EXPIRED') {
               clearGoogleAccessToken();
+              setGmailServerConnected(false);
             }
           } else if (data.type === 'error') {
             updateTargetMessages((prev) =>
@@ -1300,15 +1505,21 @@ export default function App() {
   };
 
   const starterPrompts = [
-    'What do you remember about me?',
-    'Remind me in 15 minutes to take a break',
-    'What can you help me with?'
+    'Give me a coordinated briefing across my reminders, schedule, and messages',
+    'Remind me tomorrow at 9am to call the vet and prepare a quick checklist',
+    'What do you remember about me and our open follow-ups?'
   ];
+
+  const attentionCount =
+    dueReminders.length +
+    assistantNotices.length +
+    (briefingSnapshot?.scheduleConflictsCount || 0) +
+    openCommitments.length;
 
   return (
     <div className="flex flex-col h-screen bg-[#0E0F13] text-slate-100 overflow-hidden">
       {/* Clean Single-Row Top Bar */}
-      <header className="flex-none h-14 border-b border-white/8 px-4 sm:px-6 flex items-center justify-between gap-8 bg-[#121318] z-20">
+      <header className="flex-none h-14 border-b border-white/8 px-4 sm:px-6 flex items-center justify-between gap-4 bg-[#121318] z-20">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
@@ -1347,6 +1558,26 @@ export default function App() {
           >
             <Plus className="w-3.5 h-3.5" />
             <span>New Chat</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowCoordinatorHub((v) => !v)}
+            className={`flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl border transition-colors cursor-pointer text-xs font-medium whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60 ${
+              showCoordinatorHub
+                ? 'bg-indigo-500/18 border-indigo-400/35 text-indigo-100'
+                : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
+            }`}
+            title="Assistant Coordinator"
+            aria-label="Toggle Assistant Coordinator"
+          >
+            <PanelRight className="w-3.5 h-3.5 text-indigo-300" />
+            <span className="hidden sm:inline">Coordinator</span>
+            {attentionCount > 0 && (
+              <span className="text-[11px] font-mono text-indigo-300 tabular-nums">
+                {attentionCount}
+              </span>
+            )}
           </button>
 
           <div className="relative" ref={menuRef}>
@@ -1388,27 +1619,15 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setShowMenu(false);
-                    setOperationsInitialTab('tasks');
-                    setDrawerPanel('operations');
-                  }}
-                  className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
-                >
-                  <ClipboardCheck className="w-3.5 h-3.5 text-slate-400" />
-                  <span>Reminders &amp; Activity</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowMenu(false);
                     setOperationsInitialTab('comms');
                     setDrawerPanel('operations');
                   }}
                   className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
                 >
-                  <Mail className="w-3.5 h-3.5 text-slate-400" />
-                  <span>Email &amp; SMS {googleAccessToken ? '(Gmail Connected)' : ''}</span>
+                  <ClipboardCheck className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Inspection &amp; Channels</span>
                 </button>
-                {!googleAccessToken && (
+                {!googleAccessToken && !gmailServerConnected && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1671,27 +1890,114 @@ export default function App() {
                 <h1 className="text-2xl sm:text-3xl font-semibold text-white mb-3 tracking-tight text-balance">
                   Hi, I&apos;m Larua.
                 </h1>
-                <p className="text-sm sm:text-[15px] text-slate-400 mb-8 leading-relaxed">
-                  Ask a question, tell me something to remember, or drop in a file or link. I&apos;ll handle the context automatically.
+                <p className="text-sm sm:text-[15px] text-slate-400 mb-6 leading-relaxed">
+                  Tell me what you need handled across reminders, schedules, email, SMS, files, or memory — I&apos;ll coordinate the steps together on your behalf.
                 </p>
 
-                {(openCommitments.length > 0 || assistantNotices.length > 0) && (
-                  <div className="w-full mb-5 rounded-xl bg-[#151722] border border-indigo-500/25 p-4 text-left space-y-2.5">
+                {(openCommitments.length > 0 ||
+                  assistantNotices.length > 0 ||
+                  (briefingSnapshot?.pendingProposals?.length || 0) > 0 ||
+                  (briefingSnapshot?.activeLogisticsPlansCount || 0) > 0 ||
+                  (briefingSnapshot?.pendingRemindersCount || 0) > 0 ||
+                  (googleUserEmail && !googleAccessToken && !gmailServerConnected)) && (
+                  <div className="w-full mb-5 rounded-xl bg-[#151722] border border-indigo-500/25 p-4 text-left space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-indigo-200">
-                        Continuing from previous sessions
+                        Active Across Your Workspace
                       </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleSendMessage('Give me a concise catch-up on our open follow-ups and recent updates.')
-                        }
-                        className="text-[11px] text-indigo-300 hover:text-indigo-200 cursor-pointer"
-                      >
-                        Catch me up
-                      </button>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          disabled={isCoordinating}
+                          onClick={() => handleRunCoordinate('daily_briefing')}
+                          className="text-[11px] text-indigo-300 hover:text-indigo-200 cursor-pointer font-medium disabled:opacity-50"
+                        >
+                          {isCoordinating ? 'Running catch-up...' : 'Run Catch-Up'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleSendMessage('Give me a coordinated briefing across my reminders, active plans, messages, and open follow-ups.')
+                          }
+                          className="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                        >
+                          Open in chat
+                        </button>
+                      </div>
                     </div>
-                    {openCommitments.slice(0, 3).map((c) => (
+                    {briefingSnapshot?.summaryLine && (
+                      <p className="text-[11px] text-slate-400 tabular-nums">{briefingSnapshot.summaryLine}</p>
+                    )}
+
+                    {googleUserEmail && !googleAccessToken && !gmailServerConnected && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-amber-950/30 border border-amber-500/30 px-3 py-2 text-xs">
+                        <span className="text-amber-200 text-[11px] leading-snug">
+                          Gmail access paused on reload ({googleUserEmail})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleGoogleSignIn}
+                          className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 text-[11px] font-medium shrink-0 cursor-pointer"
+                        >
+                          Reconnect Gmail
+                        </button>
+                      </div>
+                    )}
+
+                    {(briefingSnapshot?.pendingProposals || []).slice(0, 2).map((prop) => {
+                      const recipient = prop.exactParams.resolvedRecipient || prop.exactParams.to;
+                      const isBusy = resolvingProposalId === prop.id;
+                      return (
+                        <div
+                          key={prop.id}
+                          className="rounded-lg bg-black/30 border border-indigo-400/25 px-3 py-2.5 text-xs space-y-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-slate-100 font-medium truncate">
+                                Ready {prop.channel === 'email' ? 'Email' : 'SMS'} → {recipient}
+                              </p>
+                              {prop.reasonSummary && (
+                                <p className="text-[11px] text-indigo-300/90 truncate">{prop.reasonSummary}</p>
+                              )}
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-slate-300 line-clamp-2 whitespace-pre-wrap">
+                            {prop.exactParams.body}
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleResolveStagedProposal(prop.id, 'approve_send')}
+                              className="px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-100 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                            >
+                              {isBusy ? 'Sending...' : 'Approve & Send'}
+                            </button>
+                            {prop.channel === 'email' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleResolveStagedProposal(prop.id, 'save_draft')}
+                                className="px-2 py-1 rounded bg-white/8 hover:bg-white/15 text-slate-200 text-[11px] cursor-pointer disabled:opacity-50"
+                              >
+                                Save Draft
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleResolveStagedProposal(prop.id, 'dismiss')}
+                              className="px-2 py-1 rounded text-slate-400 hover:text-slate-200 text-[11px] cursor-pointer disabled:opacity-50"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {openCommitments.slice(0, 2).map((c) => (
                       <div
                         key={c.id}
                         className="flex items-start justify-between gap-2 rounded-lg bg-black/25 border border-white/8 px-3 py-2 text-xs"
@@ -1753,6 +2059,33 @@ export default function App() {
             />
           </div>
         </main>
+
+        {showCoordinatorHub && (
+          <AssistantHubPanel
+            briefing={briefingSnapshot}
+            dueReminders={dueReminders}
+            googleUserEmail={googleUserEmail}
+            gmailConnected={Boolean(googleAccessToken || gmailServerConnected)}
+            isCoordinating={isCoordinating}
+            isRunningHeartbeat={isRunningHeartbeat}
+            resolvingProposalId={resolvingProposalId}
+            lastCoordSummary={lastCoordSummary}
+            onClose={() => setShowCoordinatorHub(false)}
+            onRunCoordinate={handleRunCoordinate}
+            onRunHeartbeatTick={handleRunHeartbeatTick}
+            onResolveProposal={handleResolveStagedProposal}
+            onAdvanceLogisticsPlan={handleAdvanceLogisticsPlan}
+            onDelegateToChat={(p) => handleSendMessage(p)}
+            onReminderAction={handleReminderBannerAction}
+            onCommitmentDone={handleCommitmentDone}
+            onNoticeAction={handleNoticeAction}
+            onConnectGmail={handleGoogleSignIn}
+            onOpenOperationsDrawer={(tab) => {
+              setOperationsInitialTab(tab === 'continuity' ? 'tasks' : tab || 'comms');
+              setDrawerPanel(tab === 'continuity' ? 'continuity' : 'operations');
+            }}
+          />
+        )}
       </div>
 
       {isDraggingFile && (
@@ -1813,6 +2146,8 @@ export default function App() {
                   initialSubTab={operationsInitialTab}
                   googleUserEmail={googleUserEmail}
                   googleAccessToken={googleAccessToken}
+                  gmailServerConnected={gmailServerConnected}
+                  onGmailServerStatusChange={setGmailServerConnected}
                   onGoogleSignIn={handleGoogleSignIn}
                   onGoogleSignOut={handleGoogleSignOut}
                   onRemindersChanged={(all) =>

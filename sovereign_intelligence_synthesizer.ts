@@ -96,6 +96,70 @@ function normalizeConversationalPrefix(prompt: string): string {
   return current.replace(/[?!.]+$/g, '').trim();
 }
 
+function matchUnifiedCoordinatorIntent(rawPrompt: string): DeterministicRouteMatch | null {
+  const trimmed = normalizeConversationalPrefix(rawPrompt);
+  if (!trimmed) return null;
+
+  // Explicit unified briefings, morning catch-ups, and comms triage
+  if (
+    /^(?:give\s+me\s+(?:a\s+|my\s+)?)?(?:morning|daily|unified|assistant|concise)\s+(?:briefing|catch-?up|summary|overview)(?:\b.*)?$/i.test(
+      trimmed
+    ) ||
+    /^(?:catch\s+me\s+up|what(?:'s|\s+is)\s+on\s+my\s+plate|coordinate\s+(?:my\s+)?(?:day|everything|schedule|plate))(?:\b.*)?$/i.test(
+      trimmed
+    )
+  ) {
+    return {
+      toolName: 'larua_coordinate_workflow',
+      args: { workflow: 'daily_briefing', goal: rawPrompt.trim() }
+    };
+  }
+
+  if (
+    /^(?:triage|check\s+all)\s+(?:my\s+)?(?:messages|communications|comms|inbox\s+and\s+texts?|emails?\s+and\s+(?:texts?|sms))(?:\b.*)?$/i.test(
+      trimmed
+    )
+  ) {
+    return {
+      toolName: 'larua_coordinate_workflow',
+      args: { workflow: 'triage_communications', goal: rawPrompt.trim() }
+    };
+  }
+
+  if (
+    /^(?:resolve|fix|optimize|auto[- ]?prep)\s+(?:my\s+)?(?:schedule(?:\s+conflicts?)?|upcoming\s+plans?|conflicts?\s+and\s+prep)(?:\b.*)?$/i.test(
+      trimmed
+    )
+  ) {
+    return {
+      toolName: 'larua_coordinate_workflow',
+      args: { workflow: 'resolve_schedule', goal: rawPrompt.trim() }
+    };
+  }
+
+  // Compound multi-feature goal (2+ domains joined in one conversational prompt)
+  const lower = trimmed.toLowerCase();
+  const hasClauseConnector = /\b(?:and|then|,)\b/i.test(lower);
+  if (hasClauseConnector) {
+    const domainsMatched = [
+      /\b(email|emails|gmail|inbox)\b/.test(lower),
+      /\b(sms|text|texts)\b/.test(lower),
+      /\b(remind|reminder|reminders)\b/.test(lower),
+      /\b(plan|prep|prepare|logistics|itinerary|schedule|appointment|vet|doctor|meeting|trip)\b/.test(lower),
+      /\b(follow-?up|commitment|remember)\b/.test(lower)
+    ].filter(Boolean).length;
+
+    if (domainsMatched >= 2 && !/^(?:send|draft)\s+(?:an?\s+)?(?:email|sms|text)\b/i.test(lower)) {
+      return {
+        toolName: 'larua_coordinate_workflow',
+        args: { workflow: 'coordinate_goal', goal: rawPrompt.trim() }
+      };
+    }
+  }
+
+  return null;
+}
+
 function matchDeterministicToolIntent(prompt: string): DeterministicRouteMatch | null {
   const rawTrimmed = (prompt || '').trim();
   if (!rawTrimmed) return null;
@@ -196,8 +260,14 @@ function matchDeterministicToolIntent(prompt: string): DeterministicRouteMatch |
     return { toolName: 'larua_search_memory', args: { query: memSearchMatch[1].trim(), limit: 8 } };
   }
 
-  if (/^(?:sms|twilio)\s+status$/i.test(trimmed)) {
+  if (/^(?:sms|twilio|android(?:\s+companion)?)\s+status$/i.test(trimmed)) {
     return { toolName: 'larua_sms_manage', args: { action: 'status' } };
+  }
+  if (/^(?:pair\s+android(?:\s+(?:phone|device|companion))?|android\s+pair)$/i.test(trimmed)) {
+    return { toolName: 'larua_sms_manage', args: { action: 'android_pair' } };
+  }
+  if (/^(?:list|show)\s+(?:paired\s+)?android\s+devices?$/i.test(trimmed)) {
+    return { toolName: 'larua_sms_manage', args: { action: 'android_devices' } };
   }
   if (/^(?:sms|text)\s+history$/i.test(trimmed)) {
     return { toolName: 'larua_sms_manage', args: { action: 'history' } };
@@ -477,7 +547,80 @@ export async function synthesizeSovereignIntelligenceResponse(
   }
 
   // 5.5 Deterministic Tool Router (executes real tools + ActionReceipts when generative inference is unavailable)
-  const toolIntent = matchDeterministicToolIntent(cleanPrompt);
+  // First check single-command exact matches so all legacy Tier 4 routes preserve exact output formatting,
+  // then check unified multi-feature coordination & briefing prompts.
+  const singleToolIntent = matchDeterministicToolIntent(cleanPrompt);
+  const coordIntent = singleToolIntent ? null : matchUnifiedCoordinatorIntent(cleanPrompt);
+  if (coordIntent) {
+    const result = await dispatchCompanionChatTool(coordIntent.toolName, coordIntent.args, {
+      authorizedByUser: context?.authorizedByUser === true,
+      source: 'tier4_unified_coordinator',
+      googleAccessToken: context?.googleAccessToken,
+      customRoot: context?.diagnosticContext?.customBaseDir
+        ? context.diagnosticContext.customBaseDir.replace(/[/\\]\.sovereign_state$/, '')
+        : undefined
+    });
+    const receipt = recordActionReceipt({
+      actionType: 'tool_exec',
+      actor: 'larua-tier4-coordinator',
+      capabilityUsed: coordIntent.toolName,
+      riskLevel: 'low',
+      reversible: true,
+      rawInput: coordIntent.args,
+      summary: result.success
+        ? `Executed unified coordination workflow (${result.data?.workflow || 'briefing'})`
+        : `Unified coordination failed: ${result.error || 'error'}`,
+      outcome: result.success ? 'executed' : 'failed',
+      changedTarget: '.sovereign_state/',
+      provenance: 'Tier 4 unified assistant coordinator'
+    });
+    try {
+      context?.onToolExecuted?.({
+        toolName: coordIntent.toolName,
+        args: coordIntent.args,
+        result,
+        receipt
+      });
+    } catch {
+      // ignore observer errors
+    }
+    if (result.success && result.data) {
+      const d = result.data;
+      if (d.pendingOutboundProposal) {
+        try {
+          context?.onOutboundApprovalRequired?.(d.pendingOutboundProposal);
+        } catch {
+          // ignore
+        }
+      }
+      const actionBullets =
+        Array.isArray(d.coordinatedActions) && d.coordinatedActions.length > 0
+          ? d.coordinatedActions
+              .map((a: any) => `- **${a.label}**${a.detail ? ` — ${a.detail}` : ''}`)
+              .join('\n')
+          : `- ${d.briefing?.summaryLine || 'All active channels and schedules checked.'}`;
+      const lines = [
+        `**Coordinated (${d.workflow.replace('_', ' ')}):** ${d.summary}`,
+        actionBullets
+      ];
+      if (d.briefing) {
+        lines.push(
+          `**Current Snapshot:** ${d.briefing.pendingRemindersCount ?? 0} pending / ${
+            d.briefing.triggeredRemindersCount ?? 0
+          } triggered reminder(s) · ${d.briefing.activeLogisticsPlansCount ?? 0} active plan(s) · ${
+            d.briefing.openCommitments?.length ?? 0
+          } open follow-up(s)`
+        );
+      }
+      if (Array.isArray(d.notes) && d.notes.length > 0) {
+        lines.push(`**Notes:** ${d.notes.join(' | ')}`);
+      }
+      lines.push(`*ActionReceipt:* \`${receipt.id}\``);
+      return lines.join('\n\n');
+    }
+  }
+
+  const toolIntent = singleToolIntent;
   if (toolIntent) {
     const isOutboundSendIntent =
       (toolIntent.toolName === 'larua_email_manage' &&
@@ -490,6 +633,18 @@ export async function synthesizeSovereignIntelligenceResponse(
       toolIntent.args?.confirmedExactParams !== true
     ) {
       const channel = toolIntent.toolName === 'larua_sms_manage' ? 'sms' : 'email';
+      const rawAttachments = Array.isArray(toolIntent.args?.attachments) ? toolIntent.args.attachments : [];
+      const attachmentNames = rawAttachments
+        .map((a: any) => (typeof a === 'string' ? a : typeof a?.filename === 'string' ? a.filename : ''))
+        .filter(Boolean);
+      const attachmentPayloads = rawAttachments
+        .filter((a: any) => a && typeof a === 'object' && typeof a.filename === 'string' && typeof a.dataBase64 === 'string')
+        .slice(0, 5)
+        .map((a: any) => ({
+          filename: String(a.filename),
+          mimeType: typeof a.mimeType === 'string' ? a.mimeType : 'application/octet-stream',
+          dataBase64: String(a.dataBase64)
+        }));
       const preview = await buildScopedCommunicationContext({
         channel,
         action: toolIntent.args?.action === 'reply' ? 'reply' : 'send',
@@ -498,6 +653,7 @@ export async function synthesizeSovereignIntelligenceResponse(
         body: String(toolIntent.args?.body || ''),
         threadId: typeof toolIntent.args?.threadId === 'string' ? toolIntent.args.threadId : undefined,
         inReplyTo: typeof toolIntent.args?.inReplyTo === 'string' ? toolIntent.args.inReplyTo : undefined,
+        attachments: attachmentNames,
         accessToken: context?.googleAccessToken,
         recentConversationMessages: context?.history,
         customBaseDir: context?.diagnosticContext?.customBaseDir
@@ -506,7 +662,13 @@ export async function synthesizeSovereignIntelligenceResponse(
         id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
         channel,
         action: preview.action,
-        exactParams: preview.exactParams,
+        exactParams: {
+          ...preview.exactParams,
+          ...(attachmentPayloads.length > 0 ? { attachmentPayloads } : {}),
+          ...(toolIntent.args?.provider === 'android' || toolIntent.args?.provider === 'twilio'
+            ? { provider: toolIntent.args.provider }
+            : {})
+        },
         contextUsed: preview.contextUsed,
         safety: preview.safety,
         status: 'pending_approval' as const,
@@ -809,7 +971,7 @@ export async function synthesizeSovereignIntelligenceResponse(
       `**Current Continuity & Resources:**`,
       `- **Autobiography & Memory:** ${snap.autobiographicalContinuity.turnCount} turns recorded, ${snap.autobiographicalContinuity.consolidatedMemoriesCount} long-term memories, ${snap.autobiographicalContinuity.experientialEpisodesCount} episodes`,
       `- **Active Responsibilities:** ${snap.activeResponsibilities.pendingRemindersCount} pending reminder(s) (${overdueCount} overdue), ${snap.activeResponsibilities.openCommitmentsCount} open commitment(s), ${snap.activeResponsibilities.activeBoundedTasksCount} active task(s)`,
-      `- **Connected Channels:** Gmail (${snap.connectedResources.gmailSessionConnected ? 'connected in session' : 'sign in with Google per session'}), SMS/Twilio (${snap.connectedResources.smsProviderConfigured ? 'configured on server' : 'awaiting Twilio server env vars'})`
+      `- **Connected Channels:** Gmail (${snap.connectedResources.gmailSessionConnected ? 'connected in session' : 'sign in with Google per session'}), SMS (${snap.connectedResources.smsProviderConfigured ? 'configured' : 'pair your Android phone or configure Twilio gateway'})`
     ].join('\n\n');
   }
 
@@ -849,23 +1011,12 @@ export async function synthesizeSovereignIntelligenceResponse(
 
   // Query Century Memory safely (never expose private encrypted ciphertext or quarantined/erased beliefs as facts)
   let centurySummaryLines: string[] = [];
+  let strongCenturySummaryLines: string[] = [];
   let centuryIntegrityLine = '';
   try {
     const century = getCenturyMemorySystem();
     const hitIds = century.searchIndex(cleanPrompt, 4);
     const nowIso = nowUtcTs();
-
-    for (const id of hitIds) {
-      const rec = century.readRecord(id);
-      if (rec && !rec.encrypted && !rec.quarantinedAt) {
-        centurySummaryLines.push(`- [${rec.layer}] (${rec.recordId}): ${rec.content}`);
-      } else {
-        const sum = century.getSummary(id);
-        if (sum && !sum.erased && !sum.quarantinedAt) {
-          centurySummaryLines.push(`- [summary ${sum.summaryId}]: ${sum.content}`);
-        }
-      }
-    }
 
     const TOPIC_STOPWORDS = new Set([
       'and', 'the', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was', 'one', 'our',
@@ -874,12 +1025,43 @@ export async function synthesizeSovereignIntelligenceResponse(
       'will', 'what', 'when', 'make', 'like', 'time', 'just', 'know', 'take', 'into', 'year', 'your',
       'good', 'some', 'them', 'than', 'then', 'look', 'only', 'come', 'over', 'also', 'back', 'after',
       'work', 'first', 'well', 'even', 'want', 'give', 'most', 'best', 'guess', 'real', 'actual', 'about',
-      'would', 'could', 'should', 'there', 'their', 'which', 'what', 'where', 'okay', 'sure', 'please',
+      'would', 'could', 'should', 'there', 'their', 'which', 'where', 'okay', 'sure', 'please',
       'creating', 'maintaining', 'working', 'version', 'understanding'
     ]);
-    const qTokens = (cleanPrompt.toLowerCase().match(/[a-z0-9_]+/g) || []).filter(
-      (tok) => tok.length >= 4 && !TOPIC_STOPWORDS.has(tok)
+    const qTokens = Array.from(
+      new Set(
+        (cleanPrompt.toLowerCase().match(/[a-z0-9_]+/g) || []).filter(
+          (tok) => tok.length >= 4 && !TOPIC_STOPWORDS.has(tok)
+        )
+      )
     );
+    const isStrongCenturyContentMatch = (content: string): boolean => {
+      if (qTokens.length === 0) return false;
+      const contentLower = content.toLowerCase();
+      const matched = qTokens.filter((tok) => contentLower.includes(tok));
+      return matched.length >= 2 || (qTokens.length === 1 && matched.length === 1 && qTokens[0].length >= 5);
+    };
+
+    for (const id of hitIds) {
+      const rec = century.readRecord(id);
+      if (rec && !rec.encrypted && !rec.quarantinedAt) {
+        const line = `- [${rec.layer}] (${rec.recordId}): ${rec.content}`;
+        centurySummaryLines.push(line);
+        if (isStrongCenturyContentMatch(rec.content)) {
+          strongCenturySummaryLines.push(line);
+        }
+      } else {
+        const sum = century.getSummary(id);
+        if (sum && !sum.erased && !sum.quarantinedAt) {
+          const line = `- [summary ${sum.summaryId}]: ${sum.content}`;
+          centurySummaryLines.push(line);
+          if (isStrongCenturyContentMatch(sum.content)) {
+            strongCenturySummaryLines.push(line);
+          }
+        }
+      }
+    }
+
     for (const topic of century.listTopics()) {
       const topicParts = topic
         .toLowerCase()
@@ -893,7 +1075,9 @@ export async function synthesizeSovereignIntelligenceResponse(
         const active = century.activeBeliefs(topic, nowIso, nowIso);
         for (const b of active) {
           if (!b.encrypted && b.conclusion !== '[erased]') {
-            centurySummaryLines.push(`- [belief ${b.topic}, conf ${Math.round(b.confidence * 100)}%]: ${b.conclusion}`);
+            const line = `- [belief ${b.topic}, conf ${Math.round(b.confidence * 100)}%]: ${b.conclusion}`;
+            centurySummaryLines.push(line);
+            strongCenturySummaryLines.push(line);
           }
         }
       }
@@ -1051,7 +1235,7 @@ export async function synthesizeSovereignIntelligenceResponse(
       directFacts.push(`- ${h.item.content}`);
     }
   }
-  for (const cLine of centurySummaryLines.slice(0, 3)) {
+  for (const cLine of strongCenturySummaryLines.slice(0, 3)) {
     directFacts.push(cLine);
   }
   for (const r of kbHits.slice(0, 3)) {

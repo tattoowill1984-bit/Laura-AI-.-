@@ -212,7 +212,9 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
     ];
 
     for (const p of prompts) {
-      const out = await synthesizeSovereignIntelligenceResponse(p);
+      const out = await synthesizeSovereignIntelligenceResponse(p, {
+        diagnosticContext: { customBaseDir: tempDir }
+      });
       const lower = out.toLowerCase();
       assert.ok(!lower.includes('without any api keys'), `Leaked API key phrase on "${p}"`);
       assert.ok(!lower.includes('external ai model key'), `Leaked API key phrase on "${p}"`);
@@ -225,12 +227,14 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
       history: [
         { role: 'user', content: 'Let us verify our fallback engine plan.' },
         { role: 'model', content: 'Ready to verify.' }
-      ]
+      ],
+      diagnosticContext: { customBaseDir: tempDir }
     });
     assert.ok(recap.includes('fallback engine plan'));
 
     const binaryNotice = await synthesizeSovereignIntelligenceResponse('Inspect this file', {
-      attachments: [{ name: 'diagram.png', mimeType: 'image/png', data: 'AQID', size: 2048 }]
+      attachments: [{ name: 'diagram.png', mimeType: 'image/png', data: 'AQID', size: 2048 }],
+      diagnosticContext: { customBaseDir: tempDir }
     });
     assert.ok(!binaryNotice.toLowerCase().includes('api key'));
     assert.ok(binaryNotice.includes('diagram.png'));
@@ -245,12 +249,16 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
 
   it('7. Built-in Synthesizer answers identity, teaching, check-ins, updates, and memory recall naturally without internal directive leaks', async () => {
     for (const namePrompt of ["What's your name?", 'Do you have a name?', 'Who are you?']) {
-      const reply = await synthesizeSovereignIntelligenceResponse(namePrompt);
+      const reply = await synthesizeSovereignIntelligenceResponse(namePrompt, {
+        diagnosticContext: { customBaseDir: tempDir }
+      });
       assert.ok(reply.includes('Larua'), `Expected Larua in response to "${namePrompt}"`);
       assert.ok(!reply.includes("don't have verified local notes"), `Should not give dead-end reply to "${namePrompt}"`);
     }
 
-    const helpReply = await synthesizeSovereignIntelligenceResponse('What can you help me with? Or teach me?');
+    const helpReply = await synthesizeSovereignIntelligenceResponse('What can you help me with? Or teach me?', {
+      diagnosticContext: { customBaseDir: tempDir }
+    });
     const lowerHelp = helpReply.toLowerCase();
     assert.ok(lowerHelp.includes('explain') || lowerHelp.includes('teach'));
     assert.ok(!lowerHelp.includes('sole decision-maker'));
@@ -261,17 +269,22 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
       history: [
         { role: 'user', content: 'Let us test the response speed now.' },
         { role: 'model', content: 'Ready.' }
-      ]
+      ],
+      diagnosticContext: { customBaseDir: tempDir }
     });
     assert.ok(betterReply.length > 10);
     assert.ok(betterReply.includes('test the response speed'));
 
-    const updateReply = await synthesizeSovereignIntelligenceResponse('I tried reinstalling the fallback engine');
+    const updateReply = await synthesizeSovereignIntelligenceResponse('I tried reinstalling the fallback engine', {
+      diagnosticContext: { customBaseDir: tempDir }
+    });
     assert.ok(!updateReply.toLowerCase().includes('resilience_policy'));
     assert.ok(!updateReply.toLowerCase().includes('executive_sovereignty_mandate'));
     assert.ok(updateReply.toLowerCase().includes('thanks for the update'));
 
-    const memoryReply = await synthesizeSovereignIntelligenceResponse('What do you remember about me?');
+    const memoryReply = await synthesizeSovereignIntelligenceResponse('What do you remember about me?', {
+      diagnosticContext: { customBaseDir: tempDir }
+    });
     assert.ok(
       memoryReply.includes('saved') ||
         memoryReply.includes('Century') ||
@@ -281,7 +294,9 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
   });
 
   it('8. Audit regressions: identity-verification honesty, no bogus question-capture, and no memory-hijack on open questions', async () => {
-    const howKnowsMe = await synthesizeSovereignIntelligenceResponse("Ut how do you actually know it's me?");
+    const howKnowsMe = await synthesizeSovereignIntelligenceResponse("Ut how do you actually know it's me?", {
+      diagnosticContext: { customBaseDir: tempDir }
+    });
     const lowerKnows = howKnowsMe.toLowerCase();
     assert.ok(lowerKnows.includes('local memory') || lowerKnows.includes('password') || lowerKnows.includes('biometrics'));
     assert.ok(!lowerKnows.includes('sole decision-maker'));
@@ -289,7 +304,9 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
 
     const openPhysicsPrompt =
       "Okay, what's your best guess at creating and maintaining an actual real working wormhole? Math version only!";
-    const openReply = await synthesizeSovereignIntelligenceResponse(openPhysicsPrompt);
+    const openReply = await synthesizeSovereignIntelligenceResponse(openPhysicsPrompt, {
+      diagnosticContext: { customBaseDir: tempDir }
+    });
     const lowerOpen = openReply.toLowerCase();
     assert.ok(!lowerOpen.includes('here is what i have on record'));
     assert.ok(!lowerOpen.includes('updated statement v2'));
@@ -359,13 +376,15 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
   it('10. Attachment handling synthesizes text and binary uploads cleanly even with empty prompt', async () => {
     const textContent = Buffer.from('alpha=1\nbeta=2\n', 'utf8').toString('base64');
     const textReply = await synthesizeSovereignIntelligenceResponse('', {
-      attachments: [{ name: 'config.txt', mimeType: 'text/plain', data: textContent, size: 15 }]
+      attachments: [{ name: 'config.txt', mimeType: 'text/plain', data: textContent, size: 15 }],
+      diagnosticContext: { customBaseDir: tempDir }
     });
     assert.ok(textReply.includes('config.txt'));
     assert.ok(textReply.includes('alpha=1'));
 
     const binaryReply = await synthesizeSovereignIntelligenceResponse('', {
-      attachments: [{ name: 'scan.pdf', mimeType: 'application/pdf', data: 'JVBERi0xLjQ=', size: 4096 }]
+      attachments: [{ name: 'scan.pdf', mimeType: 'application/pdf', data: 'JVBERi0xLjQ=', size: 4096 }],
+      diagnosticContext: { customBaseDir: tempDir }
     });
     assert.ok(binaryReply.includes('scan.pdf'));
   });

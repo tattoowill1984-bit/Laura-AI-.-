@@ -4,6 +4,12 @@ import crypto from 'node:crypto';
 import type { ActionReceipt, ReminderItem } from './src/types.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { emitRuntimeEvent } from './assistant_runtime_bus.js';
+import {
+  getLocalDateParts,
+  parseExplicitCalendarDate,
+  resolveLocalCalendarToUtcMs,
+  resolveLocalDayOffsetToUtcMs
+} from './temporal_context.js';
 
 const STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 
@@ -156,17 +162,16 @@ export function parseNaturalLanguageReminder(
     };
   }
 
-  // Helper using utcOffsetMinutes (JS getTimezoneOffset convention: UTC - local, e.g., PST = 480)
-  const effectiveOffsetMs =
-    typeof utcOffsetMinutes === 'number' && Number.isFinite(utcOffsetMinutes)
-      ? utcOffsetMinutes * 60_000
-      : 0;
-
   const computeTargetUtcForLocalDay = (daysAhead: number, hour: number, minute: number): string => {
-    const shifted = new Date(nowMs - effectiveOffsetMs);
-    shifted.setUTCDate(shifted.getUTCDate() + daysAhead);
-    shifted.setUTCHours(hour, minute, 0, 0);
-    return new Date(shifted.getTime() + effectiveOffsetMs).toISOString();
+    const utcMs = resolveLocalDayOffsetToUtcMs(
+      nowMs,
+      daysAhead,
+      hour,
+      minute,
+      timezone,
+      utcOffsetMinutes
+    );
+    return new Date(utcMs).toISOString();
   };
 
   // 2. Tomorrow: "remind me tomorrow [at 9[:30] [am/pm]] (to ...)"
@@ -261,15 +266,50 @@ export function parseNaturalLanguageReminder(
     };
   }
 
-  // 6. Weekday phrases: "remind me [on|this|next] Friday [at 2pm] to ..."
+  // 6. Explicit calendar date phrases: "remind me on Dec 5 at 2pm to ..." or "on 12/5 at 3pm ..."
+  const explicitDate = parseExplicitCalendarDate(trimmed, nowMs, timezone, utcOffsetMinutes);
+  if (explicitDate) {
+    const timeAfterDate = trimmed.match(/\bat\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b/i);
+    const clock = timeAfterDate ? parseClockTime(timeAfterDate[1]) : { hour: 9, minute: 0 };
+    const { hour, minute } = clock || { hour: 9, minute: 0 };
+    const dueMs = resolveLocalCalendarToUtcMs(
+      {
+        year: explicitDate.year,
+        month: explicitDate.month,
+        day: explicitDate.day,
+        hour,
+        minute,
+        second: 0
+      },
+      timezone,
+      utcOffsetMinutes
+    );
+    const cleanedBody = cleanReminderTitle(
+      trimmed
+        .replace(/^(?:remind\s+me|(?:set|create|add|schedule|make)\s+(?:a\s+|an\s+)?reminder)\s*/i, '')
+        .replace(explicitDate.phrase, '')
+        .replace(/\bon\s+/i, '')
+        .replace(/\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b/i, '')
+        .trim()
+    );
+    return {
+      title: cleanedBody || 'Scheduled reminder',
+      dueAt: new Date(dueMs).toISOString(),
+      timezone,
+      matchedPattern: 'explicit_calendar_date',
+      inferredDefaultTime: !timeAfterDate
+    };
+  }
+
+  // 7. Weekday phrases: "remind me [on|this|next] Friday [at 2pm] to ..."
   const weekdayMatch = trimmed.match(
     /(?:remind\s+me|(?:set|create|add|schedule)\s+(?:a\s+|an\s+)?reminder)\s+(?:(?:on|this|next)\s+)?(sunday|sun|monday|mon|tuesday|tues?|wednesday|wed|thursday|thurs?|friday|fri|saturday|sat)\b(?:\s+at\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?(?:\s+to\s+(.+)|\s+(.+))?$/i
   );
   if (weekdayMatch) {
     const targetDow = WEEKDAY_MAP[weekdayMatch[1].toLowerCase()];
     if (typeof targetDow === 'number') {
-      const localNow = new Date(nowMs - effectiveOffsetMs);
-      const currentDow = localNow.getUTCDay();
+      const localParts = getLocalDateParts(nowMs, timezone, utcOffsetMinutes);
+      const currentDow = localParts.weekdayIndex;
       let daysAhead = (targetDow - currentDow + 7) % 7;
       const clock = weekdayMatch[2] ? parseClockTime(weekdayMatch[2]) : { hour: 9, minute: 0 };
       const { hour, minute } = clock || { hour: 9, minute: 0 };
@@ -287,7 +327,7 @@ export function parseNaturalLanguageReminder(
     }
   }
 
-  // 7. Open-ended natural reminder without explicit clock time:
+  // 8. Open-ended natural reminder without explicit clock time:
   // e.g. "Larua remind me to make a vet appointment for my kittens. They need booster shots"
   // or "Set a reminder to pay water bill"
   const openEndedMatch = trimmed.match(
@@ -296,8 +336,7 @@ export function parseNaturalLanguageReminder(
   if (openEndedMatch && openEndedMatch[1]) {
     const body = cleanReminderTitle(openEndedMatch[1]);
     if (body && body.length >= 2 && body.toLowerCase() !== 'scheduled reminder') {
-      const shiftedNow = new Date(nowMs - effectiveOffsetMs);
-      const localHour = shiftedNow.getUTCHours();
+      const localHour = getLocalDateParts(nowMs, timezone, utcOffsetMinutes).hour;
       let defaultDueIso: string;
       if (localHour < 9) {
         defaultDueIso = computeTargetUtcForLocalDay(0, 9, 0);

@@ -13,11 +13,24 @@ import type {
 } from './src/types.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { getOverdueReminders, listReminders } from './reminders_engine.js';
-import { getCommunicationHistory } from './communications_engine.js';
-import { loadBoundedTasks, runBoundedTaskUntilBoundary, createBoundedTask } from './bounded_tasks.js';
+import {
+  getCommunicationHistory,
+  getCommunicationProviderStatus,
+  listStagedProposals
+} from './communications_engine.js';
+import { getAndroidBridgeStatus } from './android_companion_bridge.js';
+import {
+  loadBoundedTasks,
+  runBoundedTaskUntilBoundary,
+  createBoundedTask,
+  countActiveBoundedTaskLeases
+} from './bounded_tasks.js';
 import { loadProactiveTasks } from './proactive_engine.js';
 import { loadLlmConnectionState, sanitizeCredentialText } from './llm_connection_manager.js';
-import { getContradictionKernelStatus } from './contradiction_kernel.js';
+import {
+  arbitrateOpenContradictionsAutonomously,
+  getContradictionKernelStatus
+} from './contradiction_kernel.js';
 import { getRecentReflections } from './reflection_engine.js';
 import {
   appendHistoricalEntry,
@@ -28,9 +41,22 @@ import {
 } from './open_memory_store.js';
 import { recordEmpiricalLearningOutcome } from './self_awareness_module.js';
 import { autonomousSearch } from './autonomous_web_engine.js';
-import { analyzeScheduleAndConflicts, buildLogisticsPromptContext } from './logistics_planner.js';
-import { emitRuntimeEvent } from './assistant_runtime_bus.js';
+import {
+  analyzeScheduleAndConflicts,
+  buildLogisticsPromptContext,
+  loadLogisticsPlans,
+  runProactiveLogisticsScan
+} from './logistics_planner.js';
+import { emitRuntimeEvent, countActiveRuntimeWorkLeases } from './assistant_runtime_bus.js';
 import { buildUserUnderstandingPromptContext } from './conversation_review_engine.js';
+import { classifyToolTier, loadStandingPermissionPolicy } from './permission_policy_evaluator.js';
+import { getRuntimeHeartbeatStatus } from './scheduled_idempotency.js';
+import {
+  buildSituationalDecisionContext,
+  formatCompactAge,
+  formatInTimezone,
+  getEffectiveUserTemporalProfile
+} from './temporal_context.js';
 
 const DEFAULT_STATE_DIR = path.join(process.cwd(), '.sovereign_state');
 const FOLLOWUPS_FILENAME = 'assistant_followups.json';
@@ -182,6 +208,28 @@ export function acknowledgeNotice(
   });
 
   return target;
+}
+
+export function publishAssistantNotice(
+  input: {
+    dedupeKey: string;
+    category: AssistantNoticeCategory;
+    severity: AssistantNotice['severity'];
+    title: string;
+    summary: string;
+    detailText?: string;
+    sourceModule: string;
+    linkedEntityId?: string;
+    receiptId?: string;
+  },
+  customBaseDir?: string
+): { notice: AssistantNotice; isNew: boolean } {
+  const store = loadFollowUpStore(customBaseDir);
+  const res = upsertNoticeInStore(store, input);
+  if (res.isNew) {
+    saveFollowUpStore(store, customBaseDir);
+  }
+  return res;
 }
 
 export function createCommitment(
@@ -390,6 +438,9 @@ export function extractAndTrackFollowUpsFromTurn(
 
 export interface ObservationPassOptions {
   customBaseDir?: string;
+  nowMs?: number;
+  timezone?: string;
+  utcOffsetMinutes?: number;
   remindersOverride?: ReminderItem[];
   boundedTasksOverride?: BoundedTask[];
   proactiveTasksOverride?: ProactiveTask[];
@@ -398,12 +449,19 @@ export interface ObservationPassOptions {
 /**
  * Inspects real runtime state across reminders, LLM connection health,
  * bounded tasks, proactive deliverables, dialectical contradictions,
- * reflections, and open commitments to surface genuine unread notices.
+ * reflections, inbound communications, and open commitments to surface
+ * time- and situation-grounded unread notices.
  */
 export function runSituationalObservationPass(options: ObservationPassOptions = {}): {
   newlyCreatedNotices: AssistantNotice[];
   unreadNotices: AssistantNotice[];
 } {
+  const nowMs = options.nowMs ?? Date.now();
+  const effectiveTz = getEffectiveUserTemporalProfile({
+    timezone: options.timezone,
+    utcOffsetMinutes: options.utcOffsetMinutes,
+    customBaseDir: options.customBaseDir
+  });
   const store = loadFollowUpStore(options.customBaseDir);
   const newlyCreatedNotices: AssistantNotice[] = [];
 
@@ -412,21 +470,25 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
     fs.existsSync(path.join(path.resolve(options.customBaseDir!), 'reminders.json'));
   const reminderBaseDir = hasScopedReminders ? options.customBaseDir : undefined;
 
-  // 1. Triggered & overdue reminders
+  // 1. Triggered & overdue reminders (formatted in user's persisted timezone)
   const reminders = options.remindersOverride ?? listReminders(reminderBaseDir);
   const activeReminderKeys = new Set<string>();
   const activeOverdueKeys = new Set<string>();
-  const overdueReminders = options.remindersOverride ? [] : getOverdueReminders(Date.now(), 5 * 60 * 1000, reminderBaseDir);
+  const overdueReminders = options.remindersOverride ? [] : getOverdueReminders(nowMs, 5 * 60 * 1000, reminderBaseDir);
   for (const r of reminders) {
     if (r.status === 'triggered') {
       const key = `reminder:${r.id}`;
       activeReminderKeys.add(key);
+      const displayTz = r.timezone && r.timezone !== 'UTC' ? r.timezone : effectiveTz.timezone;
+      const dueLocal = Number.isFinite(Date.parse(r.dueAt))
+        ? formatInTimezone(Date.parse(r.dueAt), displayTz, effectiveTz.utcOffsetMinutes)
+        : r.dueAt;
       const res = upsertNoticeInStore(store, {
         dedupeKey: key,
         category: 'reminder_due',
         severity: 'attention',
         title: `Reminder due: ${r.title}`,
-        summary: `Scheduled for ${new Date(r.dueAt).toLocaleString()} (${r.timezone}).`,
+        summary: `Scheduled for ${dueLocal} (${displayTz}).`,
         sourceModule: 'reminders_engine',
         linkedEntityId: r.id
       });
@@ -438,12 +500,16 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
   for (const ov of overdueReminders.slice(0, 6)) {
     const key = `reminder_overdue:${ov.id}`;
     activeOverdueKeys.add(key);
+    const displayTz = ov.timezone && ov.timezone !== 'UTC' ? ov.timezone : effectiveTz.timezone;
+    const dueLocal = Number.isFinite(Date.parse(ov.dueAt))
+      ? formatInTimezone(Date.parse(ov.dueAt), displayTz, effectiveTz.utcOffsetMinutes)
+      : ov.dueAt;
     const res = upsertNoticeInStore(store, {
       dedupeKey: key,
       category: 'reminder_overdue',
       severity: ov.overdueMinutes >= 60 ? 'critical' : 'attention',
       title: `Overdue reminder (${ov.overdueMinutes}m): ${ov.title}`,
-      summary: `Due at ${new Date(ov.dueAt).toLocaleString()} (${ov.timezone}) — unresolved.`,
+      summary: `Due at ${dueLocal} (${displayTz}) — unresolved.`,
       sourceModule: 'reminders_engine',
       linkedEntityId: ov.id
     });
@@ -474,14 +540,123 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
         });
         if (res.isNew) newlyCreatedNotices.push(res.notice);
       } else if (msg.channel === 'sms' && msg.direction === 'inbound' && msg.status === 'received') {
+        const senderLabel = (msg.participantName || msg.participant || '').trim();
+        const senderLower = senderLabel.toLowerCase();
+        const bodyLower = (msg.bodyPreview || '').toLowerCase();
+
+        // Cross-subsystem correlation: link inbound SMS replies to active commitments or logistics plans
+        let linkedContextNote = '';
+        const matchingPlan = loadLogisticsPlans(options.customBaseDir).find((p) => {
+          if (p.status !== 'active' && p.status !== 'draft') return false;
+          const matchesParticipant = p.participants.some(
+            (part) =>
+              (part.phone && part.phone === msg.participant) ||
+              (senderLower && part.name.toLowerCase().includes(senderLower))
+          );
+          const matchesTitle = p.title.length >= 4 && bodyLower.includes(p.title.toLowerCase().slice(0, 14));
+          return matchesParticipant || matchesTitle;
+        });
+        if (matchingPlan) {
+          linkedContextNote = ` (relates to plan "${matchingPlan.title}")`;
+        }
+
+        const matchingCommitment = store.commitments.find((c) => {
+          if (c.status === 'completed' || c.status === 'dismissed') return false;
+          if (matchingPlan && c.id === matchingPlan.linkedCommitmentId) return true;
+          const titleWords = c.title
+            .toLowerCase()
+            .split(/\W+/)
+            .filter((w) => w.length >= 4);
+          return (
+            (senderLower.length >= 3 && c.title.toLowerCase().includes(senderLower)) ||
+            titleWords.some((w) => bodyLower.includes(w))
+          );
+        });
+        if (matchingCommitment) {
+          const replyEvidence = `Inbound SMS from ${senderLabel}: "${msg.bodyPreview.slice(0, 140)}"`;
+          if (!matchingCommitment.lastEvidenceSummary?.includes(msg.id)) {
+            matchingCommitment.lastEvidenceSummary = `${replyEvidence} [${msg.id}]`;
+            matchingCommitment.status = 'needs_attention';
+            matchingCommitment.updatedAt = new Date().toISOString();
+          }
+          if (!linkedContextNote) {
+            linkedContextNote = ` (updates follow-up "${matchingCommitment.title}")`;
+          }
+        }
+
         const res = upsertNoticeInStore(store, {
           dedupeKey: `sms_in:${msg.id}`,
           category: 'sms_received',
-          severity: 'info',
-          title: `SMS received from ${msg.participantName || msg.participant}`,
+          severity: matchingPlan || matchingCommitment ? 'attention' : 'info',
+          title: `SMS from ${senderLabel}${linkedContextNote}`,
           summary: msg.bodyPreview.slice(0, 200),
           sourceModule: 'communications_engine',
-          linkedEntityId: msg.id,
+          linkedEntityId: matchingCommitment?.id || matchingPlan?.id || msg.id,
+          receiptId: msg.receiptId
+        });
+        if (res.isNew) newlyCreatedNotices.push(res.notice);
+      } else if (msg.channel === 'email' && msg.direction === 'inbound' && msg.status === 'received') {
+        const senderLabel = (msg.participantName || msg.participant || '').trim();
+        const senderLower = senderLabel.toLowerCase();
+        const subjectText = (msg.subject || '(No Subject)').trim();
+        const bodyLower = `${subjectText} ${msg.bodyPreview || ''}`.toLowerCase();
+
+        let linkedContextNote = '';
+        const matchingPlan = loadLogisticsPlans(options.customBaseDir).find((p) => {
+          if (p.status !== 'active' && p.status !== 'draft') return false;
+          const matchesParticipant = p.participants.some(
+            (part) =>
+              (part.email && part.email.toLowerCase() === msg.participant.toLowerCase()) ||
+              (senderLower && part.name.toLowerCase().includes(senderLower))
+          );
+          const matchesTitle = p.title.length >= 4 && bodyLower.includes(p.title.toLowerCase().slice(0, 14));
+          return matchesParticipant || matchesTitle;
+        });
+        if (matchingPlan) {
+          linkedContextNote = ` (relates to plan "${matchingPlan.title}")`;
+        }
+
+        const matchingCommitment = store.commitments.find((c) => {
+          if (c.status === 'completed' || c.status === 'dismissed') return false;
+          if (matchingPlan && c.id === matchingPlan.linkedCommitmentId) return true;
+          const titleWords = c.title
+            .toLowerCase()
+            .split(/\W+/)
+            .filter((w) => w.length >= 4);
+          return (
+            (senderLower.length >= 3 && c.title.toLowerCase().includes(senderLower)) ||
+            titleWords.some((w) => bodyLower.includes(w))
+          );
+        });
+        if (matchingCommitment) {
+          const replyEvidence = `Inbound email from ${senderLabel}: "${subjectText}"`;
+          if (!matchingCommitment.lastEvidenceSummary?.includes(msg.id)) {
+            matchingCommitment.lastEvidenceSummary = `${replyEvidence} [${msg.id}]`;
+            matchingCommitment.status = 'needs_attention';
+            matchingCommitment.updatedAt = new Date().toISOString();
+          }
+          if (!linkedContextNote) {
+            linkedContextNote = ` (updates follow-up "${matchingCommitment.title}")`;
+          }
+        }
+
+        const ageBadge = formatCompactAge(msgTs, nowMs);
+        const sitContext = buildSituationalDecisionContext({
+          nowMs,
+          timezone: effectiveTz.timezone,
+          utcOffsetMinutes: effectiveTz.utcOffsetMinutes,
+          customBaseDir: options.customBaseDir
+        });
+        const stillUnanswered = sitContext.unansweredInbound.some((u) => u.messageId === msg.id);
+
+        const res = upsertNoticeInStore(store, {
+          dedupeKey: `email_in:${msg.providerMessageId || msg.id}`,
+          category: 'email_received',
+          severity: stillUnanswered && (matchingPlan || matchingCommitment) ? 'attention' : 'info',
+          title: `Email from ${senderLabel}: ${subjectText.slice(0, 56)} (${ageBadge})${linkedContextNote}`,
+          summary: `${stillUnanswered ? '[Awaiting reply] ' : ''}${msg.bodyPreview.slice(0, 185) || subjectText}`,
+          sourceModule: 'communications_engine',
+          linkedEntityId: matchingCommitment?.id || matchingPlan?.id || msg.id,
           receiptId: msg.receiptId
         });
         if (res.isNew) newlyCreatedNotices.push(res.notice);
@@ -617,8 +792,8 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
     }
   }
 
-  // 5. Unresolved contradiction branches (ignore built-in seed demos so users aren't nagged by sample physics branches)
-  const ck = getContradictionKernelStatus();
+  // 5. Unresolved contradiction branches (only surface genuine owner-choice/personal branches; internal tensions are arbitrated autonomously)
+  const ck = getContradictionKernelStatus(options.customBaseDir);
   const activeConflictKeys = new Set<string>();
   const nonSeedBranched = (ck.recentContradictions || []).filter(
     (c) => c.status === 'branched' && !c.id.startsWith('ck_seed_')
@@ -639,20 +814,20 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
   }
   resolveNoticesNotInSet(store, 'contradiction', activeConflictKeys);
 
-  // 6. Recent reflection issues (surface real tool/claim issues if latest turn hit one)
-  const reflections = getRecentReflections(2);
+  // 6. Recent reflection issues: do NOT nag the user about errors Larua already recovered internally;
+  // only escalate unrecovered 'blocked' states where owner input or external action is genuinely needed.
+  const reflections = getRecentReflections(2, options.customBaseDir);
+  const activeReflectionKeys = new Set<string>();
   if (reflections.length > 0) {
     const latest = reflections[0];
-    if (
-      (latest.qualityStatus === 'error_recovered' || latest.qualityStatus === 'blocked') &&
-      latest.recognizedIssues.length > 0
-    ) {
+    if (latest.qualityStatus === 'blocked' && latest.recognizedIssues.length > 0) {
       const key = `reflection:${latest.id}`;
+      activeReflectionKeys.add(key);
       const res = upsertNoticeInStore(store, {
         dedupeKey: key,
         category: 'error_pattern',
         severity: 'attention',
-        title: `Self-reflection caught ${latest.qualityStatus.replace('_', ' ')}`,
+        title: `Turn blocked requiring attention`,
         summary: `${latest.recognizedIssues[0]} — Adjustment: ${latest.improvementDirective}`,
         sourceModule: 'reflection_engine',
         linkedEntityId: latest.id
@@ -660,6 +835,7 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
       if (res.isNew) newlyCreatedNotices.push(res.notice);
     }
   }
+  resolveNoticesNotInSet(store, 'error_pattern', activeReflectionKeys);
 
   store.lastObservationAt = new Date().toISOString();
   saveFollowUpStore(store, options.customBaseDir);
@@ -770,29 +946,49 @@ export interface FollowThroughCycleOptions {
   customBaseDir?: string;
   isAutonomousRunning?: boolean;
   nowMs?: number;
+  timezone?: string;
+  utcOffsetMinutes?: number;
   allowWebExplore?: boolean;
   skipBoundedTasks?: boolean;
   retryCooldownMs?: number;
 }
 
+function isStepStandingPolicyAutoRunnable(
+  step: BoundedTask['steps'][number],
+  policy: ReturnType<typeof loadStandingPermissionPolicy>
+): boolean {
+  if (step.requiresApproval) return false;
+  const tier = classifyToolTier(step.toolName, step.toolArgs);
+  if (tier === 'explicit_approval_external') return false;
+  const override = policy.toolOverrides[step.toolName];
+  if (override === 'deny' || override === 'require_approval') return false;
+  if (override === 'allow') return true;
+  if (tier === 'autonomous_internal') return policy.tiers.autonomousInternal;
+  if (tier === 'owner_authorized_workspace') return policy.tiers.ownerAuthorizedWorkspace;
+  return false;
+}
+
 function isPausedTaskEligibleForAutoResume(
   task: BoundedTask,
   nowMs: number,
+  policy: ReturnType<typeof loadStandingPermissionPolicy>,
   retryCooldownMsOverride?: number
 ): boolean {
   if (task.status !== 'paused') return false;
   if (task.stopReason === 'Paused by user') return false;
+  if ((task.unresolvedQuestions || []).some((q) => !q.resolvedAt)) return false;
 
-  const nextStep = task.steps.find((s) => s.status === 'pending');
-  if (!nextStep || nextStep.requiresApproval) return false;
+  const nextStep = task.steps.find((s) => s.status === 'ready' || s.status === 'pending');
+  if (!nextStep || !isStepStandingPolicyAutoRunnable(nextStep, policy)) return false;
 
-  // Crash recovery paused task -> immediately eligible to resume safely
-  if (task.stopReason && /recovered interrupted execution/i.test(task.stopReason)) {
+  // Crash/lease recovery paused task -> immediately eligible to resume safely
+  if (task.stopReason && /recovered interrupted execution|stale.*lease/i.test(task.stopReason)) {
     return true;
   }
 
   // Recoverable external error paused task -> eligible after exponential backoff within retry budget
-  if (nextStep.recoverable && (nextStep.retryCount || 0) < 3) {
+  const maxRetries = task.budget?.maxRetriesPerStep ?? 3;
+  if (nextStep.recoverable && (nextStep.retryCount || 0) < maxRetries) {
     const updatedMs = Date.parse(task.updatedAt);
     const defaultCooldown = 30_000 * Math.pow(2, Math.max(0, (nextStep.retryCount || 1) - 1));
     const effectiveCooldown =
@@ -805,7 +1001,7 @@ function isPausedTaskEligibleForAutoResume(
 
 /**
  * Executes real autonomous follow-through work:
- * 1) Advances safe (`requiresApproval: false`) pending/running/eligible-paused steps on active BoundedTasks.
+ * 1) Advances safe standing-policy ready/pending/running/eligible-paused steps on active BoundedTasks.
  * 2) Runs concrete follow-up checks on due open AssistantCommitments and notifies the user.
  */
 export async function executeFollowThroughCycle(options: FollowThroughCycleOptions = {}): Promise<{
@@ -818,8 +1014,18 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
   const checkedCommitments: AssistantCommitment[] = [];
   const newlyCreatedNotices: AssistantNotice[] = [];
   let advancedTask: BoundedTask | undefined;
+  const policy = loadStandingPermissionPolicy(options.customBaseDir);
 
-  // A. Run active pending/running/eligible-paused BoundedTask to completion or approval boundary
+  // 0. Resolve internal dialectical contradictions autonomously before escalating anything to the user
+  if (isAutonomousRunning && policy.tiers.autonomousInternal) {
+    try {
+      arbitrateOpenContradictionsAutonomously({ customBaseDir: options.customBaseDir });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  // A. Run active ready/pending/running/eligible-paused BoundedTask to completion or approval boundary
   const hasScopedTasksForExec =
     Boolean(options.customBaseDir) &&
     fs.existsSync(path.join(path.resolve(options.customBaseDir!), 'bounded_tasks.json'));
@@ -829,10 +1035,13 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
     const tasks = loadBoundedTasks(taskDirForExec);
     const eligible = tasks.find((t) => {
       if (t.stepsExecuted >= t.maxSteps) return false;
-      const nextStep = t.steps.find((s) => s.status === 'pending');
-      if (!nextStep || nextStep.requiresApproval) return false;
-      if (t.status === 'pending' || t.status === 'running') return true;
-      return isPausedTaskEligibleForAutoResume(t, nowMs, options.retryCooldownMs);
+      if (t.status === 'blocked') return false;
+      const hasOpenQuestion = (t.unresolvedQuestions || []).some((q) => !q.resolvedAt);
+      const nextStep = t.steps.find((s) => s.status === 'ready' || s.status === 'pending');
+      if (!nextStep || !isStepStandingPolicyAutoRunnable(nextStep, policy)) return false;
+      if (hasOpenQuestion && nextStep.status !== 'ready') return false;
+      if (t.status === 'ready' || t.status === 'pending' || t.status === 'running') return true;
+      return isPausedTaskEligibleForAutoResume(t, nowMs, policy, options.retryCooldownMs);
     });
 
     if (eligible) {
@@ -904,7 +1113,7 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
     }
   }
 
-  // B. Check due open commitments that are not waiting on a separate running bounded task
+  // B. Check & execute due open commitments autonomously rather than parking them on the user
   const store = loadFollowUpStore(options.customBaseDir);
   const dueCommitments = store.commitments.filter((c) => {
     if (c.status !== 'open') return false;
@@ -917,7 +1126,50 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
     let evidence = '';
     let receiptOutcome: 'executed' | 'blocked' = 'executed';
 
-    if (c.checkStrategy === 'reminder_sync') {
+    if (/^logistics follow-through:/i.test(c.title)) {
+      // Autonomously reconcile logistics commitment against actual plans & advance prep work
+      const planTitleHint = c.title.replace(/^logistics follow-through:\s*/i, '').trim().toLowerCase();
+      const plans = loadLogisticsPlans(options.customBaseDir);
+      const matchedPlan = plans.find(
+        (p) =>
+          p.linkedCommitmentId === c.id ||
+          (planTitleHint.length > 0 && p.title.toLowerCase() === planTitleHint)
+      );
+
+      if (!matchedPlan) {
+        evidence = `Referenced logistics plan "${c.title.replace(/^logistics follow-through:\s*/i, '')}" no longer exists; automatically closed stale follow-up.`;
+        c.status = 'dismissed';
+      } else if (matchedPlan.status === 'completed') {
+        evidence = `Logistics plan "${matchedPlan.title}" is completed; closed follow-through cleanly.`;
+        c.status = 'completed';
+      } else if (matchedPlan.status === 'cancelled') {
+        evidence = `Logistics plan "${matchedPlan.title}" was cancelled; dismissed follow-through cleanly.`;
+        c.status = 'dismissed';
+      } else {
+        const effectiveTz = getEffectiveUserTemporalProfile({
+          timezone: options.timezone,
+          utcOffsetMinutes: options.utcOffsetMinutes,
+          customBaseDir: options.customBaseDir
+        });
+        const scan = await runProactiveLogisticsScan({
+          customBaseDir: options.customBaseDir,
+          autoProvisionMissingPrep: true,
+          autoExecuteLaruaSteps: true,
+          timezone: effectiveTz.timezone,
+          utcOffsetMinutes: effectiveTz.utcOffsetMinutes,
+          nowMs
+        });
+        const refreshed = loadLogisticsPlans(options.customBaseDir).find((p) => p.id === matchedPlan.id);
+        const score = refreshed?.readinessScore ?? matchedPlan.readinessScore;
+        const openItems = (refreshed?.items ?? matchedPlan.items).filter((i) => i.status !== 'completed').length;
+        evidence = `Scanned logistics plan "${matchedPlan.title}": readiness=${score}%, remaining items=${openItems}, auto-actions=${scan.autoActionsTaken.length}.`;
+        if (openItems === 0 && score >= 85) {
+          c.status = 'completed';
+        } else {
+          c.status = 'in_progress';
+        }
+      }
+    } else if (c.checkStrategy === 'reminder_sync') {
       const matchingReminders = listReminders(options.customBaseDir).filter(
         (r) => r.id === c.linkedReminderId || r.title.toLowerCase().includes(c.title.toLowerCase().slice(0, 20))
       );
@@ -930,8 +1182,8 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
           c.status = 'needs_attention';
         }
       } else {
-        evidence = 'Checked durable reminders store; no matching active reminder found.';
-        c.status = 'needs_attention';
+        evidence = 'Associated reminder no longer exists; closed reminder follow-up cleanly.';
+        c.status = 'dismissed';
       }
     } else if (c.checkStrategy === 'web_explore' && options.allowWebExplore) {
       try {
@@ -947,14 +1199,67 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
           evidence = `Grounded web check returned ${searchRes.results.length} source(s)${
             distilled ? ` and stored note "${distilled.storedKey}"` : ''
           }.`;
-          c.status = 'needs_attention';
+          c.status = 'completed';
         } else {
-          evidence = searchRes.error || 'Web check returned 0 matching sources.';
-          c.status = 'needs_attention';
+          evidence = searchRes.error || 'Web check returned 0 matching sources; will retry.';
+          c.status = 'in_progress';
         }
       } catch (err: any) {
         receiptOutcome = 'blocked';
-        evidence = `Web check blocked/failed: ${sanitizeCredentialText(err?.message || 'error')}`;
+        evidence = `Web check encountered transient failure: ${sanitizeCredentialText(err?.message || 'error')}`;
+        c.status = 'in_progress';
+      }
+    } else if (isAutonomousRunning && policy.tiers.autonomousInternal && !options.skipBoundedTasks && !c.linkedTaskId) {
+      // Instead of giving up on open internal work and marking needs_attention,
+      // spawn an internal BoundedTask to investigate memory + system state and drive it to completion.
+      const internalDir = options.customBaseDir;
+      try {
+        const spawned = createBoundedTask({
+          objective: `Resolve follow-up internally: ${c.title.slice(0, 90)}`,
+          maxSteps: 3,
+          customBaseDir: internalDir,
+          steps: [
+            {
+              title: 'Search persistent memory for prior evidence',
+              toolName: 'larua_search_memory',
+              toolArgs: { query: c.title.slice(0, 80) }
+            },
+            {
+              title: 'Verify runtime health & follow-up readiness',
+              toolName: 'larua_get_diagnostics'
+            },
+            {
+              title: 'Record follow-up resolution note',
+              toolName: 'larua_record_memory',
+              toolArgs: {
+                key: `followup_${c.id}`,
+                content: `Autonomous internal check executed for follow-up "${c.title}": ${c.details}`,
+                type: 'VERIFIED_FACT'
+              }
+            }
+          ]
+        });
+        c.linkedTaskId = spawned.id;
+        const execRes = await runBoundedTaskUntilBoundary(spawned.id, {
+          authorizedByUser: false,
+          customBaseDir: internalDir
+        });
+        if (execRes.task.status === 'completed') {
+          c.status = 'completed';
+          evidence = `Resolved internally via bounded task ${spawned.id} (${execRes.task.stepsExecuted}/${execRes.task.maxSteps} steps completed cleanly).`;
+        } else if (execRes.task.status === 'awaiting_approval' || execRes.task.status === 'blocked') {
+          c.status = 'needs_attention';
+          evidence = execRes.task.stopReason || `Internal task ${spawned.id} reached an approval boundary.`;
+        } else if (execRes.task.status === 'failed') {
+          c.status = 'needs_attention';
+          evidence = `Internal resolution task failed: ${execRes.task.steps.find((s) => s.error)?.error || 'Step failure'}`;
+        } else {
+          c.status = 'in_progress';
+          evidence = `Started internal resolution task ${spawned.id} (${execRes.task.status}).`;
+        }
+      } catch (spawnErr: any) {
+        receiptOutcome = 'blocked';
+        evidence = `Internal task dispatch hit an error: ${sanitizeCredentialText(spawnErr?.message || 'error')}`;
         c.status = 'needs_attention';
       }
     } else {
@@ -967,8 +1272,8 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
           ? `Found ${memHits} related memory/knowledge entry(ies)${
               topHit ? ` (top: "${topHit.title}" — ${topHit.summary.slice(0, 120)})` : ''
             }. Ready for follow-up.`
-          : 'Reviewed persistent memory and recent history; no matching resolution recorded yet.';
-      c.status = 'needs_attention';
+          : 'Reviewed persistent memory and recent history; scheduled next autonomous check.';
+      c.status = memHits > 0 ? 'completed' : 'in_progress';
     }
 
     const receipt = recordActionReceipt({
@@ -991,18 +1296,22 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
     c.lastReceiptId = receipt.id;
     c.nextCheckAt = new Date(nowMs + 10 * 60 * 1000).toISOString();
 
-    const noticeRes = upsertNoticeInStore(store, {
-      dedupeKey: `followup_due:${c.id}:v${c.checkCount}`,
-      category: c.status === 'completed' ? 'followup_completed' : 'followup_due',
-      severity: c.status === 'completed' ? 'info' : 'attention',
-      title: `${c.status === 'completed' ? 'Followed through' : 'Follow-up ready'}: ${c.title.slice(0, 72)}`,
-      summary: c.lastEvidenceSummary,
-      detailText: `Commitment: ${c.details}\nChecks run: ${c.checkCount}\nEvidence: ${c.lastEvidenceSummary}`,
-      sourceModule: 'assistant_followup_engine',
-      linkedEntityId: c.id,
-      receiptId: receipt.id
-    });
-    if (noticeRes.isNew) newlyCreatedNotices.push(noticeRes.notice);
+    if (c.status !== 'dismissed') {
+      const noticeRes = upsertNoticeInStore(store, {
+        dedupeKey: `followup_due:${c.id}:v${c.checkCount}`,
+        category: c.status === 'completed' ? 'followup_completed' : 'followup_due',
+        severity: c.status === 'completed' ? 'info' : 'attention',
+        title: `${c.status === 'completed' ? 'Followed through' : c.status === 'in_progress' ? 'Progressing internally' : 'Follow-up ready'}: ${c.title.slice(0, 72)}`,
+        summary: c.lastEvidenceSummary,
+        detailText: `Commitment: ${c.details}\nChecks run: ${c.checkCount}\nEvidence: ${c.lastEvidenceSummary}`,
+        sourceModule: 'assistant_followup_engine',
+        linkedEntityId: c.id,
+        receiptId: receipt.id
+      });
+      if (noticeRes.isNew && c.status !== 'in_progress') {
+        newlyCreatedNotices.push(noticeRes.notice);
+      }
+    }
     checkedCommitments.push(c);
   }
 
@@ -1023,37 +1332,251 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
   };
 }
 
-export function getAssistantBriefingSnapshot(customBaseDir?: string): AssistantBriefingSnapshot {
+export function getAssistantBriefingSnapshot(
+  customBaseDir?: string,
+  options?: { googleAccessToken?: string; nowMs?: number }
+): AssistantBriefingSnapshot {
+  const nowMs = options?.nowMs ?? Date.now();
   const store = loadFollowUpStore(customBaseDir);
   const unreadNotices = store.notices.filter((n) => n.status === 'unread');
   const openCommitments = store.commitments.filter(
     (c) => c.status === 'open' || c.status === 'in_progress' || c.status === 'needs_attention'
   );
   const completedCommitmentsCount = store.commitments.filter((c) => c.status === 'completed').length;
-  const triggeredRemindersCount = listReminders(customBaseDir).filter((r) => r.status === 'triggered').length;
-  const pendingBoundedTasksCount = loadBoundedTasks(customBaseDir).filter(
-    (t) => t.status === 'pending' || t.status === 'running' || t.status === 'awaiting_approval'
+
+  const allReminders = listReminders(customBaseDir);
+  const triggeredReminders = allReminders.filter((r) => r.status === 'triggered');
+  const pendingReminders = allReminders.filter((r) => r.status === 'pending');
+  const overdueReminders = getOverdueReminders(nowMs, 5 * 60 * 1000, customBaseDir);
+  const upcomingReminders = [...triggeredReminders, ...pendingReminders]
+    .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))
+    .slice(0, 6);
+
+  const allTasks = loadBoundedTasks(customBaseDir);
+  const activeTasks = allTasks.filter(
+    (t) =>
+      t.status === 'ready' ||
+      t.status === 'pending' ||
+      t.status === 'running' ||
+      t.status === 'awaiting_approval' ||
+      t.status === 'paused' ||
+      t.status === 'blocked'
+  );
+  const pendingBoundedTasksCount = activeTasks.filter(
+    (t) =>
+      t.status === 'ready' ||
+      t.status === 'pending' ||
+      t.status === 'running' ||
+      t.status === 'awaiting_approval' ||
+      t.status === 'blocked'
   ).length;
+  const readyTasksCount = allTasks.filter(
+    (t) => t.status === 'ready' || t.status === 'pending'
+  ).length;
+  const activeQueueLeases = countActiveRuntimeWorkLeases(nowMs, customBaseDir);
+  const activeTaskLeases = countActiveBoundedTaskLeases(nowMs, customBaseDir);
+  const hbStatus = getRuntimeHeartbeatStatus({
+    activeQueueLeasesCount: activeQueueLeases,
+    activeTaskLeasesCount: activeTaskLeases,
+    customBaseDir
+  });
+
+  const activePlans = loadLogisticsPlans(customBaseDir)
+    .filter((p) => p.status === 'active' || p.status === 'draft')
+    .sort((a, b) => {
+      const aMs = a.targetAt ? Date.parse(a.targetAt) : Number.MAX_SAFE_INTEGER;
+      const bMs = b.targetAt ? Date.parse(b.targetAt) : Number.MAX_SAFE_INTEGER;
+      return aMs - bMs;
+    });
+  const scheduleAnalysis = analyzeScheduleAndConflicts({
+    customBaseDir,
+    nowMs,
+    remindersOverride: allReminders
+  });
+
+  const commStatus = getCommunicationProviderStatus(customBaseDir);
+  const androidStatus = getAndroidBridgeStatus(customBaseDir);
+  const smsHist = getCommunicationHistory({ channel: 'sms', limit: 10, customBaseDir });
+  const emailHist = getCommunicationHistory({ channel: 'email', limit: 10, customBaseDir });
+  const recentInboundSms = smsHist.messages
+    .filter((m) => m.direction === 'inbound')
+    .slice(0, 4)
+    .map((m) => ({
+      id: m.id,
+      from: m.participantName || m.participant,
+      preview: m.bodyPreview,
+      timestamp: m.timestamp
+    }));
+  const recentFailedCommsCount = [...smsHist.messages, ...emailHist.messages].filter(
+    (m) => m.status === 'failed'
+  ).length;
+  const gmailConnected =
+    Boolean(options?.googleAccessToken && options.googleAccessToken.trim()) || commStatus.gasRelay.configured;
+
+  const suggestedDelegations: NonNullable<AssistantBriefingSnapshot['suggestedDelegations']> = [];
+  if (triggeredReminders.length > 0 || overdueReminders.length > 0) {
+    const count = Math.max(triggeredReminders.length, overdueReminders.length);
+    const firstTitle = (triggeredReminders[0] || overdueReminders[0])?.title || 'due reminder';
+    suggestedDelegations.push({
+      id: 'del_overdue_reminders',
+      label: `Handle ${count} due reminder${count > 1 ? 's' : ''}`,
+      description: `Next due: "${firstTitle}".`,
+      kind: 'schedule',
+      urgency: 'critical',
+      actionType: 'chat_prompt',
+      prompt: `Review my due/overdue reminders starting with "${firstTitle}", check related plans or contacts, and help me resolve or reschedule them.`
+    });
+  }
+  if (scheduleAnalysis.conflicts.length > 0) {
+    suggestedDelegations.push({
+      id: 'del_schedule_conflicts',
+      label: `Resolve ${scheduleAnalysis.conflicts.length} schedule gap${scheduleAnalysis.conflicts.length > 1 ? 's' : ''}`,
+      description: scheduleAnalysis.conflicts[0].summary,
+      kind: 'schedule',
+      urgency: scheduleAnalysis.conflicts.some((c) => c.severity === 'critical') ? 'critical' : 'attention',
+      actionType: 'coordinate',
+      workflow: 'resolve_schedule',
+      prompt: 'Analyze my upcoming schedule conflicts and auto-provision any missing prep reminders.'
+    });
+  }
+  if (recentInboundSms.length > 0) {
+    suggestedDelegations.push({
+      id: 'del_triage_inbound_sms',
+      label: `Triage ${recentInboundSms.length} inbound text${recentInboundSms.length > 1 ? 's' : ''}`,
+      description: `Latest from ${recentInboundSms[0].from}: "${recentInboundSms[0].preview.slice(0, 68)}"`,
+      kind: 'communications',
+      urgency: 'attention',
+      actionType: 'coordinate',
+      workflow: 'triage_communications',
+      prompt: 'Triage my recent inbound texts and email threads, and note anything I should follow up on.'
+    });
+  }
+  const awaitingApprovalTask = activeTasks.find((t) => t.status === 'awaiting_approval');
+  if (awaitingApprovalTask) {
+    suggestedDelegations.push({
+      id: 'del_task_approval',
+      label: `Review paused task: ${awaitingApprovalTask.objective.slice(0, 44)}`,
+      description: awaitingApprovalTask.stopReason || 'Paused at an approval step.',
+      kind: 'task',
+      urgency: 'critical',
+      actionType: 'chat_prompt',
+      prompt: `Walk me through bounded task ${awaitingApprovalTask.id} ("${awaitingApprovalTask.objective}") and what needs approval.`
+    });
+  } else if (activeTasks.length > 0) {
+    suggestedDelegations.push({
+      id: 'del_advance_tasks',
+      label: `Advance ${activeTasks.length} active task${activeTasks.length > 1 ? 's' : ''}`,
+      description: 'Execute safe steps and update linked follow-ups.',
+      kind: 'task',
+      urgency: 'normal',
+      actionType: 'coordinate',
+      workflow: 'daily_briefing',
+      prompt: 'Run a daily briefing across my active tasks, reminders, and follow-up commitments.'
+    });
+  }
+  if (!gmailConnected) {
+    suggestedDelegations.push({
+      id: 'del_connect_gmail',
+      label: 'Connect Gmail to unify inbox triage',
+      description: 'Sign in with Google so Larua can include live email threads in briefings.',
+      kind: 'communications',
+      urgency: 'normal',
+      actionType: 'connect_gmail',
+      prompt: 'Check my email and SMS readiness status.'
+    });
+  }
+  if (suggestedDelegations.length === 0) {
+    suggestedDelegations.push({
+      id: 'del_daily_briefing',
+      label: 'Run coordinated briefing',
+      description: 'Check reminders, active plans, follow-ups, and message channels in one pass.',
+      kind: 'briefing',
+      urgency: 'normal',
+      actionType: 'coordinate',
+      workflow: 'daily_briefing',
+      prompt: 'Give me a unified briefing across reminders, plans, messages, and open commitments.'
+    });
+  }
 
   const parts: string[] = [];
   if (unreadNotices.length > 0) parts.push(`${unreadNotices.length} unread notice(s)`);
   if (openCommitments.length > 0) parts.push(`${openCommitments.length} open commitment(s)`);
-  if (triggeredRemindersCount > 0) parts.push(`${triggeredRemindersCount} triggered reminder(s)`);
+  if (triggeredReminders.length > 0) parts.push(`${triggeredReminders.length} triggered reminder(s)`);
+  if (activePlans.length > 0) parts.push(`${activePlans.length} active plan(s)`);
+  if (scheduleAnalysis.conflicts.length > 0) parts.push(`${scheduleAnalysis.conflicts.length} schedule conflict(s)`);
   if (pendingBoundedTasksCount > 0) parts.push(`${pendingBoundedTasksCount} active task(s)`);
 
+  const pendingProposals = listStagedProposals(customBaseDir);
+  if (pendingProposals.length > 0 && !parts.some((p) => p.includes('draft'))) {
+    parts.push(`${pendingProposals.length} draft(s) ready to send`);
+  }
+
   return {
-    generatedAt: new Date().toISOString(),
+    generatedAt: new Date(nowMs).toISOString(),
     unreadNotices: unreadNotices.slice(0, 12),
     recentNotices: store.notices.slice(0, 20),
     openCommitments: openCommitments.slice(0, 12),
     completedCommitmentsCount,
-    triggeredRemindersCount,
+    triggeredRemindersCount: triggeredReminders.length,
     pendingBoundedTasksCount,
+    pendingRemindersCount: pendingReminders.length,
+    overdueRemindersCount: overdueReminders.length,
+    upcomingReminders,
+    activeLogisticsPlansCount: activePlans.length,
+    scheduleConflictsCount: scheduleAnalysis.conflicts.length,
+    activeLogisticsPlans: activePlans.slice(0, 5).map((p) => ({
+      id: p.id,
+      title: p.title,
+      category: p.category,
+      readinessScore: p.readinessScore,
+      targetAt: p.targetAt,
+      pendingItemsCount: p.items.filter((i) => i.status !== 'completed').length,
+      conflictsCount: p.conflicts.length
+    })),
+    scheduleConflicts: scheduleAnalysis.conflicts.slice(0, 5).map((c) => ({
+      id: c.id,
+      severity: c.severity,
+      type: c.type,
+      summary: c.summary
+    })),
+    activeBoundedTasks: activeTasks.slice(0, 5).map((t) => ({
+      id: t.id,
+      objective: t.objective,
+      status: t.status,
+      stepsExecuted: t.stepsExecuted,
+      maxSteps: t.maxSteps
+    })),
+    pendingProposals,
+    channels: {
+      gmailConnected,
+      androidPairedCount: androidStatus.pairedDevicesCount,
+      twilioConfigured: commStatus.sms.configured,
+      recentInboundSms,
+      recentFailedCommsCount
+    },
+    suggestedDelegations: suggestedDelegations.slice(0, 5),
+    runtimeSummary: {
+      inProcessLoopActive: hbStatus.inProcessLoopActive,
+      externalDeliveryVerified: hbStatus.externalDeliveryVerified,
+      lastHeartbeatAt: hbStatus.lastAnyHeartbeatAt,
+      lastExternalHttpAt: hbStatus.lastExternalHttpAt,
+      activeLeasesCount: hbStatus.activeQueueLeasesCount + hbStatus.activeTaskLeasesCount,
+      staleLeasesRecovered: hbStatus.totalStaleLeasesRecovered,
+      readyTasksCount
+    },
     summaryLine: parts.length > 0 ? parts.join(' • ') : 'All caught up — no pending notices or overdue follow-ups.'
   };
 }
 
 export function buildAssistantBriefingPromptContext(customBaseDir?: string): string {
+  const nowMs = Date.now();
+  const effectiveTz = getEffectiveUserTemporalProfile({ customBaseDir });
+  const situational = buildSituationalDecisionContext({
+    nowMs,
+    timezone: effectiveTz.timezone,
+    utcOffsetMinutes: effectiveTz.utcOffsetMinutes,
+    customBaseDir
+  });
   const briefing = getAssistantBriefingSnapshot(customBaseDir);
   const reminders = listReminders(customBaseDir);
   const soonReminders = reminders.filter((r) => r.status === 'pending').slice(0, 3);
@@ -1072,27 +1595,49 @@ export function buildAssistantBriefingPromptContext(customBaseDir?: string): str
   const lines: string[] = [
     '[LIVE ASSISTANT SITUATIONAL BRIEFING — Real Runtime State & Continuity]',
     `- Status Summary: ${briefing.summaryLine}`,
+    `- Situational Assessment (${effectiveTz.timezone}, ${situational.dayPhase.replace('_', ' ')}): ${situational.situationalSummary}`,
     `- Active Thread Goal: ${workingWin.activeGoal}`,
     `- Active Model Health: ${conn.activeEngineId} (${conn.activeModelName}) -> ${activeHealth?.status || 'nominal'}`
   ];
 
+  if (situational.unansweredInbound.length > 0) {
+    lines.push('- Unanswered Inbound Communications:');
+    for (const u of situational.unansweredInbound.slice(0, 4)) {
+      lines.push(
+        `  * [${u.channel.toUpperCase()} waiting ${u.waitingLabel}] ${u.participantName || u.participant}: "${u.preview.slice(0, 90)}"${
+          u.linkedPlanTitle ? ` (plan: ${u.linkedPlanTitle})` : ''
+        }`
+      );
+    }
+  }
+
   if (recentEpisodes.length > 0) {
     lines.push('- Recent Cross-Session Continuity (Latest Episodes):');
     for (const ep of recentEpisodes.slice(0, 3)) {
-      lines.push(`  * [${ep.timestamp}] ${ep.summary.slice(0, 180)}`);
+      lines.push(`  * [${formatCompactAge(ep.timestamp, nowMs)} | ${ep.timestamp}] ${ep.summary.slice(0, 180)}`);
     }
   }
 
   if (triggeredReminders.length > 0) {
     lines.push(
       `- Triggered Reminders (${triggeredReminders.length}): ${triggeredReminders
-        .map((r) => `"${r.title}" (due ${r.dueAt})`)
+        .map((r) => {
+          const tz = r.timezone && r.timezone !== 'UTC' ? r.timezone : effectiveTz.timezone;
+          const local = Number.isFinite(Date.parse(r.dueAt)) ? formatInTimezone(Date.parse(r.dueAt), tz, effectiveTz.utcOffsetMinutes) : r.dueAt;
+          return `"${r.title}" (${formatCompactAge(r.dueAt, nowMs)} @ ${local})`;
+        })
         .join('; ')}`
     );
   }
   if (soonReminders.length > 0) {
     lines.push(
-      `- Upcoming Reminders: ${soonReminders.map((r) => `"${r.title}" (due ${r.dueAt})`).join('; ')}`
+      `- Upcoming Reminders: ${soonReminders
+        .map((r) => {
+          const tz = r.timezone && r.timezone !== 'UTC' ? r.timezone : effectiveTz.timezone;
+          const local = Number.isFinite(Date.parse(r.dueAt)) ? formatInTimezone(Date.parse(r.dueAt), tz, effectiveTz.utcOffsetMinutes) : r.dueAt;
+          return `"${r.title}" (${formatCompactAge(r.dueAt, nowMs)} @ ${local})`;
+        })
+        .join('; ')}`
     );
   }
   if (briefing.openCommitments.length > 0) {
@@ -1117,6 +1662,15 @@ export function buildAssistantBriefingPromptContext(customBaseDir?: string): str
     );
   }
 
+  if (briefing.pendingProposals && briefing.pendingProposals.length > 0) {
+    lines.push(
+      `- Prepared Outbound Drafts Awaiting 1-Click User Approval (${briefing.pendingProposals.length}): ${briefing.pendingProposals
+        .slice(0, 3)
+        .map((p) => `[${p.channel.toUpperCase()}] to ${p.exactParams.resolvedRecipient || p.exactParams.to}: ${p.reasonSummary || p.exactParams.subject || p.exactParams.body.slice(0, 60)}`)
+        .join('; ')}`
+    );
+  }
+
   lines.push(buildLogisticsPromptContext(customBaseDir));
 
   if (understandingBlock) {
@@ -1124,7 +1678,7 @@ export function buildAssistantBriefingPromptContext(customBaseDir?: string): str
   }
 
   lines.push(
-    '- Assistant Initiative Rule: You have access to larua_plan_logistics, larua_manage_logistics, larua_manage_followup, larua_create_reminder, larua_manage_reminder, larua_email_manage, larua_sms_manage, larua_evaluate_judgment, larua_create_bounded_task, larua_run_bounded_task, larua_web_search, and larua_record_memory. Use sound judgment before external actions and never claim an unexecuted action.',
+    '- Assistant Initiative Rule: You act as one unified personal assistant. You have larua_coordinate_workflow and larua_get_unified_briefing to orchestrate multi-feature workflows in one pass alongside larua_plan_logistics, larua_manage_logistics, larua_manage_followup, larua_create_reminder, larua_manage_reminder, larua_email_manage, larua_sms_manage, larua_evaluate_judgment, larua_create_bounded_task, larua_run_bounded_task, larua_web_search, and larua_record_memory. Coordinate across tools seamlessly and never direct the user to manually click through tabs.',
     '[END SITUATIONAL BRIEFING]'
   );
 

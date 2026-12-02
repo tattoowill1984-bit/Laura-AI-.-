@@ -644,22 +644,28 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
   });
 
   it('8. End-to-end autonomy: runToCompletion tasks, full follow-through, conversational Tier 4 routing, and OpenAI turn-cap summary', async () => {
-    // A. larua_create_bounded_task with runToCompletion: true executes all planned steps immediately
-    const created = await dispatchCompanionChatTool(
-      'larua_create_bounded_task',
-      { objective: 'Audit package.json readiness', maxSteps: 5, runToCompletion: true },
-      { authorizedByUser: true, source: 'test_end_to_end' }
-    );
-    assert.equal(created.success, true);
-    assert.equal(created.data.status, 'completed');
-    assert.ok(created.data.stepsExecuted >= 2);
-    assert.ok(Array.isArray(created.data.receipts) && created.data.receipts.length >= 2);
-    deleteBoundedTask(created.data.id);
+    // A. larua_create_bounded_task with runToCompletion: true executes all planned steps immediately (isolated via customRoot)
+    const testWorkspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'larua-e2e-ws-'));
+    try {
+      fs.writeFileSync(path.join(testWorkspaceRoot, 'package.json'), JSON.stringify({ name: 'larua-test', version: '1.0.0' }), 'utf8');
+      const created = await dispatchCompanionChatTool(
+        'larua_create_bounded_task',
+        { objective: 'Audit package.json readiness', maxSteps: 5, runToCompletion: true },
+        { authorizedByUser: true, source: 'test_end_to_end', customRoot: testWorkspaceRoot }
+      );
+      assert.equal(created.success, true);
+      assert.equal(created.data.status, 'completed');
+      assert.ok(created.data.stepsExecuted >= 2);
+      assert.ok(Array.isArray(created.data.receipts) && created.data.receipts.length >= 2);
+    } finally {
+      fs.rmSync(testWorkspaceRoot, { recursive: true, force: true });
+    }
 
     // B. executeFollowThroughCycle runs an entire multi-step bounded task to completion instead of dribbling 1 step
     const multiStepTask = createBoundedTask({
       objective: 'Verify follow-through finishes all steps',
       maxSteps: 4,
+      customBaseDir: tmpBaseDir,
       steps: [
         { title: 'Step 1 health', toolName: 'larua_get_health' },
         { title: 'Step 2 diagnostics', toolName: 'larua_get_diagnostics' }
@@ -669,9 +675,9 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
     assert.equal(ft.advancedTask?.id, multiStepTask.id);
     assert.equal(ft.advancedTask?.status, 'completed');
     assert.equal(ft.advancedTask?.stepsExecuted, 2);
-    const reloaded = loadBoundedTasks().find((t) => t.id === multiStepTask.id);
+    const reloaded = loadBoundedTasks(tmpBaseDir).find((t) => t.id === multiStepTask.id);
     assert.equal(reloaded?.status, 'completed');
-    deleteBoundedTask(multiStepTask.id);
+    deleteBoundedTask(multiStepTask.id, tmpBaseDir);
 
     // C. Conversational Tier 4 routing tolerates polite prefixes and routes assistant tools deterministically
     const observed: string[] = [];

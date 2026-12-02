@@ -178,36 +178,50 @@ const SEED_CONTRADICTIONS: ContradictionItem[] = [
   }
 ];
 
-function ensureStorage(): void {
-  if (!fs.existsSync(STORAGE_PATH)) {
-    fs.mkdirSync(STORAGE_PATH, { recursive: true });
+function resolveContradictionPaths(customBaseDir?: string): { storageDir: string; filePath: string } {
+  const storageDir = path.resolve(customBaseDir || STORAGE_PATH);
+  return {
+    storageDir,
+    filePath: path.join(storageDir, 'contradictions.json')
+  };
+}
+
+function ensureStorage(customBaseDir?: string): void {
+  const { storageDir, filePath } = resolveContradictionPaths(customBaseDir);
+  if (!fs.existsSync(storageDir)) {
+    fs.mkdirSync(storageDir, { recursive: true });
   }
-  if (!fs.existsSync(CONTRADICTIONS_PATH)) {
-    fs.writeFileSync(CONTRADICTIONS_PATH, JSON.stringify(SEED_CONTRADICTIONS, null, 2), 'utf8');
+  if (!fs.existsSync(filePath)) {
+    fs.writeFileSync(filePath, JSON.stringify(SEED_CONTRADICTIONS, null, 2), 'utf8');
   }
 }
 
-// In-Memory cache of contradictions
+// In-Memory cache of contradictions for default storage only
 let cachedContradictions: ContradictionItem[] | null = null;
 
-export function loadContradictions(): ContradictionItem[] {
-  ensureStorage();
-  if (cachedContradictions) return cachedContradictions;
+export function loadContradictions(customBaseDir?: string): ContradictionItem[] {
+  ensureStorage(customBaseDir);
+  const { filePath } = resolveContradictionPaths(customBaseDir);
+  if (!customBaseDir && cachedContradictions) return cachedContradictions;
   try {
-    const raw = fs.readFileSync(CONTRADICTIONS_PATH, 'utf8');
+    const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = JSON.parse(raw);
-    cachedContradictions = Array.isArray(parsed) ? parsed : SEED_CONTRADICTIONS;
+    const loaded = Array.isArray(parsed) ? parsed : SEED_CONTRADICTIONS;
+    if (!customBaseDir) cachedContradictions = loaded;
+    return loaded;
   } catch {
-    cachedContradictions = [...SEED_CONTRADICTIONS];
+    const fallback = [...SEED_CONTRADICTIONS];
+    if (!customBaseDir) cachedContradictions = fallback;
+    return fallback;
   }
-  return cachedContradictions;
 }
 
-export function persistContradictions(items: ContradictionItem[]): void {
-  ensureStorage();
-  cachedContradictions = items;
+export function persistContradictions(items: ContradictionItem[], customBaseDir?: string): void {
+  ensureStorage(customBaseDir);
+  const { filePath } = resolveContradictionPaths(customBaseDir);
+  if (!customBaseDir) cachedContradictions = items;
   try {
-    fs.writeFileSync(CONTRADICTIONS_PATH, JSON.stringify(items, null, 2), 'utf8');
+    fs.writeFileSync(filePath, JSON.stringify(items, null, 2), 'utf8');
   } catch (err) {
     console.warn('[ContradictionKernel] Notice writing ledger:', err);
   }
@@ -216,8 +230,11 @@ export function persistContradictions(items: ContradictionItem[]): void {
 /**
  * Record a new contradiction into the kernel ledger
  */
-export function recordContradiction(item: Omit<ContradictionItem, 'id' | 'timestamp'>): ContradictionItem {
-  const all = loadContradictions();
+export function recordContradiction(
+  item: Omit<ContradictionItem, 'id' | 'timestamp'>,
+  opts?: { customBaseDir?: string }
+): ContradictionItem {
+  const all = [...loadContradictions(opts?.customBaseDir)];
   const normA = (item.sourceA?.content || '').trim().toLowerCase();
   const normB = (item.sourceB?.content || '').trim().toLowerCase();
   const normTitle = (item.title || '').trim().toLowerCase();
@@ -239,7 +256,7 @@ export function recordContradiction(item: Omit<ContradictionItem, 'id' | 'timest
       timestamp: new Date().toISOString()
     };
     all[existingIdx] = updated;
-    persistContradictions(all);
+    persistContradictions(all, opts?.customBaseDir);
     return updated;
   }
 
@@ -249,7 +266,7 @@ export function recordContradiction(item: Omit<ContradictionItem, 'id' | 'timest
     ...item
   };
   all.unshift(newItem);
-  persistContradictions(all.slice(0, 150)); // maintain last 150
+  persistContradictions(all.slice(0, 150), opts?.customBaseDir); // maintain last 150
   return newItem;
 }
 
@@ -412,7 +429,7 @@ export function resolveContradiction(
   branches?: ContradictionBranch[],
   opts?: { customBaseDir?: string; syncCentury?: boolean }
 ): ContradictionItem | null {
-  const all = loadContradictions();
+  const all = [...loadContradictions(opts?.customBaseDir)];
   const index = all.findIndex(c => c.id === id);
   if (index === -1) return null;
 
@@ -431,7 +448,7 @@ export function resolveContradiction(
     : `Resolved via ${protocol} protocol at ${new Date().toISOString()}`;
 
   all[index] = item;
-  persistContradictions(all);
+  persistContradictions(all, opts?.customBaseDir);
   return item;
 }
 
@@ -671,7 +688,10 @@ Respond ONLY with valid JSON in this exact structure:
             const enforced = enforceDialecticalOutcome(item, enforcementOpts);
             if (enforced.enforced) {
               item.appliedActionNotes = `${enforced.summary} [Receipt: ${enforced.receiptId}]`;
-              persistContradictions(loadContradictions().map((c) => (c.id === item.id ? item : c)));
+              persistContradictions(
+                loadContradictions(input.customBaseDir).map((c) => (c.id === item.id ? item : c)),
+                input.customBaseDir
+              );
             }
 
             return {
@@ -692,31 +712,47 @@ Respond ONLY with valid JSON in this exact structure:
     }
 
     // Heuristic Contextualization / Branching Fallback
-    const heuristicProtocol: ContradictionProtocol = 
-      prompt.toLowerCase().includes('paradox') || prompt.toLowerCase().includes('versus') ? 'BRANCH' : 'CONTEXTUALIZE';
+    const hasParadox = prompt.toLowerCase().includes('paradox');
+    const isDirectComparison = prompt.toLowerCase().includes('versus') || prompt.toLowerCase().includes('vs');
+    const hasDrift = prompt.toLowerCase().includes('deprecated') || prompt.toLowerCase().includes('superseded');
+    const hasNegation = prompt.toLowerCase().includes('false') || prompt.toLowerCase().includes('impossible') || prompt.toLowerCase().includes('refutes');
 
-    const item = recordContradiction({
-      title: 'Dialectical Inquiry Conflict Analysis',
-      sourceA: {
-        type: 'claim',
-        content: prompt.slice(0, 180),
-        source: 'User Prompt Proposition',
-        confidence: 0.85
+    const heuristicProtocol: ContradictionProtocol =
+      isDirectComparison && !hasParadox && !hasDrift
+        ? 'CONTEXTUALIZE'
+        : hasDrift
+        ? 'REVISE'
+        : hasNegation
+        ? 'REJECT'
+        : hasParadox
+        ? 'BRANCH'
+        : 'CONTEXTUALIZE';
+
+    const item = recordContradiction(
+      {
+        title: 'Dialectical Inquiry Conflict Analysis',
+        sourceA: {
+          type: 'claim',
+          content: prompt.slice(0, 180),
+          source: 'User Prompt Proposition',
+          confidence: 0.85
+        },
+        sourceB: {
+          type: 'evidence',
+          content: observation || 'Empirical ground truth and boundary constraints',
+          source: 'Knowledge Base',
+          confidence: 0.90
+        },
+        conflictType: 'domain_boundary',
+        severity: 'medium',
+        analysis: 'Opposing claims or dialectical perspectives require explicit domain contextualization to prevent artificial synthesis.',
+        antiConsensusDirective: 'ANTI-CONSENSUS ENFORCED: State the boundaries for each proposition separately. Avoid vague blending.',
+        protocol: heuristicProtocol,
+        resolution: `Maintained explicit domain separation under ${heuristicProtocol} protocol.`,
+        status: heuristicProtocol === 'BRANCH' ? 'branched' : 'resolved'
       },
-      sourceB: {
-        type: 'evidence',
-        content: observation || 'Empirical ground truth and boundary constraints',
-        source: 'Knowledge Base',
-        confidence: 0.90
-      },
-      conflictType: 'domain_boundary',
-      severity: 'medium',
-      analysis: 'Opposing claims or dialectical perspectives require explicit domain contextualization to prevent artificial synthesis.',
-      antiConsensusDirective: 'ANTI-CONSENSUS ENFORCED: State the boundaries for each proposition separately. Avoid vague blending.',
-      protocol: heuristicProtocol,
-      resolution: `Maintained explicit domain separation under ${heuristicProtocol} protocol.`,
-      status: heuristicProtocol === 'BRANCH' ? 'branched' : 'resolved'
-    });
+      { customBaseDir: input.customBaseDir }
+    );
 
     return {
       detected: true,
@@ -741,8 +777,8 @@ Respond ONLY with valid JSON in this exact structure:
 /**
  * Returns telemetry status & metrics for the Contradiction Kernel
  */
-export function getContradictionKernelStatus(): ContradictionKernelStatus {
-  const all = loadContradictions();
+export function getContradictionKernelStatus(customBaseDir?: string): ContradictionKernelStatus {
+  const all = loadContradictions(customBaseDir);
 
   const metrics: ContradictionKernelMetrics = {
     totalConflictsDetected: all.length,
@@ -768,7 +804,99 @@ export function getContradictionKernelStatus(): ContradictionKernelStatus {
   };
 }
 
-export function getContradictionLedger(limit = 50): ContradictionItem[] {
-  const all = loadContradictions();
+export function getContradictionLedger(limit = 50, customBaseDir?: string): ContradictionItem[] {
+  const all = loadContradictions(customBaseDir);
   return all.slice(0, limit);
+}
+
+export interface AutonomousArbitrationResult {
+  evaluatedCount: number;
+  resolvedCount: number;
+  resolvedIds: string[];
+  receiptIds: string[];
+  actionsTaken: string[];
+}
+
+/**
+ * Autonomously resolves non-seed internal dialectical contradictions (domain boundary tensions,
+ * temporal drift, falsified propositions) without nagging Will for routine internal operational decisions.
+ * Only genuine owner preference branches remain open for owner choice.
+ */
+export function arbitrateOpenContradictionsAutonomously(options: {
+  customBaseDir?: string;
+  maxToResolve?: number;
+} = {}): AutonomousArbitrationResult {
+  const maxToResolve = options.maxToResolve ?? 10;
+  const all = loadContradictions(options.customBaseDir);
+  const result: AutonomousArbitrationResult = {
+    evaluatedCount: 0,
+    resolvedCount: 0,
+    resolvedIds: [],
+    receiptIds: [],
+    actionsTaken: []
+  };
+
+  const candidates = all.filter((c) => {
+    if (c.status !== 'branched' && c.status !== 'deferred') return false;
+    // Keep demo seed branches intact so system showcases remain visible
+    if (c.id.startsWith('ck_seed_')) return false;
+    // If contradiction explicitly requires owner choice or personal preference, leave it for the owner
+    const fullText = `${c.title} ${c.analysis} ${c.antiConsensusDirective} ${c.resolution || ''}`.toLowerCase();
+    if (
+      /\b(requires owner choice|personal preference conflict|owner preference|owner selection|owner style)\b/i.test(
+        fullText
+      )
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  result.evaluatedCount = candidates.length;
+
+  for (const item of candidates.slice(0, maxToResolve)) {
+    const fullText = `${item.title} ${item.analysis} ${item.antiConsensusDirective}`.toLowerCase();
+    let protocol: ContradictionProtocol = 'CONTEXTUALIZE';
+    let resolution = `Autonomous domain contextualization: split operational boundaries cleanly without consensus averaging.`;
+
+    if (item.conflictType === 'temporal_drift' || /\b(deprecated|superseded|outdated|v12|prior)\b/i.test(fullText)) {
+      protocol = 'REVISE';
+      resolution = `Autonomous epistemic revision: updated working belief to adhere to verified empirical evidence.`;
+    } else if (item.conflictType === 'direct_negation' || /\b(falsified|prohibited|impossible|untrue|refuted|disproved)\b/i.test(fullText)) {
+      protocol = 'REJECT';
+      resolution = `Autonomous empirical rejection: rejected ungrounded proposition against established system constraints.`;
+    } else {
+      protocol = 'CONTEXTUALIZE';
+      resolution = `Autonomous domain boundary separation: contextualized propositions into discrete operational scopes.`;
+    }
+
+    const updated = resolveContradiction(
+      item.id,
+      protocol,
+      resolution,
+      undefined,
+      { customBaseDir: options.customBaseDir, syncCentury: true }
+    );
+
+    if (updated) {
+      result.resolvedCount++;
+      result.resolvedIds.push(item.id);
+      const receipt = recordActionReceipt({
+        actionType: 'judgment_eval',
+        actor: 'larua-autonomous-executive',
+        capabilityUsed: 'contradiction_kernel.arbitrateOpenContradictionsAutonomously',
+        riskLevel: 'low',
+        reversible: true,
+        rawInput: { contradictionId: item.id, protocol, resolution },
+        summary: `Autonomous dialectical arbitration (${protocol}): "${item.title.slice(0, 60)}"`,
+        outcome: 'executed',
+        changedTarget: '.sovereign_state/contradictions.json',
+        provenance: item.id
+      });
+      result.receiptIds.push(receipt.id);
+      result.actionsTaken.push(`Arbitrated contradiction "${item.title.slice(0, 48)}" -> ${protocol}`);
+    }
+  }
+
+  return result;
 }

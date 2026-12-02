@@ -18,12 +18,21 @@ import { createReminder, listReminders } from './reminders_engine.js';
 import {
   draftOrSendEmail,
   findContacts,
+  getCommunicationHistory,
+  listStagedProposals,
   normalizeEmailAddress,
   normalizePhoneNumber,
-  sendSmsMessage
+  sendSmsMessage,
+  stageProactiveOutboundProposal
 } from './communications_engine.js';
+import { searchMemories } from './larua_memory_engine.js';
 import { evaluateAssistantActionJudgment } from './assistant_judgment.js';
 import { sanitizeCredentialText } from './llm_connection_manager.js';
+import {
+  formatCompactAge,
+  formatInTimezone,
+  getEffectiveUserTemporalProfile
+} from './temporal_context.js';
 
 const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const PLANS_FILE_NAME = 'logistics_plans.json';
@@ -317,7 +326,7 @@ export function analyzeScheduleAndConflicts(options: AnalyzeConflictsOptions = {
   const plans = (options.plansOverride ?? loadLogisticsPlans(options.customBaseDir)).filter(
     (p) => p.status === 'active' || p.status === 'draft'
   );
-  const reminders = (options.remindersOverride ?? listReminders()).filter(
+  const reminders = (options.remindersOverride ?? listReminders(options.customBaseDir)).filter(
     (r) => r.status === 'pending' || r.status === 'triggered'
   );
 
@@ -602,7 +611,8 @@ export async function createLogisticsPlan(
         title: `${cleanTitle}${input.location ? ` @ ${input.location}` : ''}`,
         dueAt: normalizedTargetAt,
         timezone,
-        sourceText: `Logistics target (${planId})`
+        sourceText: `Logistics target (${planId})`,
+        customBaseDir
       });
       createdReminders.push(targetRem.reminder);
       linkedReminderIds.push(targetRem.reminder.id);
@@ -616,7 +626,8 @@ export async function createLogisticsPlan(
         title: `Prep [${cleanTitle}]: readiness & coordination check`,
         dueAt: new Date(prepAtMs).toISOString(),
         timezone,
-        sourceText: `Logistics preparation (${planId})`
+        sourceText: `Logistics preparation (${planId})`,
+        customBaseDir
       });
       createdReminders.push(prepRem.reminder);
       linkedReminderIds.push(prepRem.reminder.id);
@@ -955,7 +966,8 @@ export async function coordinateLogisticsPlan(
         title: `${plan.title}${plan.location ? ` @ ${plan.location}` : ''}`,
         dueAt: plan.targetAt,
         timezone: plan.timezone,
-        sourceText: `Logistics coordination (${plan.id})`
+        sourceText: `Logistics coordination (${plan.id})`,
+        customBaseDir
       });
       newlyProvisionedReminders.push(created.reminder);
       plan.linkedReminderIds.push(created.reminder.id);
@@ -973,7 +985,8 @@ export async function coordinateLogisticsPlan(
         title: `Prep [${plan.title}]: readiness & coordination check`,
         dueAt: new Date(prepAtMs).toISOString(),
         timezone: plan.timezone,
-        sourceText: `Logistics preparation (${plan.id})`
+        sourceText: `Logistics preparation (${plan.id})`,
+        customBaseDir
       });
       newlyProvisionedReminders.push(prep.reminder);
       plan.linkedReminderIds.push(prep.reminder.id);
@@ -1218,25 +1231,81 @@ export function buildLogisticsReadinessBrief(
   };
 }
 
+function arePlanDependenciesMet(plan: LogisticsPlan, item: LogisticsChecklistItem): boolean {
+  if (!Array.isArray(item.dependsOnIds) || item.dependsOnIds.length === 0) {
+    return true;
+  }
+  const byId = new Map(plan.items.map((entry) => [entry.id, entry]));
+  return item.dependsOnIds.every((depId) => {
+    const dep = byId.get(depId);
+    return !dep || dep.status === 'completed';
+  });
+}
+
 export async function runProactiveLogisticsScan(
-  options: { nowMs?: number; customBaseDir?: string; autoProvisionMissingPrep?: boolean } = {}
+  options: {
+    nowMs?: number;
+    timezone?: string;
+    utcOffsetMinutes?: number;
+    customBaseDir?: string;
+    autoProvisionMissingPrep?: boolean;
+    autoExecuteLaruaSteps?: boolean;
+    accessToken?: string;
+  } = {}
 ): Promise<{
   brief: LogisticsReadinessBrief;
   newlyProvisionedReminders: ReminderItem[];
   autoActionsTaken: string[];
+  completedItemsCount: number;
+  stagedProposalsCount: number;
 }> {
   const nowMs = options.nowMs ?? Date.now();
+  const effectiveTz = getEffectiveUserTemporalProfile({
+    timezone: options.timezone,
+    utcOffsetMinutes: options.utcOffsetMinutes,
+    customBaseDir: options.customBaseDir
+  });
+  const nowIso = new Date(nowMs).toISOString();
   const autoProvision = options.autoProvisionMissingPrep !== false;
+  const autoExecuteLaruaSteps = options.autoExecuteLaruaSteps !== false;
   const store = loadStore(options.customBaseDir);
   const newlyProvisionedReminders: ReminderItem[] = [];
   const autoActionsTaken: string[] = [];
+  let completedItemsCount = 0;
+  let stagedProposalsCount = 0;
   let storeChanged = false;
 
   for (let i = 0; i < store.plans.length; i++) {
     const plan = store.plans[i];
     if (plan.status !== 'active') continue;
 
-    // Refresh conflict and readiness calculations on active plans
+    // 1. Refresh contact resolution for any participants still flagged missing_contact
+    if (Array.isArray(plan.participants) && plan.participants.length > 0) {
+      for (const participant of plan.participants) {
+        if (participant.channelStatus === 'missing_contact') {
+          const matches = findContacts(participant.name, options.customBaseDir);
+          const matched = matches[0];
+          const email = matched?.emails?.[0];
+          const phone = matched?.phones?.[0];
+          if (email || phone) {
+            participant.contactId = matched?.id || participant.contactId;
+            participant.email = email || participant.email;
+            participant.phone = phone || participant.phone;
+            participant.channelStatus =
+              participant.email && participant.phone
+                ? 'email_and_sms'
+                : participant.email
+                ? 'email_only'
+                : 'sms_only';
+            plan.updatedAt = nowIso;
+            storeChanged = true;
+            autoActionsTaken.push(`Resolved contact channel for "${participant.name}" on plan "${plan.title}"`);
+          }
+        }
+      }
+    }
+
+    // 2. Refresh conflict and readiness calculations on active plans
     const nextConflicts = planSpecificConflicts(plan, options.customBaseDir);
     const nextScore = computeReadinessScore({ ...plan, conflicts: nextConflicts });
     if (
@@ -1245,16 +1314,16 @@ export async function runProactiveLogisticsScan(
     ) {
       plan.conflicts = nextConflicts;
       plan.readinessScore = nextScore;
-      plan.updatedAt = new Date(nowMs).toISOString();
+      plan.updatedAt = nowIso;
       storeChanged = true;
     }
 
-    // Auto-provision missing prep reminder if target event approaches within 48h
+    // 3. Auto-provision missing prep reminder if target event approaches within 48h
     if (autoProvision && plan.targetAt && !Number.isNaN(Date.parse(plan.targetAt))) {
       const targetMs = Date.parse(plan.targetAt);
       const hoursUntil = (targetMs - nowMs) / 3_600_000;
       if (hoursUntil > 0.25 && hoursUntil <= 48) {
-        const existingReminders = listReminders();
+        const existingReminders = listReminders(options.customBaseDir);
         const hasPrep = existingReminders.some(
           (r) =>
             (plan.linkedReminderIds.includes(r.id) || r.title.startsWith(`Prep [${plan.title}]`)) &&
@@ -1262,25 +1331,210 @@ export async function runProactiveLogisticsScan(
             r.status !== 'dismissed'
         );
         if (!hasPrep) {
-          const prepLeadMs = Math.min(Math.max(plan.bufferMinutes, 60) * 60_000, Math.max(10 * 60_000, (targetMs - nowMs) / 2));
+          const prepLeadMs = Math.min(
+            Math.max(plan.bufferMinutes, 60) * 60_000,
+            Math.max(10 * 60_000, (targetMs - nowMs) / 2)
+          );
           const prepDueIso = new Date(Math.max(nowMs + 5 * 60_000, targetMs - prepLeadMs)).toISOString();
+          const remTimezone =
+            plan.timezone && plan.timezone !== 'UTC' ? plan.timezone : effectiveTz.timezone;
           const created = createReminder({
             title: `Prep [${plan.title}]: proactive readiness check`,
             dueAt: prepDueIso,
-            timezone: plan.timezone,
-            sourceText: `Proactive logistics scan (${plan.id})`
+            timezone: remTimezone,
+            sourceText: `Proactive logistics scan (${plan.id})`,
+            customBaseDir: options.customBaseDir
           });
           plan.linkedReminderIds.push(created.reminder.id);
-          plan.updatedAt = new Date(nowMs).toISOString();
+          plan.updatedAt = nowIso;
           newlyProvisionedReminders.push(created.reminder);
           autoActionsTaken.push(`Provisioned missing prep reminder for upcoming plan "${plan.title}"`);
           storeChanged = true;
         }
       }
     }
+
+    // 4. Autonomously execute eligible Larua-owned preparation & internal coordination items
+    if (autoExecuteLaruaSteps) {
+      let planItemsModified = false;
+      const commsSnapshot = getCommunicationHistory({ limit: 15, customBaseDir: options.customBaseDir });
+
+      for (const item of plan.items) {
+        if (item.owner !== 'larua') continue;
+        if (item.status !== 'pending' && item.status !== 'ready') continue;
+        if (!arePlanDependenciesMet(plan, item)) continue;
+
+        if (item.phase === 'preparation') {
+          const memoryHits = !options.customBaseDir
+            ? searchMemories({ query: `${plan.title} ${plan.objective}`, status: 'active', limit: 3 })
+            : [];
+          const queryTerms = [
+            ...plan.participants.map((p) => p.name.toLowerCase()),
+            ...plan.title
+              .toLowerCase()
+              .split(/\s+/)
+              .filter((w) => w.length >= 4)
+          ];
+          const relatedComms = commsSnapshot.messages.filter((m) => {
+            const hay = `${m.participant} ${m.participantName || ''} ${m.subject || ''} ${m.bodyPreview}`.toLowerCase();
+            return queryTerms.some((term) => hay.includes(term));
+          });
+          const missingContacts = plan.participants.filter((p) => p.channelStatus === 'missing_contact').map((p) => p.name);
+          const scheduleConflictsCount = plan.conflicts.filter((c) => c.type !== 'missing_channel').length;
+
+          const briefParts: string[] = [
+            `Auto-prepared context brief`,
+            memoryHits.length > 0 ? `${memoryHits.length} memory ref(s)` : '0 prior memory refs',
+            relatedComms.length > 0 ? `${relatedComms.length} related thread(s)` : '0 prior threads',
+            missingContacts.length > 0 ? `missing contact info for ${missingContacts.join(', ')}` : 'contacts verified',
+            scheduleConflictsCount > 0 ? `${scheduleConflictsCount} schedule warning(s)` : 'schedule buffer clear'
+          ];
+          const prepSummary = briefParts.join(' • ');
+
+          item.status = 'completed';
+          item.completedAt = nowIso;
+          item.notes = sanitizeCredentialText(prepSummary).slice(0, 260);
+          completedItemsCount += 1;
+          planItemsModified = true;
+
+          const briefMarker = '[Auto-Prepared Context Brief]';
+          if (!plan.notes || !plan.notes.includes(briefMarker)) {
+            const extraNote = `${briefMarker} ${prepSummary}${
+              memoryHits[0]?.item?.content ? ` — Key context: ${memoryHits[0].item.content.slice(0, 120)}` : ''
+            }`;
+            plan.notes = sanitizeCredentialText(
+              plan.notes ? `${plan.notes}\n${extraNote}` : extraNote
+            ).slice(0, 600);
+          }
+
+          const receipt = recordActionReceipt({
+            actionType: 'tool_exec',
+            actor: 'larua-logistics-planner',
+            capabilityUsed: 'logistics_planner.autoPreparePlanStep',
+            riskLevel: 'low',
+            reversible: true,
+            rawInput: { planId: plan.id, itemId: item.id, itemTitle: item.title },
+            summary: `Auto-prepared "${plan.title}" (${item.title}): ${prepSummary}`,
+            outcome: 'executed',
+            changedTarget: '.sovereign_state/logistics_plans.json',
+            provenance: plan.id
+          });
+          plan.lastReceiptId = receipt.id;
+          autoActionsTaken.push(`Auto-prepared "${plan.title}" (${item.title})`);
+        } else if (item.phase === 'coordination') {
+          const reachableParticipants = plan.participants.filter(
+            (p) => p.channelStatus !== 'missing_contact' && (p.email || p.phone)
+          );
+
+          if (reachableParticipants.length === 0 && plan.participants.length === 0) {
+            const scheduleConflicts = planSpecificConflicts(plan, options.customBaseDir);
+            const noteText =
+              scheduleConflicts.length === 0
+                ? 'Verified schedule buffers clear with no conflicting commitments.'
+                : `Flagged ${scheduleConflicts.length} schedule conflict(s) for user review (${scheduleConflicts[0].summary.slice(0, 110)}).`;
+            item.notes = sanitizeCredentialText(noteText).slice(0, 260);
+            if (scheduleConflicts.length === 0) {
+              item.status = 'completed';
+              item.completedAt = nowIso;
+              completedItemsCount += 1;
+              autoActionsTaken.push(`Auto-verified schedule coordination for "${plan.title}"`);
+            } else {
+              item.status = 'ready';
+            }
+            planItemsModified = true;
+            const receipt = recordActionReceipt({
+              actionType: 'tool_exec',
+              actor: 'larua-logistics-planner',
+              capabilityUsed: 'logistics_planner.autoVerifyCoordination',
+              riskLevel: 'low',
+              reversible: true,
+              rawInput: { planId: plan.id, itemId: item.id, conflictsCount: scheduleConflicts.length },
+              summary: `Checked coordination buffers for "${plan.title}": ${noteText}`,
+              outcome: 'executed',
+              changedTarget: '.sovereign_state/logistics_plans.json',
+              provenance: plan.id
+            });
+            plan.lastReceiptId = receipt.id;
+          } else if (reachableParticipants.length > 0) {
+            const existingResolved = listStagedProposals(options.customBaseDir, true);
+            let newlyStagedHere = 0;
+            let allApprovedAndSent = true;
+
+            for (const part of reachableParticipants.slice(0, 3)) {
+              const dedupeKey = `plan_coord:${plan.id}:${part.id}`;
+              const prior = existingResolved.find((p) => p.dedupeKey === dedupeKey);
+              if (prior?.status === 'approved_sent') {
+                continue;
+              }
+              allApprovedAndSent = false;
+              if (prior?.status === 'pending_approval') {
+                continue;
+              }
+
+              const preferredChannel: 'email' | 'sms' = part.email ? 'email' : 'sms';
+              const targetRecipient = preferredChannel === 'email' ? part.email! : part.phone!;
+              const outreachTz =
+                plan.timezone && plan.timezone !== 'UTC' ? plan.timezone : effectiveTz.timezone;
+              const whenLabel =
+                plan.targetAt && Number.isFinite(Date.parse(plan.targetAt))
+                  ? formatInTimezone(Date.parse(plan.targetAt), outreachTz, effectiveTz.utcOffsetMinutes)
+                  : 'our upcoming schedule';
+              const locSegment = plan.location ? ` at ${plan.location}` : '';
+              const body =
+                preferredChannel === 'email'
+                  ? `Hi ${part.name},\n\nQuick check-in regarding "${plan.title}" scheduled for ${whenLabel}${locSegment}. Please let me know if this timing and plan still work on your end, or if anything needs adjusting.\n\nBest,`
+                  : `Hi ${part.name}, checking in to confirm "${plan.title}" for ${whenLabel}${locSegment}. Still good on your end?`;
+
+              const staged = await stageProactiveOutboundProposal({
+                channel: preferredChannel,
+                action: 'send',
+                to: targetRecipient,
+                subject: preferredChannel === 'email' ? `Coordination: ${plan.title}` : undefined,
+                body,
+                linkedPlanId: plan.id,
+                reasonSummary: `Prepared ${preferredChannel.toUpperCase()} outreach for "${plan.title}" (${part.name})`,
+                dedupeKey,
+                accessToken: options.accessToken,
+                customBaseDir: options.customBaseDir
+              });
+              if (staged.created) {
+                newlyStagedHere += 1;
+                stagedProposalsCount += 1;
+              }
+            }
+
+            if (allApprovedAndSent) {
+              item.status = 'completed';
+              item.completedAt = nowIso;
+              item.notes = 'All participant coordination outreach approved & sent.';
+              completedItemsCount += 1;
+              planItemsModified = true;
+            } else if (newlyStagedHere > 0) {
+              item.status = 'ready';
+              item.notes = `Staged ${newlyStagedHere} ready-to-send coordination draft(s) for 1-click approval.`;
+              planItemsModified = true;
+              autoActionsTaken.push(
+                `Prepared ${newlyStagedHere} coordination draft(s) for "${plan.title}" awaiting 1-click approval`
+              );
+            }
+          }
+        }
+      }
+
+      if (planItemsModified) {
+        plan.conflicts = planSpecificConflicts(plan, options.customBaseDir);
+        plan.readinessScore = computeReadinessScore(plan);
+        if (plan.items.length > 0 && plan.items.every((it) => it.status === 'completed')) {
+          plan.status = 'completed';
+          plan.completedAt = plan.completedAt || nowIso;
+        }
+        plan.updatedAt = nowIso;
+        storeChanged = true;
+      }
+    }
   }
 
-  store.lastScanAt = new Date(nowMs).toISOString();
+  store.lastScanAt = nowIso;
   if (storeChanged || newlyProvisionedReminders.length > 0) {
     saveStore(store, options.customBaseDir);
   }
@@ -1289,12 +1543,16 @@ export async function runProactiveLogisticsScan(
   return {
     brief,
     newlyProvisionedReminders,
-    autoActionsTaken
+    autoActionsTaken,
+    completedItemsCount,
+    stagedProposalsCount
   };
 }
 
 export function buildLogisticsPromptContext(customBaseDir?: string): string {
-  const brief = buildLogisticsReadinessBrief({ customBaseDir });
+  const nowMs = Date.now();
+  const effectiveTz = getEffectiveUserTemporalProfile({ customBaseDir });
+  const brief = buildLogisticsReadinessBrief({ customBaseDir, nowMs });
   const plans = loadLogisticsPlans(customBaseDir).filter((p) => p.status === 'active');
 
   if (plans.length === 0 && brief.conflictsCount === 0 && brief.upcomingEventsCount === 0) {
@@ -1306,8 +1564,13 @@ export function buildLogisticsPromptContext(customBaseDir?: string): string {
   ];
   for (const p of plans.slice(0, 4)) {
     const pendingCount = p.items.filter((i) => i.status !== 'completed').length;
+    const planTz = p.timezone && p.timezone !== 'UTC' ? p.timezone : effectiveTz.timezone;
+    const targetDesc =
+      p.targetAt && Number.isFinite(Date.parse(p.targetAt))
+        ? `, target ${formatCompactAge(p.targetAt, nowMs)} @ ${formatInTimezone(Date.parse(p.targetAt), planTz, effectiveTz.utcOffsetMinutes)}`
+        : '';
     lines.push(
-      `  * Plan [${p.id}] "${p.title}" (${p.category}, readiness=${p.readinessScore}%, ${pendingCount} open item(s)${p.targetAt ? `, target ${p.targetAt}` : ''})`
+      `  * Plan [${p.id}] "${p.title}" (${p.category}, readiness=${p.readinessScore}%, ${pendingCount} open item(s)${targetDesc})`
     );
   }
   for (const c of brief.conflicts.slice(0, 3)) {

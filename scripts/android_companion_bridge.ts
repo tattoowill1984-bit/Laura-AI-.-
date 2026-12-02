@@ -1,11 +1,14 @@
 /**
- * LUNA AI — Android Companion Phone Bridge Client
+ * LARUA AI — Android Companion Phone Bridge Client (Google Messages / Termux SMS)
  * Lightweight runner designed for Android Termux, background Node runtime, or companion daemon.
- * Connects directly to LUNA AI via authenticated device token or interactive PIN pairing.
+ * Connects directly to LARUA AI via authenticated device token or interactive PIN pairing.
  */
 
-import http from 'node:http';
-import https from 'node:https';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+
+const execFileAsync = promisify(execFile);
 
 export interface CompanionConfig {
   baseUrl: string;
@@ -85,14 +88,21 @@ export class AndroidCompanionClient {
     );
   }
 
-  async updateMessageStatus(outboxId: string, status: 'sent' | 'delivered' | 'failed', carrierMessageId?: string, error?: string) {
+  async updateMessageStatus(
+    outboxId: string,
+    status: 'sent' | 'delivered' | 'failed',
+    carrierMessageId?: string,
+    error?: string
+  ) {
     return this.request('/api/comms/android/sms/status-update', {
       method: 'POST',
       body: JSON.stringify({ outboxId, status, carrierMessageId, error })
     });
   }
 
-  async syncInboundMessages(messages: Array<{ from: string; to?: string; body: string; timestamp?: string; messageId?: string }>) {
+  async syncInboundMessages(
+    messages: Array<{ from: string; to?: string; body: string; timestamp?: string; messageId?: string }>
+  ) {
     return this.request<{ success: boolean; syncedCount: number; duplicateCount: number }>(
       '/api/comms/android/sms/sync-inbound',
       {
@@ -113,20 +123,25 @@ export class AndroidCompanionClient {
 
       let processed = 0;
       for (const msg of outbox.messages) {
-        if (sendSmsHandler) {
-          try {
-            const outcome = await sendSmsHandler(msg.to, msg.body);
-            if (outcome.success) {
-              await this.updateMessageStatus(msg.id, 'delivered', outcome.carrierId);
-            } else {
-              await this.updateMessageStatus(msg.id, 'failed', undefined, outcome.error);
-            }
-          } catch (err: any) {
-            await this.updateMessageStatus(msg.id, 'failed', undefined, err?.message);
+        if (!sendSmsHandler) {
+          await this.updateMessageStatus(
+            msg.id,
+            'failed',
+            undefined,
+            'No local Android SMS dispatch handler configured on companion client.'
+          );
+          processed++;
+          continue;
+        }
+        try {
+          const outcome = await sendSmsHandler(msg.to, msg.body);
+          if (outcome.success) {
+            await this.updateMessageStatus(msg.id, 'delivered', outcome.carrierId);
+          } else {
+            await this.updateMessageStatus(msg.id, 'failed', undefined, outcome.error);
           }
-        } else {
-          // Default: mark delivered
-          await this.updateMessageStatus(msg.id, 'delivered', `sim_${Date.now()}`);
+        } catch (err: any) {
+          await this.updateMessageStatus(msg.id, 'failed', undefined, err?.message);
         }
         processed++;
       }
@@ -136,7 +151,10 @@ export class AndroidCompanionClient {
     }
   }
 
-  start(sendSmsHandler?: (to: string, body: string) => Promise<{ success: boolean; carrierId?: string; error?: string }>) {
+  start(
+    sendSmsHandler?: (to: string, body: string) => Promise<{ success: boolean; carrierId?: string; error?: string }>,
+    onTick?: () => Promise<void>
+  ) {
     if (this.isRunning) return;
     this.isRunning = true;
 
@@ -145,6 +163,7 @@ export class AndroidCompanionClient {
       try {
         await this.sendHeartbeat();
         await this.dispatchPendingOutbox(sendSmsHandler);
+        if (onTick) await onTick();
       } catch {
         // keep polling
       }
@@ -163,4 +182,90 @@ export class AndroidCompanionClient {
       this.pollTimer = null;
     }
   }
+}
+
+async function sendViaTermuxApi(
+  to: string,
+  body: string
+): Promise<{ success: boolean; carrierId?: string; error?: string }> {
+  try {
+    await execFileAsync('termux-sms-send', ['-n', to, body], { timeout: 20000 });
+    return { success: true, carrierId: `termux_${Date.now()}` };
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') {
+      return {
+        success: false,
+        error: 'Termux:API binary "termux-sms-send" not found. Install Termux:API on your Android device.'
+      };
+    }
+    return { success: false, error: err?.message || 'termux-sms-send failed' };
+  }
+}
+
+async function pollTermuxInbound(client: AndroidCompanionClient): Promise<void> {
+  try {
+    const { stdout } = await execFileAsync('termux-sms-list', ['-l', '20', '-t', 'inbox'], { timeout: 15000 });
+    const parsed = JSON.parse(stdout || '[]');
+    if (!Array.isArray(parsed) || parsed.length === 0) return;
+    const mapped = parsed
+      .filter((m: any) => m && typeof m.number === 'string' && typeof m.body === 'string')
+      .map((m: any) => ({
+        from: String(m.number),
+        body: String(m.body),
+        timestamp: m.received ? new Date(m.received).toISOString() : undefined,
+        messageId: m._id !== undefined ? `termux_${m._id}` : undefined
+      }));
+    if (mapped.length > 0) {
+      await client.syncInboundMessages(mapped);
+    }
+  } catch {
+    // Ignore if termux-sms-list is unavailable
+  }
+}
+
+async function runCli(): Promise<void> {
+  const baseUrl = (process.env.LARUA_BASE_URL || process.env.LUNA_BASE_URL || 'http://127.0.0.1:3000').trim();
+  const pairingPin = (process.env.LARUA_PAIRING_PIN || process.env.LUNA_PAIRING_PIN || '').trim();
+  const deviceToken = (process.env.LARUA_DEVICE_TOKEN || process.env.LUNA_DEVICE_TOKEN || '').trim();
+  const deviceName = (process.env.LARUA_DEVICE_NAME || process.env.LUNA_DEVICE_NAME || 'Android Google Messages Companion').trim();
+  const phoneNumber = (process.env.LARUA_PHONE_NUMBER || process.env.LUNA_PHONE_NUMBER || '').trim() || undefined;
+
+  const client = new AndroidCompanionClient({
+    baseUrl,
+    deviceToken,
+    deviceName,
+    phoneNumber
+  });
+
+  if (!deviceToken) {
+    if (!pairingPin) {
+      console.error(
+        'Set LARUA_PAIRING_PIN=<6-digit PIN> (first run) or LARUA_DEVICE_TOKEN=<token> along with LARUA_BASE_URL.'
+      );
+      process.exit(1);
+    }
+    const paired = await client.pairWithPin(pairingPin);
+    if (!paired.success || !paired.deviceToken) {
+      console.error('Android pairing failed:', paired.error);
+      process.exit(1);
+    }
+    console.log('Paired Android Companion successfully. Save LARUA_DEVICE_TOKEN for future runs:');
+    console.log(paired.deviceToken);
+  }
+
+  console.log(`Starting LARUA Android Companion bridge against ${baseUrl}...`);
+  client.start(sendViaTermuxApi, () => pollTermuxInbound(client));
+}
+
+const isDirectExecution =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  process.argv[1] &&
+  fileURLToPath(import.meta.url) === process.argv[1];
+
+if (isDirectExecution) {
+  runCli().catch((err) => {
+    console.error('Android companion fatal error:', err);
+    process.exit(1);
+  });
 }

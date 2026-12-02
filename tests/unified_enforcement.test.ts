@@ -17,7 +17,9 @@ import {
 } from '../larua_memory_engine';
 import { withCenturyMemory, nowUtcTs, closeWorkspaceCenturySystem } from '../century_memory';
 import {
+  arbitrateOpenContradictionsAutonomously,
   detectAndAnalyzeContradictions,
+  getContradictionKernelStatus,
   recordContradiction,
   resolveContradiction
 } from '../contradiction_kernel';
@@ -36,6 +38,13 @@ import { getActionReceipts } from '../action_receipts';
 import { parseNaturalLanguageReminder } from '../reminders_engine';
 import { buildScopedCommunicationContext } from '../communications_engine';
 import { synthesizeSovereignIntelligenceResponse } from '../sovereign_intelligence_synthesizer';
+import {
+  createCommitment,
+  executeFollowThroughCycle,
+  loadFollowUpStore,
+  runSituationalObservationPass
+} from '../assistant_followup_engine';
+import { evaluateAndRecordTurnReflection } from '../reflection_engine';
 
 describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonomy & Anti-Theater)', () => {
   const stateDir = path.resolve(process.cwd(), '.sovereign_state');
@@ -207,28 +216,31 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
       customBaseDir: centuryDir
     });
 
-    const ck = recordContradiction({
-      title: `Refuted Hypothesis [${rejectKey}]`,
-      sourceA: {
-        type: 'memory',
-        content: 'Unverified hypothesis about memory leak cause.',
-        source: `Long-Term Memory [${rejectKey}]`,
-        confidence: 0.6
+    const ck = recordContradiction(
+      {
+        title: `Refuted Hypothesis [${rejectKey}]`,
+        sourceA: {
+          type: 'memory',
+          content: 'Unverified hypothesis about memory leak cause.',
+          source: `Long-Term Memory [${rejectKey}]`,
+          confidence: 0.6
+        },
+        sourceB: {
+          type: 'evidence',
+          content: 'Heap snapshot shows flat allocation curve; claim is falsified.',
+          source: 'V8 Heap Profiler',
+          confidence: 0.99
+        },
+        conflictType: 'empirical_divergence',
+        severity: 'high',
+        analysis: 'Heap dump disproves hypothesis.',
+        antiConsensusDirective: 'REJECT false premise.',
+        protocol: 'DEFER',
+        resolution: 'Pending profiler run',
+        status: 'deferred'
       },
-      sourceB: {
-        type: 'evidence',
-        content: 'Heap snapshot shows flat allocation curve; claim is falsified.',
-        source: 'V8 Heap Profiler',
-        confidence: 0.99
-      },
-      conflictType: 'empirical_divergence',
-      severity: 'high',
-      analysis: 'Heap dump disproves hypothesis.',
-      antiConsensusDirective: 'REJECT false premise.',
-      protocol: 'DEFER',
-      resolution: 'Pending profiler run',
-      status: 'deferred'
-    });
+      { customBaseDir: centuryDir }
+    );
 
     const rejected = resolveContradiction(
       ck.id,
@@ -350,7 +362,8 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
           dueAt: parsed.dueAt,
           timezone: parsed.timezone,
           inferredDefaultTime: true
-        }
+        },
+        diagnosticContext: { customBaseDir: tmpCenturyDir }
       }
     );
     assert.ok(reply.includes('saved a reminder'));
@@ -424,7 +437,8 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
         authorizedByUser: true,
         requireOutboundSendApproval: true,
         onOutboundApprovalRequired: (p) => proposals.push(p),
-        onToolExecuted: (ev) => executedTools.push(ev.toolName)
+        onToolExecuted: (ev) => executedTools.push(ev.toolName),
+        diagnosticContext: { customBaseDir: tmpCenturyDir }
       }
     );
 
@@ -440,7 +454,8 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
       authorizedByUser: true,
       requireOutboundSendApproval: true,
       onOutboundApprovalRequired: (p) => proposals.push(p),
-      onToolExecuted: (ev) => executedTools.push(ev.toolName)
+      onToolExecuted: (ev) => executedTools.push(ev.toolName),
+      diagnosticContext: { customBaseDir: tmpCenturyDir }
     });
     assert.equal(proposals.length, 1);
     assert.deepEqual(executedTools, ['larua_sms_manage']);
@@ -448,31 +463,156 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
   });
 
   it('9. Contradiction Kernel deduplicates identical active conflicts instead of inflating active branches', () => {
+    const dedupeDir = path.join(tmpCenturyDir, 'dedupe-check');
     const uniqueTitle = `Dedupe Conflict Test ${Date.now()}`;
-    const first = recordContradiction({
-      title: uniqueTitle,
-      sourceA: { type: 'claim', content: 'Server binds port 3000.', source: 'A', confidence: 0.9 },
-      sourceB: { type: 'claim', content: 'Server binds port 8080.', source: 'B', confidence: 0.7 },
-      conflictType: 'empirical_divergence',
-      severity: 'low',
-      analysis: 'Port divergence',
-      antiConsensusDirective: 'Hold both until checked',
-      protocol: 'BRANCH',
-      resolution: 'Branched',
-      status: 'branched'
-    });
-    const second = recordContradiction({
-      title: uniqueTitle,
-      sourceA: { type: 'claim', content: 'Server binds port 3000.', source: 'A', confidence: 0.9 },
-      sourceB: { type: 'claim', content: 'Server binds port 8080.', source: 'B', confidence: 0.7 },
-      conflictType: 'empirical_divergence',
-      severity: 'low',
-      analysis: 'Port divergence',
-      antiConsensusDirective: 'Hold both until checked',
-      protocol: 'BRANCH',
-      resolution: 'Branched',
-      status: 'branched'
-    });
+    const first = recordContradiction(
+      {
+        title: uniqueTitle,
+        sourceA: { type: 'claim', content: 'Server binds port 3000.', source: 'A', confidence: 0.9 },
+        sourceB: { type: 'claim', content: 'Server binds port 8080.', source: 'B', confidence: 0.7 },
+        conflictType: 'empirical_divergence',
+        severity: 'low',
+        analysis: 'Port divergence',
+        antiConsensusDirective: 'Hold both until checked',
+        protocol: 'BRANCH',
+        resolution: 'Branched',
+        status: 'branched'
+      },
+      { customBaseDir: dedupeDir }
+    );
+    const second = recordContradiction(
+      {
+        title: uniqueTitle,
+        sourceA: { type: 'claim', content: 'Server binds port 3000.', source: 'A', confidence: 0.9 },
+        sourceB: { type: 'claim', content: 'Server binds port 8080.', source: 'B', confidence: 0.7 },
+        conflictType: 'empirical_divergence',
+        severity: 'low',
+        analysis: 'Port divergence',
+        antiConsensusDirective: 'Hold both until checked',
+        protocol: 'BRANCH',
+        resolution: 'Branched',
+        status: 'branched'
+      },
+      { customBaseDir: dedupeDir }
+    );
     assert.equal(second.id, first.id);
+  });
+
+  it('10. Autonomous internal problem-solving resolves conflicts & due follow-ups without nagging Will', async () => {
+    const autoDir = path.join(tmpCenturyDir, 'autonomous-problem-solving');
+
+    // A. Seed an internal non-seed branched contradiction + an explicit owner-choice branch
+    const internalBranch = recordContradiction(
+      {
+        title: 'Internal Retry Policy Branch',
+        sourceA: { type: 'claim', content: 'Use backoff retry for HTTP 503', source: 'Resilience heuristic', confidence: 0.85 },
+        sourceB: { type: 'evidence', content: 'Strict fail-fast on non-recoverable 400', source: 'Gateway constraints', confidence: 0.9 },
+        conflictType: 'domain_boundary',
+        severity: 'medium',
+        analysis: 'Operational boundary split across HTTP classes',
+        antiConsensusDirective: 'Separate boundaries clearly',
+        protocol: 'BRANCH',
+        resolution: 'Branched',
+        status: 'branched'
+      },
+      { customBaseDir: autoDir }
+    );
+
+    const ownerChoiceBranch = recordContradiction(
+      {
+        title: 'Notification Tone Selection',
+        sourceA: { type: 'claim', content: 'Brief bullet summaries', source: 'Option A', confidence: 0.7 },
+        sourceB: { type: 'claim', content: 'Detailed narrative briefing', source: 'Option B', confidence: 0.7 },
+        conflictType: 'empirical_divergence',
+        severity: 'low',
+        analysis: 'Personal preference conflict — requires owner choice',
+        antiConsensusDirective: 'Do not guess owner style preference',
+        protocol: 'BRANCH',
+        resolution: 'Awaiting owner selection',
+        status: 'branched'
+      },
+      { customBaseDir: autoDir }
+    );
+
+    const arb = arbitrateOpenContradictionsAutonomously({ customBaseDir: autoDir });
+    assert.ok(arb.resolvedIds.includes(internalBranch.id), 'Internal domain conflict must resolve autonomously');
+    assert.ok(!arb.resolvedIds.includes(ownerChoiceBranch.id), 'Genuine owner preference choice should remain for owner');
+    assert.ok(arb.receiptIds.length >= 1);
+
+    const ckAfter = getContradictionKernelStatus(autoDir);
+    const updatedInternal = ckAfter.recentContradictions.find((c) => c.id === internalBranch.id);
+    assert.equal(updatedInternal?.status, 'resolved');
+    assert.equal(updatedInternal?.protocol, 'CONTEXTUALIZE');
+
+    // B. Orphaned logistics commitment + open general_checkin commitment resolve internally in executeFollowThroughCycle
+    const orphanRes = createCommitment(
+      {
+        title: 'Logistics follow-through: Deleted Sprint Offsite',
+        details: 'Track deleted offsite plan',
+        source: 'assistant_tool',
+        checkStrategy: 'general_checkin',
+        nextCheckAt: new Date(Date.now() - 60_000).toISOString()
+      },
+      autoDir
+    );
+    const internalWorkRes = createCommitment(
+      {
+        title: 'Verify runtime health diagnostics internally',
+        details: 'Inspect diagnostics and verify readiness without asking owner',
+        source: 'assistant_tool',
+        checkStrategy: 'general_checkin',
+        nextCheckAt: new Date(Date.now() - 60_000).toISOString()
+      },
+      autoDir
+    );
+
+    const ft = await executeFollowThroughCycle({
+      customBaseDir: autoDir,
+      isAutonomousRunning: true,
+      nowMs: Date.now()
+    });
+    assert.ok(ft.checkedCommitments.length >= 2);
+
+    const followStore = loadFollowUpStore(autoDir);
+    const orphanAfter = followStore.commitments.find((c) => c.id === orphanRes.commitment.id);
+    const internalWorkAfter = followStore.commitments.find((c) => c.id === internalWorkRes.commitment.id);
+    assert.equal(orphanAfter?.status, 'dismissed', 'Orphaned logistics follow-up must auto-close cleanly');
+    assert.equal(internalWorkAfter?.status, 'completed', 'Internal general_checkin should complete via spawned BoundedTask');
+    assert.ok(internalWorkAfter?.linkedTaskId, 'Should attach spawned internal BoundedTask ID');
+
+    // C. error_recovered self-reflection does NOT spam Will with an attention notice
+    evaluateAndRecordTurnReflection({
+      prompt: 'Check status',
+      requestedEngine: 'gemini-4-hydrogen',
+      actualEngine: 'gemini-4-hydrogen',
+      streamedSuccessfully: true,
+      latencyMs: 120,
+      toolsUsed: ['larua_get_health'],
+      receipts: [
+        {
+          id: 'rcpt_rec_1',
+          timestamp: new Date().toISOString(),
+          actionType: 'tool_exec',
+          actor: 'larua',
+          capabilityUsed: 'larua_web_search',
+          riskLevel: 'low',
+          reversible: true,
+          executor: 'larua',
+          inputHash: 'abc',
+          summary: 'Recovered transient search error',
+          outcome: 'failed',
+          reasonIfBlocked: 'HTTP 503 temporary upstream error',
+          provenance: 'test'
+        }
+      ],
+      blockedOrUnavailable: [],
+      customStorageDir: autoDir
+    });
+    const obs = runSituationalObservationPass({ customBaseDir: autoDir });
+    assert.equal(
+      obs.unreadNotices.some((n) => n.category === 'error_pattern'),
+      false,
+      'Must not generate error_pattern nags when Larua already recovered internally'
+    );
   });
 });

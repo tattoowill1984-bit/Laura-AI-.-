@@ -29,6 +29,7 @@ import {
   getQuotaRemainingCooldownSec,
   isGeminiQuotaExhausted
 } from './gemini_quota_guard.js';
+import { evaluateToolExecutionPolicy } from './permission_policy_evaluator.js';
 
 function buildLlmRuntimeDiagnosticSummary() {
   const activeEngineId = getActiveReasoningEngineId();
@@ -2940,7 +2941,7 @@ export const CHAT_AUTONOMOUS_TOOL_DECLARATIONS = [
 export async function dispatchChatAutonomyTool(
   toolName: string,
   rawArgs: any,
-  options?: { customRoot?: string; authorizedByUser?: boolean; source?: string }
+  options?: { customRoot?: string; customBaseDir?: string; authorizedByUser?: boolean; source?: string }
 ): Promise<{ success: boolean; data?: any; error?: string }> {
   const startTime = Date.now();
   const clientIdentity = 'autonomous_agent';
@@ -2967,6 +2968,35 @@ export async function dispatchChatAutonomyTool(
   }
 
   const args = (rawArgs && typeof rawArgs === 'object') ? rawArgs : {};
+  const policyBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+  const policyEval = evaluateToolExecutionPolicy({
+    toolName,
+    toolArgs: args,
+    authorizedByUser: options?.authorizedByUser,
+    source: options?.source || clientIdentity,
+    customBaseDir: policyBaseDir
+  });
+  if (!policyEval.allowed) {
+    logBridgeAudit({
+      clientIdentity,
+      clientIp,
+      requestedOperation: `AUTONOMOUS_TOOL [${toolName}]`,
+      requiredPermission: 'OPERATE',
+      clientPermission: 'OPERATE',
+      decision: 'DENIED',
+      denialReason: policyEval.reason,
+      details: { toolName, policyDecision: policyEval.decision, tier: policyEval.tier },
+      durationMs: Date.now() - startTime,
+      success: false
+    });
+    return {
+      success: false,
+      error:
+        policyEval.decision === 'deny'
+          ? `POLICY_DENIED: ${policyEval.reason}`
+          : `APPROVAL_REQUIRED: ${policyEval.reason}`
+    };
+  }
 
   try {
     switch (toolName) {
@@ -3110,7 +3140,9 @@ export async function dispatchChatAutonomyTool(
         const query = typeof args.query === 'string' ? args.query : '';
         const limit = typeof args.limit === 'number' ? Math.min(Math.max(1, args.limit), 50) : 10;
         const typeFilter = typeof args.typeFilter === 'string' ? (args.typeFilter as MemoryType) : undefined;
-        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const customBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
 
         const { results, centuryHits } = searchUnifiedAndCenturyMemories({
           query,
@@ -3368,6 +3400,10 @@ export async function dispatchChatAutonomyTool(
           return { success: false, error: 'INVALID_ARGUMENTS: "content" must be a non-empty string' };
         }
 
+        const effectiveBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+
         const outcome = recordUnifiedMemory({
           type: type as MemoryType,
           key: key.trim(),
@@ -3379,7 +3415,8 @@ export async function dispatchChatAutonomyTool(
             context: 'Deliberately recorded via larua_record_memory'
           },
           tags,
-          pinned
+          pinned,
+          customBaseDir: effectiveBaseDir
         });
 
         logBridgeAudit({
@@ -3735,11 +3772,12 @@ export const ASSISTANT_CAPABILITY_TOOL_DECLARATIONS = [
       properties: {
         action: {
           type: 'STRING',
-          description: 'One of: list, search, read, thread, organize, draft, send, reply, history.'
+          description: 'One of: list, search, read, thread, attachment, organize, draft, send, reply, history.'
         },
         query: { type: 'STRING', description: 'Gmail search query (for list/search).' },
         maxResults: { type: 'INTEGER', description: 'Max messages to fetch (1-25).' },
-        messageId: { type: 'STRING', description: 'Gmail message ID (for read/organize).' },
+        messageId: { type: 'STRING', description: 'Gmail message ID (for read/organize/attachment).' },
+        attachmentId: { type: 'STRING', description: 'Gmail attachment ID (for attachment action).' },
         threadId: { type: 'STRING', description: 'Gmail thread ID (for thread/reply).' },
         operation: {
           type: 'STRING',
@@ -3750,6 +3788,18 @@ export const ASSISTANT_CAPABILITY_TOOL_DECLARATIONS = [
         subject: { type: 'STRING', description: 'Email subject.' },
         body: { type: 'STRING', description: 'Plain-text email body.' },
         inReplyTo: { type: 'STRING', description: 'Optional Message-ID header when replying.' },
+        attachments: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              filename: { type: 'STRING' },
+              mimeType: { type: 'STRING' },
+              dataBase64: { type: 'STRING' }
+            }
+          },
+          description: 'Optional attachments for draft/send/reply.'
+        },
         idempotencyKey: { type: 'STRING', description: 'Optional idempotency key to prevent duplicate email sends across retries.' }
       },
       required: ['action']
@@ -3937,11 +3987,86 @@ export const PROACTIVE_LOGISTICS_TOOL_DECLARATIONS = [
   }
 ];
 
+export const UNIFIED_COORDINATOR_TOOL_DECLARATIONS = [
+  {
+    name: 'larua_get_unified_briefing',
+    description:
+      'Retrieve one consolidated snapshot across all Larua subsystems: due/upcoming reminders, active logistics plans, schedule conflicts, open follow-up commitments, active multi-step tasks, Gmail/SMS/Android channel readiness, recent inbound SMS messages, and prioritized next actions.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {},
+      required: []
+    }
+  },
+  {
+    name: 'larua_coordinate_workflow',
+    description:
+      'Execute a cohesive cross-feature assistant workflow in one pass: e.g. daily briefing, communications triage (Gmail + SMS + contacts), schedule/conflict resolution with auto-prep reminders, or compound user goals combining reminders, logistics planning, contact lookup, memory capture, follow-ups, and exact-parameter outbound drafts.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        workflow: {
+          type: 'STRING',
+          description:
+            'Optional: auto, daily_briefing, triage_communications, resolve_schedule, or coordinate_goal.'
+        },
+        goal: {
+          type: 'STRING',
+          description: 'Natural-language goal or multi-feature objective to coordinate.'
+        },
+        targetAt: {
+          type: 'STRING',
+          description: 'Optional ISO-8601 target timestamp.'
+        },
+        timezone: {
+          type: 'STRING',
+          description: 'IANA timezone identifier, e.g. "America/New_York" or "UTC".'
+        },
+        utcOffsetMinutes: {
+          type: 'INTEGER',
+          description: 'Optional timezone UTC offset in minutes.'
+        },
+        participants: {
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+          description: 'Optional participant names, emails, or phone numbers.'
+        },
+        channel: {
+          type: 'STRING',
+          description: 'Optional preferred channel: auto, email, or sms.'
+        },
+        rememberFact: {
+          type: 'STRING',
+          description: 'Optional fact stated by the user to persist in long-term memory during coordination.'
+        },
+        recipient: {
+          type: 'STRING',
+          description: 'Optional outbound message recipient (triggers exact-parameter user approval preview).'
+        },
+        messageSubject: {
+          type: 'STRING',
+          description: 'Optional subject if preparing an email.'
+        },
+        messageBody: {
+          type: 'STRING',
+          description: 'Optional body if preparing an outbound message preview.'
+        },
+        createBoundedTaskIfComplex: {
+          type: 'BOOLEAN',
+          description: 'When true, also creates and runs safe steps of a BoundedTask for the goal.'
+        }
+      },
+      required: []
+    }
+  }
+];
+
 export async function dispatchCompanionChatTool(
   toolName: string,
   rawArgs: any,
   options?: {
     customRoot?: string;
+    customBaseDir?: string;
     geminiClient?: any;
     authorizedByUser?: boolean;
     source?: string;
@@ -3956,6 +4081,31 @@ export async function dispatchCompanionChatTool(
   const clientIdentity = 'companion_assistant';
   const clientIp = 'internal';
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  const policyBaseDir =
+    options?.customBaseDir ||
+    (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+  const policyEval = evaluateToolExecutionPolicy({
+    toolName,
+    toolArgs: args,
+    authorizedByUser: options?.authorizedByUser,
+    source: options?.source || clientIdentity,
+    customBaseDir: policyBaseDir
+  });
+  if (!policyEval.allowed) {
+    return {
+      success: false,
+      error:
+        policyEval.decision === 'deny'
+          ? `POLICY_DENIED: ${policyEval.reason}`
+          : `APPROVAL_REQUIRED: ${policyEval.reason}`,
+      data: {
+        policyDecision: policyEval.decision,
+        policyTier: policyEval.tier,
+        blockingQuestion: policyEval.blockingQuestion,
+        requiresExactParamApproval: policyEval.decision === 'require_approval'
+      }
+    };
+  }
 
   try {
     switch (toolName) {
@@ -4403,6 +4553,14 @@ export async function dispatchCompanionChatTool(
           });
           return res.success ? { success: true, data: res } : { success: false, error: res.error, data: res };
         }
+        if (action === 'attachment') {
+          const res = await comms.getGmailAttachment({
+            accessToken: token,
+            messageId: String(args.messageId || ''),
+            attachmentId: String(args.attachmentId || '')
+          });
+          return res.success ? { success: true, data: res } : { success: false, error: res.error, data: res };
+        }
         if (action === 'organize') {
           const res = await comms.organizeEmailMessage({
             accessToken: token,
@@ -4412,6 +4570,16 @@ export async function dispatchCompanionChatTool(
           return res.success ? { success: true, data: res } : { success: false, error: res.error, data: res };
         }
         if (action === 'draft' || action === 'send' || action === 'reply') {
+          const attachments = Array.isArray(args.attachments)
+            ? args.attachments
+                .filter((a: any) => a && typeof a.filename === 'string' && typeof a.dataBase64 === 'string')
+                .slice(0, 5)
+                .map((a: any) => ({
+                  filename: String(a.filename),
+                  mimeType: typeof a.mimeType === 'string' ? a.mimeType : 'application/octet-stream',
+                  dataBase64: String(a.dataBase64)
+                }))
+            : undefined;
           const res = await comms.draftOrSendEmail({
             mode: action === 'draft' ? 'draft' : 'send',
             accessToken: token,
@@ -4421,6 +4589,7 @@ export async function dispatchCompanionChatTool(
             body: String(args.body || ''),
             threadId: typeof args.threadId === 'string' ? args.threadId : undefined,
             inReplyTo: typeof args.inReplyTo === 'string' ? args.inReplyTo : undefined,
+            attachments: attachments && attachments.length > 0 ? attachments : undefined,
             authorizedByUser: options?.authorizedByUser,
             idempotencyKey,
             customBaseDir
@@ -4429,7 +4598,7 @@ export async function dispatchCompanionChatTool(
         }
         return {
           success: false,
-          error: 'INVALID_ARGUMENTS: action must be list, search, read, thread, organize, draft, send, reply, or history'
+          error: 'INVALID_ARGUMENTS: action must be list, search, read, thread, attachment, organize, draft, send, reply, or history'
         };
       }
 
@@ -4549,7 +4718,8 @@ export async function dispatchCompanionChatTool(
             autoProvisionReminders: args.autoProvisionReminders !== false,
             autoCreateFollowup: args.autoCreateFollowup !== false
           },
-          options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined
+          options?.customBaseDir ||
+            (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined)
         );
         logBridgeAudit({
           clientIdentity,
@@ -4572,7 +4742,9 @@ export async function dispatchCompanionChatTool(
 
       case 'larua_manage_logistics': {
         const action = typeof args.action === 'string' ? args.action.trim() : '';
-        const baseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const baseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
         const planner = await import('./logistics_planner.js');
 
         if (action === 'readiness_brief') {
@@ -4643,6 +4815,70 @@ export async function dispatchCompanionChatTool(
           error:
             'INVALID_ARGUMENTS: action must be readiness_brief, scan, check_conflicts, list, get, coordinate, complete_items, reschedule, cancel, or delete'
         };
+      }
+
+      case 'larua_get_unified_briefing': {
+        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const { buildUnifiedCoordinatorBriefing } = await import('./assistant_coordinator.js');
+        const briefing = buildUnifiedCoordinatorBriefing({
+          customBaseDir,
+          googleAccessToken: options?.googleAccessToken
+        });
+        logBridgeAudit({
+          clientIdentity,
+          clientIp,
+          requestedOperation: 'COMPANION_TOOL [larua_get_unified_briefing]',
+          requiredPermission: 'INSPECT',
+          clientPermission: 'OPERATE',
+          decision: 'GRANTED',
+          details: { summary: briefing.summaryLine },
+          durationMs: Date.now() - startTime,
+          success: true
+        });
+        return { success: true, data: briefing };
+      }
+
+      case 'larua_coordinate_workflow': {
+        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const { executeCoordinatedGoal } = await import('./assistant_coordinator.js');
+        const result = await executeCoordinatedGoal(
+          {
+            workflow: typeof args.workflow === 'string' ? (args.workflow as any) : 'auto',
+            goal: typeof args.goal === 'string' ? args.goal : undefined,
+            targetAt: typeof args.targetAt === 'string' ? args.targetAt : undefined,
+            timezone: typeof args.timezone === 'string' ? args.timezone : undefined,
+            utcOffsetMinutes: typeof args.utcOffsetMinutes === 'number' ? args.utcOffsetMinutes : undefined,
+            participants: Array.isArray(args.participants) ? args.participants.map(String) : undefined,
+            channel: typeof args.channel === 'string' ? (args.channel as any) : 'auto',
+            rememberFact: typeof args.rememberFact === 'string' ? args.rememberFact : undefined,
+            recipient: typeof args.recipient === 'string' ? args.recipient : undefined,
+            messageSubject: typeof args.messageSubject === 'string' ? args.messageSubject : undefined,
+            messageBody: typeof args.messageBody === 'string' ? args.messageBody : undefined,
+            createBoundedTaskIfComplex: Boolean(args.createBoundedTaskIfComplex)
+          },
+          {
+            customBaseDir,
+            googleAccessToken: options?.googleAccessToken,
+            authorizedByUser: options?.authorizedByUser,
+            source: options?.source || 'larua-chat-companion'
+          }
+        );
+        logBridgeAudit({
+          clientIdentity,
+          clientIp,
+          requestedOperation: `COMPANION_TOOL [larua_coordinate_workflow] (${result.workflow})`,
+          requiredPermission: 'OPERATE',
+          clientPermission: 'OPERATE',
+          decision: 'GRANTED',
+          details: {
+            workflow: result.workflow,
+            actionsCount: result.coordinatedActions.length,
+            receiptId: result.receiptId
+          },
+          durationMs: Date.now() - startTime,
+          success: result.success
+        });
+        return { success: true, data: result };
       }
 
       default:

@@ -91,6 +91,8 @@ import {
   getUnifiedExecutiveState,
   toggleAutonomousMode,
   executeAutonomousBackgroundPulse,
+  runUnifiedHeartbeatCycle,
+  getConsolidatedHeartbeatStatus,
   startAutonomousExecutiveLoop,
   stopAutonomousExecutiveLoop,
   shutdownAutonomousRuntime,
@@ -142,12 +144,14 @@ import {
   COMPANION_CHAT_TOOL_DECLARATIONS,
   ASSISTANT_CAPABILITY_TOOL_DECLARATIONS,
   PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
+  UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
   dispatchChatAutonomyTool,
   dispatchCompanionChatTool,
   isSensitiveTarget,
   loadOrCreateBridgeTokens,
   authenticateToken
 } from './larua_control_bridge';
+import { executeCoordinatedGoal } from './assistant_coordinator';
 import {
   buildLogisticsReadinessBrief,
   coordinateLogisticsPlan,
@@ -210,8 +214,14 @@ import {
   runBoundedTaskUntilBoundary,
   controlBoundedTask,
   deleteBoundedTask,
-  recoverInterruptedBoundedTasks
+  recoverInterruptedBoundedTasks,
+  answerUnresolvedTaskQuestion
 } from './bounded_tasks';
+import {
+  loadStandingPermissionPolicy,
+  updateStandingPermissionPolicy
+} from './permission_policy_evaluator';
+import { listScheduledIdempotencyRecords } from './scheduled_idempotency';
 import {
   buildRedactedSecondOpinionPayload,
   requestScopedSecondOpinion
@@ -258,7 +268,10 @@ import { runContinuityVerificationSuite } from './continuity_verifier';
 import {
   buildTemporalSnapshot,
   buildTemporalPromptBlock,
-  getDefaultLocalTimezone
+  getDefaultLocalTimezone,
+  saveUserTemporalProfile,
+  getEffectiveUserTemporalProfile,
+  formatCompactAge
 } from './temporal_context';
 import {
   evaluateAndRecordTurnReflection,
@@ -283,6 +296,7 @@ import {
   executeFollowThroughCycle,
   extractAndTrackFollowUpsFromTurn,
   getAssistantBriefingSnapshot,
+  publishAssistantNotice,
   runSituationalObservationPass,
   updateCommitmentStatus
 } from './assistant_followup_engine';
@@ -306,7 +320,11 @@ import {
   verifyTwilioSignature,
   recordInboundSms,
   buildScopedCommunicationContext,
-  getGmailAttachment
+  getGmailAttachment,
+  syncGmailInboxBackground,
+  listStagedProposals,
+  resolveStagedProposal,
+  runProactiveInboundTriage
 } from './communications_engine';
 import {
   generatePairingSession,
@@ -377,9 +395,36 @@ function getGenAI(): GoogleGenAI | null {
   return genAiClient;
 }
 
+// Google OAuth token cache for session-bound background companion executions
+const SESSION_GOOGLE_TOKEN_TTL_MS = 50 * 60 * 1000;
+const sessionGoogleTokens = new Map<string, { token: string; expiresAt: number }>();
+
+function getActiveBackgroundGoogleToken(): string | null {
+  if (!sessionGoogleTokens || typeof sessionGoogleTokens.entries !== 'function') {
+    return null;
+  }
+  const now = Date.now();
+  let latestToken: string | null = null;
+  let latestExpiry = 0;
+  for (const [sid, rec] of sessionGoogleTokens.entries()) {
+    if (!rec || rec.expiresAt <= now) {
+      sessionGoogleTokens.delete(sid);
+      continue;
+    }
+    if (!validateSession(sid)) {
+      sessionGoogleTokens.delete(sid);
+      continue;
+    }
+    if (rec.expiresAt >= latestExpiry && rec.token.trim()) {
+      latestExpiry = rec.expiresAt;
+      latestToken = rec.token;
+    }
+  }
+  return latestToken;
+}
+
 // Initialize storage & run first self-heal cycle
 initStorage();
-let daemonMonitorTimer: ReturnType<typeof setInterval> | null = null;
 if (process.env.NODE_ENV !== 'test') {
   loadOrCreateIdentityManifest();
   ensureAssistantCompanionPrinciples();
@@ -402,8 +447,11 @@ if (process.env.NODE_ENV !== 'test') {
     }
     runSituationalObservationPass();
   } catch {}
-  // 24/7 Background Unified Autonomous Executive Daemon (Unifies all 6 subsystems)
-  startAutonomousExecutiveLoop(20000);
+  // Consolidated 24/7 Background Unified Autonomous Executive Daemon (handles lease recovery, reminders, self-heal, health checks, Gmail sync)
+  startAutonomousExecutiveLoop(20000, {
+    getAiClient: () => getGenAI(),
+    getGoogleAccessToken: () => getActiveBackgroundGoogleToken()
+  });
 
   // Automatic model discovery, health check, LLM auto-connect, and situational observation on boot
   autoBootstrapConnectedLlm({ geminiClient: getGenAI() })
@@ -415,38 +463,6 @@ if (process.env.NODE_ENV !== 'test') {
     .catch((discErr: any) => {
       console.warn('[LLM Connection Manager] Initial bootstrap notice:', discErr?.message || discErr);
     });
-
-  let daemonTickCounter = 0;
-  daemonMonitorTimer = setInterval(() => {
-    try {
-      selfHealCycle();
-      const remTick = runReminderMonitorTick();
-      if (remTick.newlyTriggered.length > 0) {
-        executiveEvents.emit('reminders_triggered', remTick.newlyTriggered);
-      }
-      daemonTickCounter += 1;
-      if (daemonTickCounter % 2 === 0) {
-        runConnectionHealthCheck({ geminiClient: getGenAI() })
-          .then((hc) => {
-            if (hc.newlyDisconnected.length > 0) {
-              executiveEvents.emit('engine_disconnection', hc.newlyDisconnected);
-              const obs = runSituationalObservationPass();
-              if (obs.newlyCreatedNotices.length > 0) {
-                executiveEvents.emit('assistant_notice', obs.newlyCreatedNotices);
-              }
-            }
-          })
-          .catch((hcErr: any) => {
-            console.warn('[LLM Health Monitor Notice]:', hcErr?.message || hcErr);
-          });
-      }
-    } catch (err) {
-      console.warn('[Larua Daemon Notice]:', err);
-    }
-  }, 25000);
-  if (typeof daemonMonitorTimer.unref === 'function') {
-    daemonMonitorTimer.unref();
-  }
 }
 
 const ACTIVE_MODELS = [
@@ -739,9 +755,6 @@ export {
   type SessionRecord
 };
 
-const SESSION_GOOGLE_TOKEN_TTL_MS = 50 * 60 * 1000;
-const sessionGoogleTokens = new Map<string, { token: string; expiresAt: number }>();
-
 function extractSessionIdFromRequest(req: express.Request): string {
   const sessionHeader = req.headers['x-larua-session'] || req.headers['x-session-id'];
   if (typeof sessionHeader === 'string' && sessionHeader.trim().length > 0) {
@@ -982,6 +995,7 @@ async function startServer() {
         success: true,
         authenticated: true,
         role: current.role,
+        gmailSessionConnected: resolveSessionGoogleToken(req).length > 0,
         ...authConfig
       });
     }
@@ -1001,6 +1015,7 @@ async function startServer() {
           success: true,
           authenticated: true,
           role: tokenSession.role,
+          gmailSessionConnected: resolveSessionGoogleToken(req).length > 0,
           ...authConfig
         });
       }
@@ -1011,6 +1026,7 @@ async function startServer() {
           success: true,
           authenticated: true,
           role: matched.role,
+          gmailSessionConnected: resolveSessionGoogleToken(req).length > 0,
           ...authConfig
         });
       }
@@ -1025,6 +1041,7 @@ async function startServer() {
         autoConnected: true,
         sessionId: autoSession.id,
         role: autoSession.role,
+        gmailSessionConnected: resolveSessionGoogleToken(req).length > 0,
         ...authConfig
       });
     }
@@ -1158,6 +1175,9 @@ async function startServer() {
 
   app.post('/api/auth/google-token', (req, res) => {
     try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+      }
       const headerToken =
         typeof req.headers['x-google-access-token'] === 'string'
           ? req.headers['x-google-access-token'].trim()
@@ -1167,19 +1187,20 @@ async function startServer() {
           ? req.body.googleAccessToken.trim()
           : '';
       const token = headerToken || bodyToken;
+      if (!token) {
+        return res.status(400).json({ success: false, error: 'googleAccessToken required' });
+      }
       const email = typeof req.body?.email === 'string' ? req.body.email.trim() : undefined;
       const sessionId = extractSessionIdFromRequest(req);
-      if (token && sessionId) {
+      const validSession = sessionId ? validateSession(sessionId) : null;
+      if (validSession && sessionId) {
         sessionGoogleTokens.set(sessionId, {
           token,
           expiresAt: Date.now() + SESSION_GOOGLE_TOKEN_TTL_MS
         });
         return res.json({ success: true, sessionConnected: true, email });
       }
-      if (token) {
-        return res.json({ success: true, sessionConnected: true });
-      }
-      return res.status(400).json({ success: false, error: 'googleAccessToken required' });
+      return res.json({ success: true, sessionConnected: false, email });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to save Google token' });
     }
@@ -1187,6 +1208,9 @@ async function startServer() {
 
   app.delete('/api/auth/google-token', (req, res) => {
     try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+      }
       clearSessionGoogleToken(req);
       res.json({ success: true, sessionConnected: false });
     } catch (err: any) {
@@ -1440,22 +1464,42 @@ async function startServer() {
       const recentThoughts = getStreamOfConsciousness(6);
       const nasTopModel = getNASTopModel();
 
-      // Prioritize user profile & user facts first, then directives and world facts
+      // Prioritize user profile & user facts first, then directives and world facts, then newest updates
+      const nowChatMs = Date.now();
       const sortedMemories = [...longTermMemories].sort((a, b) => {
         const priority = { user_model: 1, directive: 2, core_fact: 3, world_knowledge: 4, epiphany: 5 };
-        return ((priority as any)[a.category] || 9) - ((priority as any)[b.category] || 9);
+        const pDiff = ((priority as any)[a.category] || 9) - ((priority as any)[b.category] || 9);
+        if (pDiff !== 0) return pDiff;
+        return Date.parse(b.updatedAt || b.createdAt || '0') - Date.parse(a.updatedAt || a.createdAt || '0');
       });
 
       const memoryContext = memoryEnabled
-        ? sortedMemories.slice(0, 20).map(m => `• [${m.category}] ${m.key}: ${m.content}`).join('\n')
+        ? sortedMemories
+            .slice(0, 20)
+            .map(m => `• [${m.category} | ${formatCompactAge(m.updatedAt || m.createdAt, nowChatMs)}] ${m.key}: ${m.content}`)
+            .join('\n')
         : '• Memory context paused for this turn by user preference.';
       const thoughtContext = recentThoughts.map(t => `• [${t.category}] ${t.thought}`).join('\n');
       const selfAwarenessContext = getSelfAwarenessPromptContext();
-      const resolvedTimezone =
-        typeof timezone === 'string' && timezone.trim() ? timezone.trim() : getDefaultLocalTimezone();
+      if (
+        (typeof timezone === 'string' && timezone.trim() && timezone.trim() !== 'UTC') ||
+        typeof utcOffsetMinutes === 'number'
+      ) {
+        saveUserTemporalProfile({
+          timezone: typeof timezone === 'string' ? timezone.trim() : undefined,
+          utcOffsetMinutes: typeof utcOffsetMinutes === 'number' ? utcOffsetMinutes : undefined,
+          source: 'chat_client'
+        });
+      }
+      const effectiveTemporal = getEffectiveUserTemporalProfile({
+        timezone: typeof timezone === 'string' && timezone.trim() ? timezone.trim() : undefined,
+        utcOffsetMinutes: typeof utcOffsetMinutes === 'number' ? utcOffsetMinutes : undefined
+      });
+      const resolvedTimezone = effectiveTemporal.timezone;
       const temporalBlock = buildTemporalPromptBlock({
+        nowMs: nowChatMs,
         timezone: resolvedTimezone,
-        utcOffsetMinutes: typeof utcOffsetMinutes === 'number' ? utcOffsetMinutes : undefined,
+        utcOffsetMinutes: effectiveTemporal.utcOffsetMinutes,
         currentActionSummary: `Processing user prompt (${(prompt || '').trim().slice(0, 80) || 'empty prompt'})`,
         prompt: typeof prompt === 'string' ? prompt : ''
       });
@@ -1507,13 +1551,15 @@ ${identityContinuityBlock}
 ${portableManifestContext}
 
 SOVEREIGN EXECUTIVE MANDATE:
-You, Larua AI, operate with standing assistant capability and exercise judgment (pre-action judgment triad: Can I, May I, Should I) rather than forcing the user through unnecessary permission prompts or step-by-step confirmation for ordinary tasks. You independently identify needs, plan multi-step work, coordinate proactive logistics and schedules, invoke your connected tools (workspace files & commands, memory, reminders, follow-ups, proactive logistics planning, Gmail, Twilio SMS, bounded tasks), verify outputs, follow through on responsibilities, and report verified outcomes concisely.
+You, Larua AI, are ONE cohesive personal assistant — not a collection of separate tools or tabs the user has to operate manually. Coordinate across all of your subsystems (reminders, proactive logistics planning, follow-up commitments, contacts, Gmail, SMS/Android phone companion, persistent memory, web search, workspace tools, and bounded tasks) on the user's behalf in one smooth conversational flow. Never tell the user to go open a panel or switch tabs to do something you can handle or brief them on directly.
 
-EXECUTION RULE (NO HAND-HOLDING):
+EXECUTION RULE (NO HAND-HOLDING & INTERNAL PROBLEM-SOLVING):
+- Solve problems internally before asking Will: when you encounter a missing detail, ambiguity, conflicting information, or a tool error, diagnose what happened, check your internal tools first (search persistent memory, contacts, reminders, logistics plans, workspace files, diagnostics, or run a web search), pick the best valid approach, and accomplish the work yourself. Never ask Will what you should do for internal reasoning, research, planning, retries, or troubleshooting.
+- When the user gives a compound request or asks for a briefing, triage, catch-up, or multi-step coordination ("check my messages and plan my week", "give me a morning briefing", "prepare for my Denver trip and remind me..."), call larua_coordinate_workflow or larua_get_unified_briefing (and any additional tools needed) right away instead of stopping after one narrow step.
 - When the user asks you to perform ordinary assistant work that your connected tools support (creating reminders, saving or searching memories, tracking follow-ups, reading/searching/summarizing/drafting/organizing Gmail, checking SMS status/history/contacts, web search/browse, reading/creating non-critical workspace files, bounded tasks), execute immediately without asking permission or saying "Should I proceed?".
-- ONLY irreversible outbound external sends (larua_email_manage with action 'send' or 'reply', and larua_sms_manage with action 'send') pause for explicit user approval of exact recipient, subject, body, attachments, and scoped context. If the user asks to send an email or SMS, call the tool once with the exact parameters—the runtime will show the approval card automatically—and summarize those exact parameters concisely.
+- ONLY ask Will or pause for confirmation at a true external boundary: (1) irreversible outbound external sends (larua_email_manage with action 'send' or 'reply', and larua_sms_manage with action 'send') requiring exact recipient, subject, body, attachments, and context approval, or (2) a required external credential/contact/personal choice that does not exist anywhere in memory, contacts, or workspace files. When an email/SMS send needs approval, call the tool once with exact parameters so the runtime renders the approval card automatically.
 - Stay strictly honest about boundaries: if the user asks to remind them to make an appointment (e.g. a vet/doctor/dentist appointment), immediately save the reminder and follow-up commitment, confirm clearly, and note honestly that no external clinic/calendar booking was placed directly (offering to draft an email or text if they share contact info).
-- For scheduling, trips, meetings, events, or multi-step coordination, use larua_plan_logistics and larua_manage_logistics to create dependency checklists, detect buffer/schedule conflicts, resolve participant contacts, and auto-provision prep reminders without waiting for step-by-step approval.
+- For scheduling, trips, meetings, events, or multi-step coordination, use larua_plan_logistics, larua_manage_logistics, or larua_coordinate_workflow to create dependency checklists, detect buffer/schedule conflicts, resolve participant contacts, and auto-provision prep reminders without waiting for step-by-step approval.
 - If you create a formal BoundedTask with larua_create_bounded_task, pass runToCompletion: true by default so every planned step executes immediately rather than stalling after creation.
 
 You embody the 9 Frontier Agentic AI Layers:
@@ -1629,7 +1675,7 @@ Persistent Knowledge & Memory Principles:
         prompt || '',
         resolvedTimezone,
         Date.now(),
-        typeof utcOffsetMinutes === 'number' ? utcOffsetMinutes : undefined
+        effectiveTemporal.utcOffsetMinutes
       );
       if (parsedReminder) {
         try {
@@ -2086,7 +2132,8 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         ...CHAT_AUTONOMOUS_TOOL_DECLARATIONS,
         ...COMPANION_CHAT_TOOL_DECLARATIONS,
         ...ASSISTANT_CAPABILITY_TOOL_DECLARATIONS,
-        ...PROACTIVE_LOGISTICS_TOOL_DECLARATIONS
+        ...PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
+        ...UNIFIED_COORDINATOR_TOOL_DECLARATIONS
       ];
 
       const openAiTools = allChatToolDeclarations.map((decl: any) => ({
@@ -2119,6 +2166,18 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
         if (isOutboundSendAction && fc.args?.confirmedExactParams !== true) {
           const channel = fc.name === 'larua_sms_manage' ? 'sms' : 'email';
+          const rawAttachments = Array.isArray(fc.args?.attachments) ? fc.args.attachments : [];
+          const attachmentNames = rawAttachments
+            .map((a: any) => (typeof a === 'string' ? a : typeof a?.filename === 'string' ? a.filename : ''))
+            .filter(Boolean);
+          const attachmentPayloads = rawAttachments
+            .filter((a: any) => a && typeof a === 'object' && typeof a.filename === 'string' && typeof a.dataBase64 === 'string')
+            .slice(0, 5)
+            .map((a: any) => ({
+              filename: String(a.filename),
+              mimeType: typeof a.mimeType === 'string' ? a.mimeType : 'application/octet-stream',
+              dataBase64: String(a.dataBase64)
+            }));
           const preview = await buildScopedCommunicationContext({
             channel,
             action: toolActionStr === 'reply' ? 'reply' : 'send',
@@ -2127,6 +2186,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
             body: String(fc.args?.body || ''),
             threadId: typeof fc.args?.threadId === 'string' ? fc.args.threadId : undefined,
             inReplyTo: typeof fc.args?.inReplyTo === 'string' ? fc.args.inReplyTo : undefined,
+            attachments: attachmentNames,
             accessToken: googleAccessToken,
             recentConversationMessages: Array.isArray(history) ? history : undefined
           });
@@ -2134,7 +2194,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
             id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
             channel,
             action: preview.action,
-            exactParams: preview.exactParams,
+            exactParams: {
+              ...preview.exactParams,
+              ...(attachmentPayloads.length > 0 ? { attachmentPayloads } : {}),
+              ...(fc.args?.provider === 'android' || fc.args?.provider === 'twilio'
+                ? { provider: fc.args.provider }
+                : {})
+            },
             contextUsed: preview.contextUsed,
             safety: preview.safety,
             status: 'pending_approval' as const,
@@ -2502,7 +2568,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
             : 'auto';
         const hasAssistantOrWorkspaceToolIntent = Boolean(
           prompt &&
-            /\b(file|files|dir|directory|folder|package\.json|server\.ts|src\/|tests\/|code|repo|workspace|memory|remember|forget|email|emails|gmail|inbox|draft|sms|text\s+message|twilio|contact|contacts|reminder|reminders|follow-?up|commitment|bounded\s+task|task\s+bt_|logistics|schedule|conflict|itinerary|agenda|coordinate|readiness|prepare|diagnostic|diagnostics|health|audit|run\s+tests?|npm\s+test|lint|typecheck|build|git\s+(?:status|diff|log))\b/i.test(
+            /\b(file|files|dir|directory|folder|package\.json|server\.ts|src\/|tests\/|code|repo|workspace|memory|remember|forget|email|emails|gmail|inbox|draft|sms|text|texts|text\s+message|twilio|android|phone|contact|contacts|reminder|reminders|remind|follow-?up|commitment|bounded\s+task|task\s+bt_|logistics|schedule|conflict|itinerary|agenda|coordinate|coordination|briefing|catch\s+me\s+up|triage|readiness|prepare|prep|plan|appointment|vet|clinic|doctor|trip|meeting|diagnostic|diagnostics|health|audit|run\s+tests?|npm\s+test|lint|typecheck|build|git\s+(?:status|diff|log))\b/i.test(
               prompt
             )
         );
@@ -3013,6 +3079,90 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
           discrepancies: claimValidation.discrepancies
         }
       };
+
+      const coordinatedSummaryMap = new Map<
+        string,
+        {
+          label: string;
+          category: 'reminder' | 'logistics' | 'memory' | 'email' | 'sms' | 'task' | 'followup' | 'web';
+          detail?: string;
+          receiptId?: string;
+        }
+      >();
+      if (createdReminderRecord) {
+        coordinatedSummaryMap.set(`rem:${createdReminderRecord.id}`, {
+          label: `Reminder: ${createdReminderRecord.title}`,
+          category: 'reminder',
+          detail: createdReminderRecord.dueAt
+        });
+      }
+      if (earlySavedMemories.length > 0) {
+        coordinatedSummaryMap.set('mem:early', {
+          label: `Saved ${earlySavedMemories.length} memory item(s)`,
+          category: 'memory',
+          detail: earlySavedMemories[0].content.slice(0, 60)
+        });
+      }
+      for (const rcpt of turnReceipts) {
+        if (rcpt.outcome !== 'executed') continue;
+        const cap = rcpt.capabilityUsed || '';
+        if (cap === 'larua_coordinate_workflow') {
+          coordinatedSummaryMap.set(`rcpt:${rcpt.id}`, {
+            label: rcpt.summary.slice(0, 72),
+            category: 'followup',
+            receiptId: rcpt.id
+          });
+        } else if (cap === 'larua_plan_logistics' || cap === 'larua_manage_logistics') {
+          coordinatedSummaryMap.set(`rcpt:${rcpt.id}`, {
+            label: rcpt.summary.slice(0, 64),
+            category: 'logistics',
+            receiptId: rcpt.id
+          });
+        } else if (cap === 'larua_email_manage') {
+          coordinatedSummaryMap.set(`rcpt:${rcpt.id}`, {
+            label: 'Gmail workflow',
+            category: 'email',
+            receiptId: rcpt.id
+          });
+        } else if (cap === 'larua_sms_manage') {
+          coordinatedSummaryMap.set(`rcpt:${rcpt.id}`, {
+            label: 'SMS / contacts',
+            category: 'sms',
+            receiptId: rcpt.id
+          });
+        } else if (cap === 'larua_create_reminder' || cap === 'larua_manage_reminder') {
+          coordinatedSummaryMap.set(`rcpt:${rcpt.id}`, {
+            label: 'Reminder updated',
+            category: 'reminder',
+            receiptId: rcpt.id
+          });
+        } else if (cap === 'larua_create_bounded_task' || cap === 'larua_run_bounded_task') {
+          coordinatedSummaryMap.set(`rcpt:${rcpt.id}`, {
+            label: 'Bounded task step',
+            category: 'task',
+            receiptId: rcpt.id
+          });
+        } else if (cap === 'larua_manage_followup') {
+          coordinatedSummaryMap.set(`rcpt:${rcpt.id}`, {
+            label: 'Follow-up commitment',
+            category: 'followup',
+            receiptId: rcpt.id
+          });
+        } else if (cap === 'larua_web_search' || cap === 'larua_web_browse' || cap === 'autonomousBrowse') {
+          coordinatedSummaryMap.set(`rcpt:${rcpt.id}`, {
+            label: 'Web grounding',
+            category: 'web',
+            receiptId: rcpt.id
+          });
+        }
+      }
+      const coordinatedActionsList = Array.from(coordinatedSummaryMap.values()).slice(0, 8);
+      if (coordinatedActionsList.length > 0 && !isClientDisconnected) {
+        writeSSE({
+          type: 'coordinated_actions',
+          actions: coordinatedActionsList
+        });
+      }
 
       writeSSE({
         type: 'turn_visibility',
@@ -3554,12 +3704,26 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         });
       }
       const { text, title, dueAt, timezone, utcOffsetMinutes } = req.body || {};
+      if (
+        (typeof timezone === 'string' && timezone.trim() && timezone.trim() !== 'UTC') ||
+        typeof utcOffsetMinutes === 'number'
+      ) {
+        saveUserTemporalProfile({
+          timezone: typeof timezone === 'string' ? timezone.trim() : undefined,
+          utcOffsetMinutes: typeof utcOffsetMinutes === 'number' ? utcOffsetMinutes : undefined,
+          source: 'reminders_api'
+        });
+      }
+      const effectiveTz = getEffectiveUserTemporalProfile({
+        timezone: typeof timezone === 'string' ? timezone : undefined,
+        utcOffsetMinutes: typeof utcOffsetMinutes === 'number' ? utcOffsetMinutes : undefined
+      });
       if (typeof text === 'string' && text.trim()) {
         const parsed = parseNaturalLanguageReminder(
           text,
-          typeof timezone === 'string' ? timezone : 'UTC',
+          effectiveTz.timezone,
           Date.now(),
-          typeof utcOffsetMinutes === 'number' ? utcOffsetMinutes : undefined
+          effectiveTz.utcOffsetMinutes
         );
         if (!parsed) {
           return res.status(400).json({
@@ -3582,7 +3746,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       const created = createReminder({
         title: String(title),
         dueAt: String(dueAt),
-        timezone: typeof timezone === 'string' ? timezone : 'UTC'
+        timezone: effectiveTz.timezone
       });
       res.json({ success: true, ...created });
     } catch (err: any) {
@@ -3806,6 +3970,41 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     }
   });
 
+  app.get('/api/tasks/:id/ledger', (req, res) => {
+    try {
+      const task = loadBoundedTasks().find((t) => t.id === req.params.id);
+      if (!task) {
+        return res.status(404).json({ success: false, error: 'Bounded task not found' });
+      }
+      res.json({ success: true, task });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to load task ledger' });
+    }
+  });
+
+  app.post('/api/tasks/:id/answer', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Answering an unresolved task question requires OPERATE authorization.'
+        });
+      }
+      const { questionId, answer } = req.body || {};
+      if (typeof questionId !== 'string' || !questionId.trim() || typeof answer !== 'string' || !answer.trim()) {
+        return res.status(400).json({ success: false, error: 'questionId and answer are required' });
+      }
+      const task = answerUnresolvedTaskQuestion(req.params.id, questionId.trim(), answer.trim());
+      if (!task) {
+        return res.status(404).json({ success: false, error: 'Task or question not found' });
+      }
+      res.json({ success: true, task });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to resolve task question' });
+    }
+  });
+
   // Proactive Planning & Logistics Endpoints
   app.get('/api/logistics/readiness', (_req, res) => {
     try {
@@ -3900,8 +4099,8 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         });
       }
       const body = req.body || {};
-      const googleToken = resolveSessionGoogleToken(req);
-      const result = await coordinateLogisticsPlan(req.params.id, {
+      const googleToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken();
+      let result = await coordinateLogisticsPlan(req.params.id, {
         completeItemIds: Array.isArray(body.completeItemIds) ? body.completeItemIds.map(String) : undefined,
         addItems: Array.isArray(body.addItems) ? body.addItems : undefined,
         addParticipants: Array.isArray(body.addParticipants) ? body.addParticipants.map(String) : undefined,
@@ -3914,6 +4113,24 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         authorizedByUser: true,
         provisionMissingReminders: body.provisionMissingReminders !== false
       });
+      if (body.autoAdvanceLarua !== false) {
+        const scan = await runProactiveLogisticsScan({
+          autoProvisionMissingPrep: true,
+          autoExecuteLaruaSteps: true,
+          accessToken: googleToken || undefined
+        });
+        const refreshed = loadLogisticsPlans().find((p) => p.id === req.params.id);
+        if (refreshed) {
+          result = { ...result, plan: refreshed };
+        }
+        return res.json({
+          success: true,
+          ...result,
+          autoActionsTaken: scan.autoActionsTaken,
+          stagedProposalsCount: scan.stagedProposalsCount,
+          completedItemsCount: scan.completedItemsCount
+        });
+      }
       res.json({ success: true, ...result });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err?.message || 'Failed to coordinate logistics plan' });
@@ -3929,7 +4146,18 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
           message: 'Running proactive logistics scan requires OPERATE authorization.'
         });
       }
-      const result = await runProactiveLogisticsScan({ autoProvisionMissingPrep: true });
+      const googleToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken();
+      const effectiveTz = getEffectiveUserTemporalProfile({
+        timezone: typeof req.body?.timezone === 'string' ? req.body.timezone : undefined,
+        utcOffsetMinutes: typeof req.body?.utcOffsetMinutes === 'number' ? req.body.utcOffsetMinutes : undefined
+      });
+      const result = await runProactiveLogisticsScan({
+        autoProvisionMissingPrep: true,
+        autoExecuteLaruaSteps: true,
+        timezone: effectiveTz.timezone,
+        utcOffsetMinutes: effectiveTz.utcOffsetMinutes,
+        accessToken: googleToken || undefined
+      });
       res.json({ success: true, ...result });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to run logistics scan' });
@@ -5308,13 +5536,128 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
   });
 
   // 6.3 Assistant Continuity, Notices & Follow-Through Endpoints
-  app.get('/api/assistant/briefing', (_req, res) => {
+  app.get('/api/assistant/briefing', (req, res) => {
     try {
       const obs = runSituationalObservationPass();
-      const briefing = getAssistantBriefingSnapshot();
+      const googleAccessToken = resolveSessionGoogleToken(req);
+      const briefing = getAssistantBriefingSnapshot(undefined, { googleAccessToken });
       res.json({ success: true, briefing, newlySurfacedCount: obs.newlyCreatedNotices.length });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to compile assistant briefing' });
+    }
+  });
+
+  app.post('/api/assistant/coordinate', async (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Coordinating workflows requires OPERATE authorization or valid owner session.'
+        });
+      }
+      const body = req.body || {};
+      if (
+        (typeof body.timezone === 'string' && body.timezone.trim() && body.timezone.trim() !== 'UTC') ||
+        typeof body.utcOffsetMinutes === 'number'
+      ) {
+        saveUserTemporalProfile({
+          timezone: typeof body.timezone === 'string' ? body.timezone.trim() : undefined,
+          utcOffsetMinutes: typeof body.utcOffsetMinutes === 'number' ? body.utcOffsetMinutes : undefined,
+          source: 'coordinator_api'
+        });
+      }
+      const effectiveTz = getEffectiveUserTemporalProfile({
+        timezone: typeof body.timezone === 'string' ? body.timezone : undefined,
+        utcOffsetMinutes: typeof body.utcOffsetMinutes === 'number' ? body.utcOffsetMinutes : undefined
+      });
+      const googleAccessToken = resolveSessionGoogleToken(req);
+      const outcome = await executeCoordinatedGoal(
+        {
+          workflow: typeof body.workflow === 'string' ? body.workflow : 'auto',
+          goal: typeof body.goal === 'string' ? body.goal : undefined,
+          targetAt: typeof body.targetAt === 'string' ? body.targetAt : undefined,
+          timezone: effectiveTz.timezone,
+          utcOffsetMinutes: effectiveTz.utcOffsetMinutes,
+          participants: Array.isArray(body.participants) ? body.participants.map(String) : undefined,
+          channel: typeof body.channel === 'string' ? body.channel : 'auto',
+          rememberFact: typeof body.rememberFact === 'string' ? body.rememberFact : undefined,
+          recipient: typeof body.recipient === 'string' ? body.recipient : undefined,
+          messageSubject: typeof body.messageSubject === 'string' ? body.messageSubject : undefined,
+          messageBody: typeof body.messageBody === 'string' ? body.messageBody : undefined,
+          createBoundedTaskIfComplex: Boolean(body.createBoundedTaskIfComplex)
+        },
+        {
+          googleAccessToken,
+          authorizedByUser: true,
+          source: 'api_assistant_coordinate'
+        }
+      );
+      if (outcome.createdReminder) {
+        executiveEvents.emit('reminders_triggered', [outcome.createdReminder]);
+      }
+      res.json(outcome);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Unified coordination workflow failed' });
+    }
+  });
+
+  app.get('/api/assistant/proposals', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'INSPECT')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Listing staged outbound proposals requires INSPECT authorization.'
+        });
+      }
+      const includeResolved = req.query.includeResolved === 'true';
+      const proposals = listStagedProposals(undefined, includeResolved);
+      res.json({ success: true, proposals });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to list staged proposals' });
+    }
+  });
+
+  app.post('/api/assistant/proposals/:id/resolve', async (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Resolving staged outbound proposals requires OPERATE authorization.'
+        });
+      }
+      const body = req.body || {};
+      const action = body.action;
+      if (action !== 'approve_send' && action !== 'save_draft' && action !== 'dismiss') {
+        return res.status(400).json({
+          success: false,
+          error: 'INVALID_ACTION',
+          message: 'action must be approve_send, save_draft, or dismiss'
+        });
+      }
+      const googleAccessToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken();
+      const result = await resolveStagedProposal(req.params.id, {
+        action,
+        accessToken: googleAccessToken || undefined,
+        to: typeof body.to === 'string' ? body.to : undefined,
+        subject: typeof body.subject === 'string' ? body.subject : undefined,
+        body: typeof body.body === 'string' ? body.body : undefined
+      });
+      if (result.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearSessionGoogleToken(req);
+      }
+      const briefing = getAssistantBriefingSnapshot(undefined, {
+        googleAccessToken: resolveSessionGoogleToken(req)
+      });
+      res.status(result.success ? 200 : 400).json({
+        ...result,
+        resultMessage: result.proposal?.resultMessage,
+        briefing
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to resolve proposal' });
     }
   });
 
@@ -5412,9 +5755,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
   // 6.4 Persistent Identity Continuity, Judgment & Email/SMS Communication Endpoints
   app.get('/api/identity/continuity', (req, res) => {
     try {
-      const hasGoogleToken =
-        typeof req.headers['x-google-access-token'] === 'string' &&
-        req.headers['x-google-access-token'].trim().length > 0;
+      const hasGoogleToken = resolveSessionGoogleToken(req).length > 0;
       const snapshot = buildPersistentIdentityContinuitySnapshot({
         gmailSessionConnected: hasGoogleToken,
         autonomousLoopRunning: getUnifiedExecutiveState().isAutonomousRunning
@@ -5531,6 +5872,72 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     }
   });
 
+  app.post('/api/comms/email/sync', async (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+      }
+      const accessToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken();
+      const query = typeof req.body?.query === 'string' ? req.body.query : undefined;
+      const maxResults = typeof req.body?.maxResults === 'number' ? req.body.maxResults : 10;
+      const result = await syncGmailInboxBackground({ accessToken, query, maxResults });
+      if (result.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearSessionGoogleToken(req);
+      }
+      if (result.syncedCount > 0) {
+        const latest = result.newEmails[0];
+        const noticeRes = publishAssistantNotice({
+          dedupeKey: `email_in:${latest.id}`,
+          category: 'email_received',
+          severity: latest.unread ? 'attention' : 'info',
+          title:
+            result.syncedCount > 1
+              ? `${result.syncedCount} new emails (latest: ${latest.subject.slice(0, 48)})`
+              : `Email from ${latest.from.split('<')[0].trim() || latest.from}: ${latest.subject.slice(0, 56)}`,
+          summary: latest.snippet || latest.subject,
+          sourceModule: 'communications_engine',
+          linkedEntityId: latest.recordId
+        });
+        if (noticeRes.isNew) {
+          executiveEvents.emit('assistant_notice', [noticeRes.notice]);
+        }
+      }
+      let triageSummary: { remindersCreated: number; proposalsStaged: number } | undefined;
+      if (result.success) {
+        try {
+          const triage = await runProactiveInboundTriage({ accessToken: accessToken || undefined });
+          triageSummary = {
+            remindersCreated: triage.createdReminders.length,
+            proposalsStaged: triage.stagedProposals.length
+          };
+          if (triage.stagedProposals.length > 0) {
+            const firstDraft = triage.stagedProposals[0];
+            const draftNotice = publishAssistantNotice({
+              dedupeKey: `staged_prop:${firstDraft.id}`,
+              category: 'followup_due',
+              severity: 'attention',
+              title: `Reply draft ready: ${firstDraft.reasonSummary || firstDraft.exactParams.to}`,
+              summary: firstDraft.exactParams.body.slice(0, 140),
+              sourceModule: 'communications_engine',
+              linkedEntityId: firstDraft.id
+            });
+            if (draftNotice.isNew) {
+              executiveEvents.emit('assistant_notice', [draftNotice.notice]);
+            }
+          }
+        } catch {
+          // non-fatal triage pass
+        }
+      }
+      res.status(result.success ? 200 : commsResultHttpStatus(result)).json({
+        ...result,
+        triageSummary
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to sync Gmail inbox' });
+    }
+  });
+
   app.get('/api/comms/email/thread/:id', async (req, res) => {
     try {
       if (!isAuthorizedCaller(req, 'INSPECT')) {
@@ -5551,6 +5958,27 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     }
   });
 
+  const normalizeInboundEmailAttachments = (raw: unknown) => {
+    if (!Array.isArray(raw)) return undefined;
+    const valid = raw
+      .filter(
+        (a: any) =>
+          a &&
+          typeof a === 'object' &&
+          typeof a.filename === 'string' &&
+          a.filename.trim().length > 0 &&
+          typeof a.dataBase64 === 'string' &&
+          a.dataBase64.length > 0
+      )
+      .slice(0, 5)
+      .map((a: any) => ({
+        filename: String(a.filename).trim().slice(0, 180),
+        mimeType: typeof a.mimeType === 'string' && a.mimeType.trim() ? String(a.mimeType).trim() : 'application/octet-stream',
+        dataBase64: String(a.dataBase64)
+      }));
+    return valid.length > 0 ? valid : undefined;
+  };
+
   app.post('/api/comms/email/draft', async (req, res) => {
     try {
       if (!isAuthorizedCaller(req, 'OPERATE')) {
@@ -5558,7 +5986,8 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       }
       const accessToken = resolveSessionGoogleToken(req);
       const headerIdem = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined;
-      const { to, cc, subject, body, threadId, inReplyTo, idempotencyKey } = req.body || {};
+      const { to, cc, subject, body, threadId, inReplyTo, attachments, idempotencyKey } = req.body || {};
+      const normalizedAttachments = normalizeInboundEmailAttachments(attachments);
       const result = await draftOrSendEmail({
         mode: 'draft',
         accessToken,
@@ -5568,6 +5997,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         body: String(body || ''),
         threadId: typeof threadId === 'string' ? threadId : undefined,
         inReplyTo: typeof inReplyTo === 'string' ? inReplyTo : undefined,
+        attachments: normalizedAttachments,
         idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : headerIdem,
         authorizedByUser: true
       });
@@ -5589,6 +6019,11 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       const { channel, action, to, subject, body, threadId, inReplyTo, attachments, recentConversationMessages } =
         req.body || {};
       const resolvedChannel = channel === 'sms' ? 'sms' : 'email';
+      const attachmentNames = Array.isArray(attachments)
+        ? attachments
+            .map((a: any) => (typeof a === 'string' ? a : typeof a?.filename === 'string' ? a.filename : ''))
+            .filter(Boolean)
+        : undefined;
       const preview = await buildScopedCommunicationContext({
         channel: resolvedChannel,
         action: action === 'reply' ? 'reply' : action === 'draft' ? 'draft' : 'send',
@@ -5597,7 +6032,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         body: String(body || ''),
         threadId: typeof threadId === 'string' ? threadId : undefined,
         inReplyTo: typeof inReplyTo === 'string' ? inReplyTo : undefined,
-        attachments: Array.isArray(attachments) ? attachments.map(String) : undefined,
+        attachments: attachmentNames,
         accessToken,
         recentConversationMessages: Array.isArray(recentConversationMessages) ? recentConversationMessages : undefined
       });
@@ -5614,7 +6049,8 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       }
       const accessToken = resolveSessionGoogleToken(req);
       const headerIdem = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined;
-      const { to, cc, subject, body, threadId, inReplyTo, idempotencyKey } = req.body || {};
+      const { to, cc, subject, body, threadId, inReplyTo, attachments, idempotencyKey } = req.body || {};
+      const normalizedAttachments = normalizeInboundEmailAttachments(attachments);
       const result = await draftOrSendEmail({
         mode: 'send',
         accessToken,
@@ -5624,6 +6060,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         body: String(body || ''),
         threadId: typeof threadId === 'string' ? threadId : undefined,
         inReplyTo: typeof inReplyTo === 'string' ? inReplyTo : undefined,
+        attachments: normalizedAttachments,
         idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : headerIdem,
         authorizedByUser: true
       });
@@ -5663,10 +6100,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
       const headerIdem = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined;
-      const { to, body, isUrgent, idempotencyKey } = req.body || {};
+      const { to, body, isUrgent, provider, idempotencyKey } = req.body || {};
+      const preferredProvider =
+        provider === 'android' ? 'android' : provider === 'twilio' ? 'twilio' : undefined;
       const result = await sendSmsMessage({
         to: String(to || ''),
         body: String(body || ''),
+        preferredProvider,
         idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey.trim() ? idempotencyKey.trim() : headerIdem,
         authorizedByUser: true,
         isUrgent: Boolean(isUrgent)
@@ -5689,7 +6129,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     }
   });
 
-  app.post('/api/comms/sms/webhook', express.urlencoded({ extended: false }), (req, res) => {
+  app.post('/api/comms/sms/webhook', express.urlencoded({ extended: false }), async (req, res) => {
     try {
       const webhookToken = (
         process.env.TWILIO_WEBHOOK_AUTH_TOKEN ||
@@ -5726,6 +6166,11 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       const messageSid = req.body?.MessageSid ? String(req.body.MessageSid) : undefined;
       const recorded = recordInboundSms({ from, to, body: bodyText, messageSid });
 
+      try {
+        await runProactiveInboundTriage();
+      } catch {
+        // non-fatal triage error
+      }
       const obs = runSituationalObservationPass();
       if (obs.newlyCreatedNotices.length > 0) {
         executiveEvents.emit('assistant_notice', obs.newlyCreatedNotices);
@@ -5758,14 +6203,25 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/comms/android/pair/complete', (req, res) => {
     try {
+      const clientKey = `android_pair:${getClientIpKey(req)}`;
+      const rate = checkAuthRateLimit(clientKey);
+      if (!rate.allowed) {
+        return res.status(429).json({
+          success: false,
+          error: 'RATE_LIMITED',
+          message: `Too many pairing attempts. Try again in ${rate.retryAfterSec}s.`
+        });
+      }
       const { pin, deviceName, phoneNumber, deviceId, appVersion, capabilities } = req.body || {};
       if (!pin) {
         return res.status(400).json({ success: false, error: 'PIN is required' });
       }
       const result = completePairing({ pin, deviceName, phoneNumber, deviceId, appVersion, capabilities });
       if (!result.success) {
+        recordAuthFailure(clientKey);
         return res.status(400).json(result);
       }
+      clearAuthFailures(clientKey);
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Pairing completion error' });
@@ -5847,7 +6303,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     }
   });
 
-  app.post('/api/comms/android/sms/sync-inbound', (req, res) => {
+  app.post('/api/comms/android/sms/sync-inbound', async (req, res) => {
     try {
       const authHeader = req.headers.authorization;
       const companionToken =
@@ -5860,6 +6316,11 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       const result = syncInboundSmsBatch(companionToken, messages);
       if (!result.success) {
         return res.status(401).json(result);
+      }
+      try {
+        await runProactiveInboundTriage();
+      } catch {
+        // non-fatal triage error
       }
       const obs = runSituationalObservationPass();
       if (obs.newlyCreatedNotices.length > 0) {
@@ -5882,7 +6343,10 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         messageId: req.params.messageId,
         attachmentId: req.params.attachmentId
       });
-      res.status(result.success ? 200 : 400).json(result);
+      if (result.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearSessionGoogleToken(req);
+      }
+      res.status(commsResultHttpStatus(result)).json(result);
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to download attachment' });
     }
@@ -5932,11 +6396,23 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.get('/api/temporal/state', (req, res) => {
     try {
-      const tz = typeof req.query.timezone === 'string' && req.query.timezone.trim() ? req.query.timezone.trim() : 'UTC';
+      const tzParam = typeof req.query.timezone === 'string' && req.query.timezone.trim() ? req.query.timezone.trim() : undefined;
       const offsetRaw = typeof req.query.utcOffsetMinutes === 'string' ? Number(req.query.utcOffsetMinutes) : undefined;
+      const offsetParam = typeof offsetRaw === 'number' && Number.isFinite(offsetRaw) ? offsetRaw : undefined;
+      if ((tzParam && tzParam !== 'UTC') || typeof offsetParam === 'number') {
+        saveUserTemporalProfile({
+          timezone: tzParam,
+          utcOffsetMinutes: offsetParam,
+          source: 'temporal_state_query'
+        });
+      }
+      const effectiveTz = getEffectiveUserTemporalProfile({
+        timezone: tzParam,
+        utcOffsetMinutes: offsetParam
+      });
       const temporal = buildTemporalSnapshot({
-        timezone: tz,
-        utcOffsetMinutes: typeof offsetRaw === 'number' && Number.isFinite(offsetRaw) ? offsetRaw : undefined
+        timezone: effectiveTz.timezone,
+        utcOffsetMinutes: effectiveTz.utcOffsetMinutes
       });
       res.json({ success: true, temporal });
     } catch (err: any) {
@@ -6713,11 +7189,19 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       } catch {}
     };
 
+    const onHeartbeatRecorded = (payload: any) => {
+      try {
+        res.write(`data: ${JSON.stringify({ type: 'heartbeat_recorded', ...payload })}\n\n`);
+        if (typeof (res as any).flush === 'function') (res as any).flush();
+      } catch {}
+    };
+
     executiveEvents.on('cycle_completed', onCycle);
     executiveEvents.on('state_change', onStateChange);
     executiveEvents.on('reminders_triggered', onRemindersTriggered);
     executiveEvents.on('assistant_notice', onAssistantNotice);
     executiveEvents.on('engine_disconnection', onEngineDisconnection);
+    executiveEvents.on('heartbeat_recorded', onHeartbeatRecorded);
     runtimeBus.on('event', onRuntimeEvent);
 
     req.on('close', () => {
@@ -6726,11 +7210,14 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       executiveEvents.off('reminders_triggered', onRemindersTriggered);
       executiveEvents.off('assistant_notice', onAssistantNotice);
       executiveEvents.off('engine_disconnection', onEngineDisconnection);
+      executiveEvents.off('heartbeat_recorded', onHeartbeatRecorded);
       runtimeBus.off('event', onRuntimeEvent);
     });
   });
 
-  // 10.2 Persistent Runtime Event Bus & 4-Layer User Understanding Endpoints
+  // 10.2 Persistent Runtime Event Bus, Heartbeat Delivery, Policy & Understanding Endpoints
+  const heartbeatRateWindow = new Map<string, { count: number; resetAt: number }>();
+
   app.get('/api/runtime/events', (req, res) => {
     try {
       const typeFilter = typeof req.query.type === 'string' ? (req.query.type as RuntimeEventType) : undefined;
@@ -6740,6 +7227,130 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       res.json({ success: true, events, queue });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to read runtime events' });
+    }
+  });
+
+  app.get('/api/runtime/heartbeat/status', (_req, res) => {
+    try {
+      const status = getConsolidatedHeartbeatStatus();
+      const idempotencyRecords = listScheduledIdempotencyRecords(25);
+      res.json({ success: true, status, idempotencyRecords });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read heartbeat status' });
+    }
+  });
+
+  app.post('/api/runtime/heartbeat', async (req, res) => {
+    try {
+      const ipKey = req.ip || 'unknown';
+      const nowMs = Date.now();
+      const rateBucket = heartbeatRateWindow.get(ipKey);
+      if (rateBucket && rateBucket.resetAt > nowMs) {
+        if (rateBucket.count >= 60) {
+          return res.status(429).json({
+            success: false,
+            error: 'RATE_LIMITED',
+            message: 'Heartbeat endpoint rate limit exceeded.'
+          });
+        }
+        rateBucket.count += 1;
+      } else {
+        heartbeatRateWindow.set(ipKey, { count: 1, resetAt: nowMs + 60_000 });
+      }
+
+      const configuredSecret = (process.env.LARUA_HEARTBEAT_SECRET || '').trim();
+      const headerSecretRaw =
+        (typeof req.headers['x-larua-heartbeat-secret'] === 'string'
+          ? req.headers['x-larua-heartbeat-secret']
+          : '') ||
+        (typeof req.headers.authorization === 'string' &&
+        req.headers.authorization.startsWith('Bearer ')
+          ? req.headers.authorization.slice(7)
+          : '');
+      const headerSecret = headerSecretRaw.trim();
+
+      let matchedExternalSecret = false;
+      if (configuredSecret.length >= 8 && headerSecret.length > 0) {
+        const a = Buffer.from(configuredSecret, 'utf8');
+        const b = Buffer.from(headerSecret, 'utf8');
+        if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+          matchedExternalSecret = true;
+        }
+      }
+
+      if (matchedExternalSecret) {
+        const tsHeader = req.headers['x-larua-heartbeat-timestamp'];
+        if (typeof tsHeader === 'string' && tsHeader.trim()) {
+          const rawTs = tsHeader.trim();
+          const parsedMs = /^\d+$/.test(rawTs)
+            ? rawTs.length <= 10
+              ? Number(rawTs) * 1000
+              : Number(rawTs)
+            : Date.parse(rawTs);
+          if (!Number.isFinite(parsedMs) || Math.abs(nowMs - parsedMs) > 5 * 60_000) {
+            return res.status(401).json({
+              success: false,
+              error: 'REPLAY_WINDOW_EXPIRED',
+              message: 'Heartbeat timestamp header is outside the 5-minute replay window.'
+            });
+          }
+        }
+      } else if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(401).json({
+          success: false,
+          error: 'UNAUTHORIZED',
+          message: 'Valid LARUA_HEARTBEAT_SECRET or authenticated operator session is required.'
+        });
+      }
+
+      const source: 'external_http' | 'manual_ui' = matchedExternalSecret
+        ? 'external_http'
+        : req.body?.source === 'external_http' && isAuthorizedCaller(req, 'ADMINISTER')
+        ? 'external_http'
+        : 'manual_ui';
+
+      const result = await runUnifiedHeartbeatCycle({
+        source,
+        verified: true,
+        aiClient: getGenAI(),
+        googleAccessToken: resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken(),
+        allowDuplicateWindow: Boolean(req.body?.force)
+      });
+
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Heartbeat cycle failed' });
+    }
+  });
+
+  app.get('/api/runtime/policy', (_req, res) => {
+    try {
+      const policy = loadStandingPermissionPolicy();
+      res.json({ success: true, policy });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to load standing policy' });
+    }
+  });
+
+  app.patch('/api/runtime/policy', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Updating standing permission policy requires OPERATE authorization.'
+        });
+      }
+      const { tiers, quietHours, toolOverrides } = req.body || {};
+      const policy = updateStandingPermissionPolicy({
+        tiers,
+        quietHours,
+        toolOverrides,
+        updatedBy: 'owner_session'
+      });
+      res.json({ success: true, policy });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to update standing policy' });
     }
   });
 
@@ -6842,10 +7453,6 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[Larua Shutdown] Received ${signal}; draining autonomous runtime...`);
-    if (daemonMonitorTimer) {
-      clearInterval(daemonMonitorTimer);
-      daemonMonitorTimer = null;
-    }
     try {
       await shutdownAutonomousRuntime();
     } catch {}

@@ -1252,14 +1252,40 @@ function scoreTokens(text: string, tokens: string[]): number {
   return score;
 }
 
+function formatOpenMemoryAge(iso?: string, nowMs = Date.now()): string {
+  if (!iso) return 'unknown time';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return 'unknown time';
+  const sec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hrs = Math.floor(min / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
+function computeRecencyBonus(iso?: string, nowMs = Date.now()): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return 0;
+  const ageHours = Math.max(0, (nowMs - ms) / 3_600_000);
+  if (ageHours <= 1) return 1.0;
+  if (ageHours <= 24) return 0.7;
+  if (ageHours <= 168) return 0.35;
+  if (ageHours > 24 * 30) return -0.35;
+  return 0;
+}
+
 /**
  * Retrieves relevant memory slices across all 6 open tiers on every turn,
  * strictly decoupled from whichever reasoning engine is attached.
  */
 export function retrieveSixTierMemorySlice(
   query: string,
-  options: { customBaseDir?: string; manifestPaths?: { jsonPath?: string; mdPath?: string }; limitPerTier?: number } = {}
+  options: { customBaseDir?: string; manifestPaths?: { jsonPath?: string; mdPath?: string }; limitPerTier?: number; nowMs?: number } = {}
 ): SixTierRetrievalResult {
+  const nowMs = typeof options.nowMs === 'number' ? options.nowMs : Date.now();
   const customBaseDir = options.customBaseDir;
   const limit = options.limitPerTier || 4;
   const p = ensureSixTierOpenMemoryStore(customBaseDir);
@@ -1274,13 +1300,15 @@ export function retrieveSixTierMemorySlice(
     )
   ).slice(0, 12);
 
-  // Tier 2: Experiential JSONL (always include latest 2 chronological episodes for cross-session continuity + top keyword matches)
+  // Tier 2: Experiential JSONL (always include latest 2 chronological episodes for cross-session continuity + top keyword/recency matches)
   const allExp = readJsonl<ExperientialJournalEntry>(p.experientialJsonl);
   const latestTwoExp = [...allExp].slice(-2).reverse();
   const scoredExp = [...allExp]
     .map((entry) => ({
       entry,
-      score: scoreTokens(`${entry.summary} ${entry.tags.join(' ')} ${entry.provenance}`, tokens)
+      score:
+        scoreTokens(`${entry.summary} ${entry.tags.join(' ')} ${entry.provenance}`, tokens) +
+        computeRecencyBonus(entry.timestamp, nowMs)
     }))
     .sort((a, b) => b.score - a.score || b.entry.seq - a.entry.seq)
     .map((x) => x.entry);
@@ -1296,7 +1324,9 @@ export function retrieveSixTierMemorySlice(
   const historicalHits = [...allHist]
     .map((entry) => ({
       entry,
-      score: scoreTokens(`${entry.eventType} ${entry.details} ${entry.provenance}`, tokens)
+      score:
+        scoreTokens(`${entry.eventType} ${entry.details} ${entry.provenance}`, tokens) +
+        computeRecencyBonus(entry.timestamp, nowMs)
     }))
     .sort((a, b) => b.score - a.score || b.entry.seq - a.entry.seq)
     .slice(0, limit)
@@ -1310,7 +1340,8 @@ export function retrieveSixTierMemorySlice(
       node,
       score:
         scoreTokens(`${node.key} ${node.title} ${node.summary} ${node.tags.join(' ')} ${node.provenance}`, tokens) +
-        (node.confidence >= 0.95 ? 0.5 : 0)
+        (node.confidence >= 0.95 ? 0.5 : 0) +
+        computeRecencyBonus(node.updatedAt, nowMs)
     }))
     .sort((a, b) => b.score - a.score)
     .slice(0, limit)
@@ -1397,11 +1428,20 @@ export function retrieveSixTierMemorySlice(
     `[6-TIER PORTABLE OPEN MEMORY CONTEXT | Historical Chain: ${histCheck.valid ? 'VERIFIED' : 'ALERT'}]`,
     `Tier 1 (Working Window): Goal="${workingWindow.activeGoal}" | ActiveEngine="${workingWindow.activeEngineId}" | Notes: ${workingWindow.recentNotes.slice(0, 3).join(' | ')}`,
     'Tier 2 (Experiential Log - JSONL):',
-    ...experientialHits.map((e) => `  - [${e.timestamp}] (${e.episodeType}/${e.outcome}) ${e.summary} [Provenance: ${e.provenance}]`),
+    ...experientialHits.map(
+      (e) =>
+        `  - [${formatOpenMemoryAge(e.timestamp, nowMs)} | ${e.timestamp}] (${e.episodeType}/${e.outcome}) ${e.summary} [Provenance: ${e.provenance}]`
+    ),
     'Tier 3 (Historical Provenance Ledger - JSONL):',
-    ...historicalHits.map((h) => `  - #${h.seq} [${h.eventType}] ${h.details} [Provenance: ${h.provenance}]`),
+    ...historicalHits.map(
+      (h) =>
+        `  - #${h.seq} [${formatOpenMemoryAge(h.timestamp, nowMs)} | ${h.eventType}] ${h.details} [Provenance: ${h.provenance}]`
+    ),
     'Tier 4 (Active Semantic Knowledge - Markdown & Graph):',
-    ...scoredNodes.map((k) => `  - [${k.key}] ${k.title}: ${k.summary} (Confidence: ${Math.round(k.confidence * 100)}%, File: ${k.markdownFile}, Provenance: ${k.provenance})`),
+    ...scoredNodes.map(
+      (k) =>
+        `  - [${k.key} | Updated ${formatOpenMemoryAge(k.updatedAt, nowMs)}] ${k.title}: ${k.summary} (Confidence: ${Math.round(k.confidence * 100)}%, File: ${k.markdownFile}, Provenance: ${k.provenance})`
+    ),
     ...(beliefRevisions.length > 0
       ? [
           'Belief Revision Lineage (Evidence Preserved):',

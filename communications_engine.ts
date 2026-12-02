@@ -12,7 +12,8 @@ import type {
   CommunicationMessageRecord,
   CommunicationProviderStatus,
   CommunicationThreadSummary,
-  JudgmentEvaluationResult
+  JudgmentEvaluationResult,
+  OutboundApprovalProposal
 } from './src/types.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { detectSensitiveDisclosure, evaluateAssistantActionJudgment } from './assistant_judgment.js';
@@ -21,8 +22,18 @@ import { searchMemories } from './larua_memory_engine.js';
 import { sanitizeCredentialText } from './llm_connection_manager.js';
 import {
   enqueueAndroidOutboundSms,
-  getAndroidBridgeStatus
+  getAndroidBridgeStatus,
+  loadAndroidStore
 } from './android_companion_bridge.js';
+import {
+  formatCompactAge,
+  formatInTimezone,
+  getEffectiveUserTemporalProfile,
+  getLocalDateParts,
+  parseExplicitCalendarDate,
+  resolveLocalCalendarToUtcMs,
+  resolveLocalDayOffsetToUtcMs
+} from './temporal_context.js';
 
 const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const COMMS_FILE = 'communications.json';
@@ -55,6 +66,8 @@ export interface CommunicationsStoreData {
   contacts: AssistantContact[];
   messages: CommunicationMessageRecord[];
   idempotencyRecords?: Record<string, IdempotencyLedgerRecord>;
+  stagedProposals?: OutboundApprovalProposal[];
+  triagedMessageIds?: string[];
   updatedAt: string;
 }
 
@@ -80,7 +93,14 @@ function safeWriteJson(filePath: string, data: unknown): void {
 export function loadCommunicationsStore(customBaseDir?: string): CommunicationsStoreData {
   const filePath = getCommsPath(customBaseDir);
   if (!fs.existsSync(filePath)) {
-    return { contacts: [], messages: [], idempotencyRecords: {}, updatedAt: new Date().toISOString() };
+    return {
+      contacts: [],
+      messages: [],
+      idempotencyRecords: {},
+      stagedProposals: [],
+      triagedMessageIds: [],
+      updatedAt: new Date().toISOString()
+    };
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -91,10 +111,19 @@ export function loadCommunicationsStore(customBaseDir?: string): CommunicationsS
         parsed?.idempotencyRecords && typeof parsed.idempotencyRecords === 'object'
           ? parsed.idempotencyRecords
           : {},
+      stagedProposals: Array.isArray(parsed?.stagedProposals) ? parsed.stagedProposals : [],
+      triagedMessageIds: Array.isArray(parsed?.triagedMessageIds) ? parsed.triagedMessageIds : [],
       updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
     };
   } catch {
-    return { contacts: [], messages: [], idempotencyRecords: {}, updatedAt: new Date().toISOString() };
+    return {
+      contacts: [],
+      messages: [],
+      idempotencyRecords: {},
+      stagedProposals: [],
+      triagedMessageIds: [],
+      updatedAt: new Date().toISOString()
+    };
   }
 }
 
@@ -110,11 +139,13 @@ function pruneIdempotencyRecords(
   return Object.fromEntries(entries);
 }
 
-function saveCommunicationsStore(store: CommunicationsStoreData, customBaseDir?: string): void {
+export function saveCommunicationsStore(store: CommunicationsStoreData, customBaseDir?: string): void {
   const safe: CommunicationsStoreData = {
     contacts: store.contacts.slice(0, MAX_CONTACTS),
     messages: store.messages.slice(0, MAX_MESSAGES),
     idempotencyRecords: pruneIdempotencyRecords(store.idempotencyRecords),
+    stagedProposals: Array.isArray(store.stagedProposals) ? store.stagedProposals.slice(0, 60) : [],
+    triagedMessageIds: Array.isArray(store.triagedMessageIds) ? store.triagedMessageIds.slice(-400) : [],
     updatedAt: new Date().toISOString()
   };
   safeWriteJson(getCommsPath(customBaseDir), safe);
@@ -332,7 +363,7 @@ export function findContacts(query: string, customBaseDir?: string): AssistantCo
   );
 }
 
-function resolveParticipantTarget(
+export function resolveParticipantTarget(
   rawTarget: string,
   channel: CommunicationChannel,
   customBaseDir?: string
@@ -370,9 +401,13 @@ function resolveParticipantTarget(
 
   // SMS resolution
   if (/^(me|myself|owner|my phone)$/i.test(clean)) {
-    const ownerPhone = normalizePhoneNumber(process.env.LARUA_OWNER_PHONE_NUMBER || '');
-    if (ownerPhone) {
-      return { resolved: ownerPhone, contactName: 'Owner' };
+    const envOwnerPhone = normalizePhoneNumber(process.env.LARUA_OWNER_PHONE_NUMBER || '');
+    if (envOwnerPhone) {
+      return { resolved: envOwnerPhone, contactName: 'Owner' };
+    }
+    const androidPrimary = normalizePhoneNumber(getAndroidBridgeStatus(customBaseDir).primaryPhoneNumber || '');
+    if (androidPrimary) {
+      return { resolved: androidPrimary, contactName: 'Owner (Android)' };
     }
     return {};
   }
@@ -1227,6 +1262,186 @@ export async function listOrSearchEmails(
   };
 }
 
+export async function syncGmailInboxBackground(
+  options: {
+    accessToken?: string | null;
+    query?: string;
+    maxResults?: number;
+    customBaseDir?: string;
+    fetchImpl?: FetchLike;
+    allowTestRelayUrl?: boolean;
+    forceGasRelay?: boolean;
+  } = {}
+): Promise<{
+  success: boolean;
+  skipped: boolean;
+  reason?: string;
+  syncedCount: number;
+  unreadCount: number;
+  executionPath?: CommunicationExecutionPath;
+  errorCode?: string;
+  error?: string;
+  newEmails: Array<{
+    id: string;
+    threadId: string;
+    subject: string;
+    from: string;
+    date: string;
+    snippet: string;
+    unread: boolean;
+    recordId: string;
+  }>;
+}> {
+  const cleanToken = typeof options.accessToken === 'string' ? options.accessToken.trim() : '';
+  const gasRelayCfg = getGasRelayConfig(Boolean(options.allowTestRelayUrl));
+
+  // Zero-theater guard: never fabricate synced emails when no live OAuth token or GAS relay exists
+  if (!cleanToken && !gasRelayCfg.configured && !options.forceGasRelay) {
+    return {
+      success: true,
+      skipped: true,
+      reason: 'no_active_gmail_credentials',
+      syncedCount: 0,
+      unreadCount: 0,
+      newEmails: []
+    };
+  }
+
+  const listRes = await listOrSearchEmails({
+    accessToken: cleanToken,
+    query: options.query || 'in:inbox',
+    maxResults: options.maxResults ?? 10,
+    customBaseDir: options.customBaseDir,
+    fetchImpl: options.fetchImpl,
+    allowTestRelayUrl: options.allowTestRelayUrl,
+    forceGasRelay: options.forceGasRelay
+  });
+
+  if (!listRes.success) {
+    return {
+      success: false,
+      skipped: false,
+      reason: listRes.errorCode || 'sync_failed',
+      syncedCount: 0,
+      unreadCount: 0,
+      executionPath: listRes.executionPath,
+      errorCode: listRes.errorCode,
+      error: listRes.error,
+      newEmails: []
+    };
+  }
+
+  const messages = Array.isArray(listRes.messages) ? listRes.messages : [];
+  const store = loadCommunicationsStore(options.customBaseDir);
+  const knownProviderIds = new Set(
+    store.messages
+      .filter((m) => m.channel === 'email' && m.providerMessageId)
+      .map((m) => String(m.providerMessageId))
+  );
+
+  const newEmails: Array<{
+    id: string;
+    threadId: string;
+    subject: string;
+    from: string;
+    date: string;
+    snippet: string;
+    unread: boolean;
+    recordId: string;
+  }> = [];
+
+  for (const m of messages) {
+    const providerMessageId = String(m.id || '').trim();
+    if (!providerMessageId || knownProviderIds.has(providerMessageId)) continue;
+    knownProviderIds.add(providerMessageId);
+
+    const rawFrom = String(m.from || '').trim();
+    const senderEmail = normalizeEmailAddress(rawFrom) || rawFrom || 'unknown';
+    const senderName = rawFrom.replace(/<[^>]+>/g, '').replace(/"/g, '').trim() || undefined;
+    const isSentOnly = Array.isArray(m.labelIds) && m.labelIds.includes('SENT') && !m.labelIds.includes('INBOX');
+    if (isSentOnly) continue;
+
+    // Learn human senders into contacts automatically if not already saved (skip automated/noreply addresses)
+    if (
+      senderEmail.includes('@') &&
+      senderName &&
+      senderName.length >= 2 &&
+      !/noreply|no-reply|donotreply|do-not-reply|mailer-daemon|notifications?@|automated@/i.test(senderEmail)
+    ) {
+      const latestStore = loadCommunicationsStore(options.customBaseDir);
+      const alreadySaved = latestStore.contacts.some((c) =>
+        c.emails.some((e) => e.toLowerCase() === senderEmail.toLowerCase())
+      );
+      if (!alreadySaved) {
+        try {
+          upsertContact(
+            { name: senderName, email: senderEmail, notes: 'Learned automatically from Gmail inbox' },
+            options.customBaseDir
+          );
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+
+    const record = appendCommunicationRecord(
+      {
+        channel: 'email',
+        direction: 'inbound',
+        status: 'received',
+        deliveryState: 'delivered',
+        deliveryVerified: true,
+        executionPath: listRes.executionPath || 'direct_gmail_api',
+        participant: senderEmail,
+        participantName: senderName,
+        sender: rawFrom || senderEmail,
+        recipient: m.to || undefined,
+        subject: m.subject || '(no subject)',
+        bodyPreview: sanitizeCredentialText(m.snippet || '').slice(0, 220),
+        threadId: m.threadId || undefined,
+        provider: listRes.executionPath === 'gas_relay' ? 'gas_relay' : 'gmail_api',
+        providerMessageId
+      },
+      options.customBaseDir
+    );
+
+    newEmails.push({
+      id: providerMessageId,
+      threadId: m.threadId || '',
+      subject: m.subject || '(no subject)',
+      from: rawFrom || senderEmail,
+      date: m.date || '',
+      snippet: sanitizeCredentialText(m.snippet || '').slice(0, 220),
+      unread: Boolean(m.unread),
+      recordId: record.id
+    });
+  }
+
+  if (newEmails.length > 0) {
+    recordActionReceipt({
+      actionType: 'email_read',
+      actor: listRes.executionPath === 'gas_relay' ? 'larua-gas-relay' : 'larua-gmail',
+      capabilityUsed: 'communications_engine.syncGmailInboxBackground',
+      riskLevel: 'low',
+      reversible: true,
+      rawInput: { syncedCount: newEmails.length, unreadCount: messages.filter((m) => m.unread).length },
+      summary: `Background Gmail sync ingested ${newEmails.length} new inbox email(s)`,
+      outcome: 'executed',
+      changedTarget: '.sovereign_state/communications.json',
+      provenance: listRes.executionPath === 'gas_relay' ? 'Google Apps Script Relay' : 'Gmail REST API'
+    });
+  }
+
+  return {
+    success: true,
+    skipped: false,
+    syncedCount: newEmails.length,
+    unreadCount: messages.filter((m) => m.unread).length,
+    executionPath: listRes.executionPath,
+    newEmails
+  };
+}
+
 export async function readEmailOrThread(
   options: {
     accessToken: string;
@@ -1446,14 +1661,15 @@ export async function getGmailAttachment(options: {
   messageId: string;
   attachmentId: string;
   fetchImpl?: FetchLike;
-}): Promise<{ success: boolean; dataBase64?: string; size?: number; error?: string }> {
+}): Promise<{ success: boolean; dataBase64?: string; size?: number; error?: string; errorCode?: string }> {
   if (!options.accessToken || !options.accessToken.trim()) {
-    return { success: false, error: 'Gmail access token required' };
+    return { success: false, errorCode: 'GMAIL_AUTH_REQUIRED', error: 'Gmail access token required' };
   }
   const endpoint = `messages/${encodeURIComponent(options.messageId)}/attachments/${encodeURIComponent(options.attachmentId)}`;
   const res = await gmailApiJson(endpoint, options.accessToken, {}, options.fetchImpl);
   if (!res.ok) {
-    return { success: false, error: res.error || 'Failed to download Gmail attachment' };
+    const classified = classifyGmailHttpError(res.status, res.error);
+    return { success: false, errorCode: classified.errorCode, error: res.error || 'Failed to download Gmail attachment' };
   }
   const rawData = String(res.data?.data || '').replace(/-/g, '+').replace(/_/g, '/');
   return { success: true, dataBase64: rawData, size: res.data?.size };
@@ -2001,15 +2217,23 @@ export async function draftOrSendEmail(
       recoverable = classified.recoverable;
 
       if (classified.authExpired && gasRelayCfg.configured) {
+        const gasAttachments = Array.isArray(options.attachments) && options.attachments.length > 0
+          ? options.attachments.slice(0, 5).map((a) => ({
+              filename: a.filename,
+              mimeType: a.mimeType || 'application/octet-stream',
+              dataBase64: a.dataBase64
+            }))
+          : undefined;
         const relayRes = await callGasRelay(
           operationKey,
           {
             to: recipient!,
-            subject: options.subject.trim(),
+            subject: resolvedSubject,
             body: options.body,
             cc: options.cc?.trim() || undefined,
             threadId: options.threadId || undefined,
-            inReplyTo: options.inReplyTo || undefined
+            inReplyTo: resolvedInReplyTo || options.inReplyTo || undefined,
+            ...(gasAttachments ? { attachments: gasAttachments } : {})
           },
           {
             idempotencyKey: cleanIdempotencyKey,
@@ -2037,15 +2261,23 @@ export async function draftOrSendEmail(
     }
   } else {
     executionPath = 'gas_relay';
+    const gasAttachments = Array.isArray(options.attachments) && options.attachments.length > 0
+      ? options.attachments.slice(0, 5).map((a) => ({
+          filename: a.filename,
+          mimeType: a.mimeType || 'application/octet-stream',
+          dataBase64: a.dataBase64
+        }))
+      : undefined;
     const relayRes = await callGasRelay(
       operationKey,
       {
         to: recipient!,
-        subject: options.subject.trim(),
+        subject: resolvedSubject,
         body: options.body,
         cc: options.cc?.trim() || undefined,
         threadId: options.threadId || undefined,
-        inReplyTo: options.inReplyTo || undefined
+        inReplyTo: resolvedInReplyTo || options.inReplyTo || undefined,
+        ...(gasAttachments ? { attachments: gasAttachments } : {})
       },
       {
         idempotencyKey: cleanIdempotencyKey,
@@ -2192,6 +2424,7 @@ export async function draftOrSendEmail(
       providerStatusRaw,
       participant: recipient!,
       participantName: contact.name,
+      recipient: recipient!,
       subject: resolvedSubject,
       bodyPreview: sanitizeCredentialText(options.body).slice(0, 220),
       threadId: resolvedThreadId || undefined,
@@ -2281,6 +2514,7 @@ export async function sendSmsMessage(
     maxRetries?: number;
     retryDelayMs?: number;
     forceGasRelay?: boolean;
+    preferredProvider?: 'android' | 'twilio' | 'auto';
     allowTestRelayUrl?: boolean;
     fetchImpl?: FetchLike;
     customBaseDir?: string;
@@ -2524,21 +2758,76 @@ export async function sendSmsMessage(
   const providerStatus = getCommunicationProviderStatus(options.customBaseDir);
   const gasRelayCfg = getGasRelayConfig(Boolean(options.allowTestRelayUrl));
   const hasAndroidCompanion = Boolean(providerStatus.androidCompanion?.configured);
+  const hasActiveAndroidCompanion = Boolean((providerStatus.androidCompanion?.activeDevicesCount || 0) > 0);
+
+  if (options.preferredProvider === 'android' && !hasAndroidCompanion) {
+    const error = 'No Android phone companion is paired yet. Pair your Android device first in Email & SMS.';
+    const receipt = recordActionReceipt({
+      actionType: 'sms_send',
+      actor: 'larua-android-bridge',
+      capabilityUsed: 'communications_engine.sendSmsMessage',
+      riskLevel: 'medium',
+      reversible: false,
+      rawInput: { to: recipient, bodyLength: options.body.length },
+      summary: `SMS send failed: ${error}`,
+      outcome: 'failed',
+      reasonIfBlocked: error,
+      changedTarget: '.sovereign_state/communications.json',
+      provenance: 'Android Companion check'
+    });
+    const record = appendCommunicationRecord(
+      {
+        channel: 'sms',
+        direction: 'outbound',
+        status: 'failed',
+        deliveryState: 'failed',
+        deliveryVerified: false,
+        executionPath: 'none',
+        idempotencyKey: cleanIdempotencyKey,
+        recoverable: true,
+        participant: recipient!,
+        participantName: targetRes.contactName,
+        recipient: recipient!,
+        bodyPreview: sanitizeCredentialText(options.body).slice(0, 220),
+        provider: 'none',
+        error,
+        errorCode: 'ANDROID_COMPANION_NOT_PAIRED',
+        judgmentVerdict: judgment.verdict,
+        judgmentReason: judgment.reason,
+        receiptId: receipt.id
+      },
+      options.customBaseDir
+    );
+    return {
+      success: false,
+      status: 'failed',
+      deliveryState: 'failed',
+      deliveryVerified: false,
+      executionPath: 'none',
+      recoverable: true,
+      attempts: 0,
+      judgment,
+      messageRecord: record,
+      errorCode: 'ANDROID_COMPANION_NOT_PAIRED',
+      error,
+      receipt
+    };
+  }
 
   const shouldRouteViaAndroid =
     options.preferredProvider === 'android' ||
     (hasAndroidCompanion &&
       !options.forceGasRelay &&
       options.preferredProvider !== 'twilio' &&
-      (!providerStatus.sms.configured || process.env.LARUA_PREFER_ANDROID_SMS === 'true'));
+      process.env.LARUA_PREFER_TWILIO_SMS !== 'true');
 
   if (!providerStatus.sms.configured && !options.forceGasRelay && !gasRelayCfg.configured && !shouldRouteViaAndroid) {
     const error = hasAndroidCompanion
       ? 'No active Android phone companion connected and Twilio SMS is unconfigured.'
-      : `SMS gateway is not configured on the server. Connect Twilio or pair an Android phone companion (${providerStatus.sms.missingEnvVars.join(', ')}).`;
+      : `SMS gateway is not configured on the server. Pair an Android phone companion for Google Messages, or configure Twilio (${providerStatus.sms.missingEnvVars.join(', ')}).`;
     const receipt = recordActionReceipt({
       actionType: 'sms_send',
-      actor: 'luna-sms',
+      actor: 'larua-sms',
       capabilityUsed: 'communications_engine.sendSmsMessage',
       riskLevel: 'medium',
       reversible: false,
@@ -2605,7 +2894,7 @@ export async function sendSmsMessage(
         idempotencyKey: cleanIdempotencyKey,
         recoverable: true,
         attempts: 1,
-        providerStatusRaw: 'queued_in_android_outbox',
+        providerStatusRaw: hasActiveAndroidCompanion ? 'queued_in_android_outbox' : 'queued_device_offline',
         participant: recipient!,
         participantName: contact.name,
         sender: providerStatus.androidCompanion?.primaryPhoneNumber,
@@ -2633,7 +2922,7 @@ export async function sendSmsMessage(
 
     const receipt = recordActionReceipt({
       actionType: 'sms_send',
-      actor: 'luna-android-bridge',
+      actor: 'larua-android-bridge',
       capabilityUsed: 'communications_engine.sendSmsMessage (android_companion)',
       riskLevel: 'medium',
       reversible: false,
@@ -2646,8 +2935,14 @@ export async function sendSmsMessage(
 
     commsRecord.receiptId = receipt.id;
 
+    const store = loadCommunicationsStore(options.customBaseDir);
+    const savedIdx = store.messages.findIndex((m) => m.id === commsRecord.id);
+    if (savedIdx !== -1) {
+      store.messages[savedIdx].providerMessageId = outboxItem.id;
+      store.messages[savedIdx].receiptId = receipt.id;
+      store.messages[savedIdx].updatedAt = new Date().toISOString();
+    }
     if (cleanIdempotencyKey) {
-      const store = loadCommunicationsStore(options.customBaseDir);
       store.idempotencyRecords = store.idempotencyRecords || {};
       store.idempotencyRecords[`sms_send:${cleanIdempotencyKey}`] = {
         key: cleanIdempotencyKey,
@@ -2665,14 +2960,14 @@ export async function sendSmsMessage(
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
       };
-      saveCommunicationsStore(store, options.customBaseDir);
     }
+    saveCommunicationsStore(store, options.customBaseDir);
 
     try {
       appendHistoricalEntry(
         {
           eventType: 'COMMUNICATION_EVENT',
-          actor: 'luna-android-bridge',
+          actor: 'larua-android-bridge',
           details: `Queued SMS to ${recipient} via Android Phone Companion (${outboxItem.id})`,
           provenance: `ActionReceipt ${receipt.id}`
         },
@@ -3029,11 +3324,50 @@ export async function refreshSmsDeliveryStatus(
   const idx = store.messages.findIndex((m) => m.id === recordId || m.providerMessageId === recordId);
   if (idx === -1) return { success: false, error: 'SMS record not found' };
   const target = store.messages[idx];
+
+  if (target.provider === 'android_bridge' || target.executionPath === 'android_companion') {
+    const androidStore = loadAndroidStore(customBaseDir);
+    const outboxItem = androidStore.outbox.find(
+      (o) =>
+        o.commsRecordId === target.id ||
+        (target.providerMessageId && (o.id === target.providerMessageId || o.carrierMessageId === target.providerMessageId))
+    );
+    if (!outboxItem) {
+      return { success: true, record: target };
+    }
+    target.providerStatusRaw = outboxItem.status;
+    if (outboxItem.status === 'delivered') {
+      target.status = 'delivered';
+      target.deliveryState = 'delivered';
+      target.deliveryVerified = true;
+    } else if (outboxItem.status === 'sent') {
+      target.status = 'sent';
+      target.deliveryState = 'provider_accepted';
+      target.deliveryVerified = false;
+    } else if (outboxItem.status === 'queued' || outboxItem.status === 'in_flight') {
+      target.status = 'queued';
+      target.deliveryState = 'queued';
+      target.deliveryVerified = false;
+    } else if (outboxItem.status === 'failed') {
+      target.status = 'failed';
+      target.deliveryState = 'failed';
+      target.deliveryVerified = false;
+      target.error = outboxItem.error || target.error || 'Android SMS send failed';
+    }
+    if (outboxItem.carrierMessageId) {
+      target.providerMessageId = outboxItem.carrierMessageId;
+    }
+    target.updatedAt = new Date().toISOString();
+    store.messages[idx] = target;
+    saveCommunicationsStore(store, customBaseDir);
+    return { success: true, record: target };
+  }
+
   if (!target.providerMessageId) {
     return { success: false, error: 'Record has no provider message SID to query' };
   }
 
-  const providerStatus = getCommunicationProviderStatus();
+  const providerStatus = getCommunicationProviderStatus(customBaseDir);
   if (!providerStatus.sms.configured) {
     return { success: false, error: 'SMS provider is not configured on the server' };
   }
@@ -3109,6 +3443,8 @@ export function recordInboundSms(
     body: string;
     messageSid?: string;
     senderName?: string;
+    provider?: 'twilio_sms' | 'android_bridge';
+    executionPath?: CommunicationExecutionPath;
   },
   customBaseDir?: string
 ): {
@@ -3118,6 +3454,9 @@ export function recordInboundSms(
 } {
   const normFrom = normalizePhoneNumber(input.from) || input.from.trim();
   const normTo = input.to ? normalizePhoneNumber(input.to) || input.to.trim() : undefined;
+  const resolvedProvider = input.provider || 'twilio_sms';
+  const resolvedPath: CommunicationExecutionPath =
+    input.executionPath || (resolvedProvider === 'android_bridge' ? 'android_companion' : 'direct_twilio_api');
   const contact = upsertContact(
     { name: input.senderName, phone: normFrom, incrementInteraction: true },
     customBaseDir
@@ -3125,15 +3464,20 @@ export function recordInboundSms(
 
   const receipt = recordActionReceipt({
     actionType: 'sms_receive',
-    actor: 'larua-sms-webhook',
+    actor: resolvedProvider === 'android_bridge' ? 'larua-android-companion' : 'larua-sms-webhook',
     capabilityUsed: 'communications_engine.recordInboundSms',
     riskLevel: 'low',
     reversible: true,
-    rawInput: { from: normFrom, messageSid: input.messageSid, bodyLength: (input.body || '').length },
-    summary: `Received inbound SMS from ${contact.name} (${normFrom})`,
+    rawInput: { from: normFrom, messageSid: input.messageSid, bodyLength: (input.body || '').length, provider: resolvedProvider },
+    summary: `Received inbound SMS from ${contact.name} (${normFrom}) via ${resolvedProvider === 'android_bridge' ? 'Android Companion' : 'Twilio webhook'}`,
     outcome: 'executed',
     changedTarget: '.sovereign_state/communications.json',
-    provenance: input.messageSid ? `Twilio SID ${input.messageSid}` : 'Inbound SMS webhook'
+    provenance:
+      resolvedProvider === 'android_bridge'
+        ? `Android Sync ${input.messageSid || 'inbound'}`
+        : input.messageSid
+        ? `Twilio SID ${input.messageSid}`
+        : 'Inbound SMS webhook'
   });
 
   const record = appendCommunicationRecord(
@@ -3143,14 +3487,14 @@ export function recordInboundSms(
       status: 'received',
       deliveryState: 'delivered',
       deliveryVerified: true,
-      executionPath: 'direct_twilio_api',
+      executionPath: resolvedPath,
       participant: normFrom,
       participantName: contact.name,
       sender: normFrom,
       recipient: normTo,
       bodyPreview: sanitizeCredentialText(input.body || '').slice(0, 400),
       threadId: `sms:${normFrom}`,
-      provider: 'twilio_sms',
+      provider: resolvedProvider,
       providerMessageId: input.messageSid,
       receiptId: receipt.id
     },
@@ -3431,4 +3775,720 @@ export async function buildScopedCommunicationContext(input: {
     }
   };
 }
+
+export function listStagedProposals(
+  customBaseDir?: string,
+  includeResolved = false
+): OutboundApprovalProposal[] {
+  const store = loadCommunicationsStore(customBaseDir);
+  const list = Array.isArray(store.stagedProposals) ? store.stagedProposals : [];
+  return includeResolved ? list : list.filter((p) => p.status === 'pending_approval');
+}
+
+export async function stageProactiveOutboundProposal(
+  input: {
+    channel: CommunicationChannel;
+    action?: 'send' | 'reply' | 'draft';
+    to: string;
+    subject?: string;
+    body: string;
+    threadId?: string;
+    inReplyTo?: string;
+    sourceMessageId?: string;
+    sourceNoticeId?: string;
+    linkedPlanId?: string;
+    reasonSummary: string;
+    dedupeKey: string;
+    accessToken?: string;
+    customBaseDir?: string;
+  }
+): Promise<{ proposal: OutboundApprovalProposal; created: boolean }> {
+  const store = loadCommunicationsStore(input.customBaseDir);
+  const existing = (store.stagedProposals || []).find(
+    (p) => p.dedupeKey === input.dedupeKey && p.status !== 'cancelled'
+  );
+  if (existing) {
+    return { proposal: existing, created: false };
+  }
+
+  const preview = await buildScopedCommunicationContext({
+    channel: input.channel,
+    action: input.action || (input.threadId ? 'reply' : 'send'),
+    to: input.to,
+    subject: input.subject,
+    body: input.body,
+    threadId: input.threadId,
+    inReplyTo: input.inReplyTo,
+    accessToken: input.accessToken,
+    customBaseDir: input.customBaseDir
+  });
+
+  const proposal: OutboundApprovalProposal = {
+    id: `prop_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    channel: input.channel,
+    action: preview.action,
+    exactParams: preview.exactParams,
+    contextUsed: preview.contextUsed,
+    safety: preview.safety,
+    status: 'pending_approval',
+    sourceMessageId: input.sourceMessageId,
+    sourceNoticeId: input.sourceNoticeId,
+    linkedPlanId: input.linkedPlanId,
+    reasonSummary: sanitizeCredentialText(input.reasonSummary).slice(0, 220),
+    dedupeKey: input.dedupeKey,
+    createdAt: new Date().toISOString()
+  };
+
+  store.stagedProposals = [proposal, ...(store.stagedProposals || [])].slice(0, 60);
+  saveCommunicationsStore(store, input.customBaseDir);
+
+  recordActionReceipt({
+    actionType: input.channel === 'sms' ? 'sms_send' : 'email_send',
+    actor: 'larua-proactive-comms',
+    capabilityUsed: 'communications_engine.stageProactiveOutboundProposal',
+    riskLevel: 'low',
+    reversible: true,
+    rawInput: {
+      dedupeKey: input.dedupeKey,
+      channel: input.channel,
+      to: preview.exactParams.resolvedRecipient || input.to
+    },
+    summary: `Staged ${input.channel} draft for ${preview.exactParams.recipientName || preview.exactParams.resolvedRecipient || input.to} (${input.reasonSummary.slice(0, 70)})`,
+    outcome: 'proposed',
+    changedTarget: '.sovereign_state/communications.json',
+    provenance: input.linkedPlanId || input.sourceMessageId || input.dedupeKey
+  });
+
+  return { proposal, created: true };
+}
+
+export async function resolveStagedProposal(
+  proposalId: string,
+  options: {
+    action: 'approve_send' | 'save_draft' | 'dismiss';
+    to?: string;
+    subject?: string;
+    body?: string;
+    accessToken?: string;
+    authorizedByUser?: boolean;
+    customBaseDir?: string;
+  }
+): Promise<{
+  success: boolean;
+  proposal?: OutboundApprovalProposal;
+  dispatchResult?: any;
+  errorCode?: string;
+  error?: string;
+}> {
+  const store = loadCommunicationsStore(options.customBaseDir);
+  const idx = (store.stagedProposals || []).findIndex((p) => p.id === proposalId);
+  if (idx === -1) {
+    return { success: false, errorCode: 'NOT_FOUND', error: `Staged proposal not found: ${proposalId}` };
+  }
+
+  const target = { ...store.stagedProposals![idx], exactParams: { ...store.stagedProposals![idx].exactParams } };
+
+  if (options.action === 'dismiss') {
+    target.status = 'cancelled';
+    target.resultMessage = 'Dismissed by operator.';
+    store.stagedProposals![idx] = target;
+    saveCommunicationsStore(store, options.customBaseDir);
+    recordActionReceipt({
+      actionType: 'tool_exec',
+      actor: 'operator',
+      capabilityUsed: 'communications_engine.resolveStagedProposal (dismiss)',
+      riskLevel: 'low',
+      reversible: true,
+      rawInput: { proposalId },
+      summary: `Dismissed prepared ${target.channel} proposal (${target.id})`,
+      outcome: 'executed',
+      changedTarget: '.sovereign_state/communications.json',
+      provenance: proposalId
+    });
+    return { success: true, proposal: target };
+  }
+
+  const finalTo = typeof options.to === 'string' && options.to.trim() ? options.to.trim() : target.exactParams.resolvedRecipient || target.exactParams.to;
+  const finalSubject =
+    typeof options.subject === 'string' ? options.subject.trim() : target.exactParams.subject || '(No Subject)';
+  const finalBody = typeof options.body === 'string' && options.body.trim() ? options.body : target.exactParams.body;
+
+  // Re-validate safety if user edited anything or before dispatch
+  const checked = await buildScopedCommunicationContext({
+    channel: target.channel,
+    action: target.action,
+    to: finalTo,
+    subject: target.channel === 'email' ? finalSubject : undefined,
+    body: finalBody,
+    threadId: target.exactParams.threadId,
+    inReplyTo: target.exactParams.inReplyTo,
+    attachments: target.exactParams.attachments,
+    accessToken: options.accessToken,
+    customBaseDir: options.customBaseDir
+  });
+  target.exactParams = { ...checked.exactParams, ...(target.exactParams.attachmentPayloads ? { attachmentPayloads: target.exactParams.attachmentPayloads } : {}) };
+  target.safety = checked.safety;
+
+  if (!checked.ok) {
+    store.stagedProposals![idx] = target;
+    saveCommunicationsStore(store, options.customBaseDir);
+    return {
+      success: false,
+      proposal: target,
+      errorCode: 'SAFETY_CHECK_FAILED',
+      error: checked.safety.warnings[0] || 'Recipient or safety verification failed.'
+    };
+  }
+
+  const recipient = checked.exactParams.resolvedRecipient || finalTo;
+  let dispatchResult: any;
+
+  if (options.action === 'save_draft') {
+    if (target.channel !== 'email') {
+      return { success: false, proposal: target, errorCode: 'UNSUPPORTED', error: 'Draft saving is only supported for email proposals.' };
+    }
+    dispatchResult = await draftOrSendEmail({
+      mode: 'draft',
+      accessToken: options.accessToken || '',
+      to: recipient,
+      subject: finalSubject,
+      body: finalBody,
+      threadId: target.exactParams.threadId,
+      inReplyTo: target.exactParams.inReplyTo,
+      idempotencyKey: `draft_${target.id}`,
+      authorizedByUser: options.authorizedByUser ?? true,
+      customBaseDir: options.customBaseDir
+    });
+    if (dispatchResult.success) {
+      target.status = 'saved_draft';
+      target.providerMessageId = dispatchResult.providerMessageId;
+      target.receiptId = dispatchResult.receipt?.id;
+      target.resultMessage = `Saved Gmail draft (${dispatchResult.executionPath || 'direct_gmail_api'}).`;
+    } else {
+      target.resultMessage = dispatchResult.error || 'Failed to save draft.';
+    }
+  } else {
+    // approve_send
+    if (target.channel === 'email') {
+      dispatchResult = await draftOrSendEmail({
+        mode: 'send',
+        accessToken: options.accessToken || '',
+        to: recipient,
+        subject: finalSubject,
+        body: finalBody,
+        threadId: target.exactParams.threadId,
+        inReplyTo: target.exactParams.inReplyTo,
+        idempotencyKey: target.id,
+        authorizedByUser: options.authorizedByUser ?? true,
+        customBaseDir: options.customBaseDir
+      });
+    } else {
+      dispatchResult = await sendSmsMessage({
+        to: recipient,
+        body: finalBody,
+        idempotencyKey: target.id,
+        authorizedByUser: options.authorizedByUser ?? true,
+        customBaseDir: options.customBaseDir
+      });
+    }
+
+    if (dispatchResult.success) {
+      target.status = 'approved_sent';
+      target.providerMessageId = dispatchResult.providerMessageId;
+      target.receiptId = dispatchResult.receipt?.id;
+      target.resultMessage =
+        target.channel === 'email'
+          ? `Sent via ${dispatchResult.executionPath || 'direct_gmail_api'} (${dispatchResult.deliveryState || 'provider_accepted'}).`
+          : `SMS ${dispatchResult.deliveryState || dispatchResult.status || 'queued'} via ${dispatchResult.executionPath || 'android_companion'}.`;
+
+      if (target.linkedPlanId) {
+        try {
+          const { loadLogisticsPlans, coordinateLogisticsPlan } = await import('./logistics_planner.js');
+          const plan = loadLogisticsPlans(options.customBaseDir).find((p) => p.id === target.linkedPlanId);
+          if (plan) {
+            const coordItems = plan.items
+              .filter((i) => i.phase === 'coordination' && i.status !== 'completed')
+              .map((i) => i.id);
+            if (coordItems.length > 0) {
+              await coordinateLogisticsPlan(plan.id, { completeItemIds: coordItems, authorizedByUser: true }, options.customBaseDir);
+            }
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+    } else {
+      target.resultMessage = dispatchResult.error || 'Send failed.';
+    }
+  }
+
+  store.stagedProposals![idx] = target;
+  saveCommunicationsStore(store, options.customBaseDir);
+
+  return {
+    success: Boolean(dispatchResult?.success),
+    proposal: target,
+    dispatchResult,
+    errorCode: dispatchResult?.errorCode,
+    error: dispatchResult?.error
+  };
+}
+
+function isAutomatedInboundMessage(msg: CommunicationMessageRecord): boolean {
+  const sender = `${msg.participant || ''} ${msg.participantName || ''} ${msg.sender || ''}`.toLowerCase();
+  const text = `${msg.subject || ''} ${msg.bodyPreview || ''}`.toLowerCase();
+  if (
+    /noreply|no-reply|donotreply|do-not-reply|mailer-daemon|notifications?@|updates@|digest@|newsletter|billing@|support@|receipts?@/.test(
+      sender
+    )
+  ) {
+    return true;
+  }
+  if (
+    /unsubscribe|verification code|one-time password|\botp\b|do not reply|view in browser|security alert/.test(text)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeCommsParticipantKey(raw: string): string {
+  const s = (raw || '').trim().toLowerCase();
+  const angle = s.match(/<([^>]+)>/);
+  const cleaned = (angle ? angle[1] : s).trim();
+  const digits = cleaned.replace(/\D/g, '');
+  if (!cleaned.includes('@') && digits.length >= 7) {
+    return digits.slice(-10);
+  }
+  return cleaned;
+}
+
+export function extractInboundActionTiming(
+  text: string,
+  anchorMs: number,
+  timezone = 'UTC',
+  utcOffsetMinutes?: number,
+  nowMs = Date.now()
+): { dueAt: string; summary: string; isPastRelativeToNow: boolean } | null {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length < 10) return null;
+
+  const hasSchedulingVerb =
+    /\b(meet|meeting|call|appointment|vet|doctor|dentist|lunch|dinner|sync|confirm|reschedule|moved to|due|deadline|by|pickup|pick up|drop off|send|bring)\b/i.test(
+      clean
+    );
+  const hasExplicitRelativeDelta = /\bin\s+\d+\s+(?:minutes?|mins?|hours?|hrs?|days?|weeks?)\b/i.test(clean);
+  if (!hasSchedulingVerb && !hasExplicitRelativeDelta) return null;
+
+  // 1. Direct relative delta from message arrival ("in 2 hours", "in 30 minutes")
+  const deltaMatch = clean.match(/\bin\s+(\d+)\s+(minutes?|mins?|hours?|hrs?|days?|weeks?)\b/i);
+  if (deltaMatch) {
+    const qty = Math.max(1, parseInt(deltaMatch[1], 10));
+    const unit = deltaMatch[2].toLowerCase();
+    const mult = unit.startsWith('min')
+      ? 60_000
+      : unit.startsWith('h')
+      ? 3_600_000
+      : unit.startsWith('d')
+      ? 86_400_000
+      : 7 * 86_400_000;
+    const dueMs = anchorMs + qty * mult;
+    return {
+      dueAt: new Date(dueMs).toISOString(),
+      summary: clean.slice(0, 110),
+      isPastRelativeToNow: dueMs <= nowMs - 5 * 60_000
+    };
+  }
+
+  const anchorParts = getLocalDateParts(anchorMs, timezone, utcOffsetMinutes);
+  let targetDateParts: { year: number; month: number; day: number } | null = null;
+  let dayOffsetFromAnchor = 0;
+  let dateFound = false;
+
+  const explicitDate = parseExplicitCalendarDate(clean, anchorMs, timezone, utcOffsetMinutes);
+  if (explicitDate) {
+    targetDateParts = { year: explicitDate.year, month: explicitDate.month, day: explicitDate.day };
+    dateFound = true;
+  } else if (/\btomorrow\b/i.test(clean)) {
+    dayOffsetFromAnchor = 1;
+    dateFound = true;
+  } else if (/\btoday\b|\btonight\b|\bthis\s+(?:morning|afternoon|evening)\b/i.test(clean)) {
+    dayOffsetFromAnchor = 0;
+    dateFound = true;
+  } else {
+    const weekdayMatch = clean.match(
+      /\b(?:(next|this)\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i
+    );
+    if (weekdayMatch) {
+      const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+      const targetDay = days.indexOf(weekdayMatch[2].toLowerCase());
+      let delta = (targetDay - anchorParts.weekdayIndex + 7) % 7;
+      if (delta === 0) delta = 7;
+      dayOffsetFromAnchor = delta;
+      dateFound = true;
+    }
+  }
+
+  const timeMatch = clean.match(/\b(?:at|by|before|around)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i);
+  const inlineAmPmMatch = !timeMatch ? clean.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i) : null;
+  const effectiveTimeMatch = timeMatch || inlineAmPmMatch;
+  const noonMatch = /\bnoon\b/i.test(clean);
+  if (!dateFound && !effectiveTimeMatch && !noonMatch) {
+    return null;
+  }
+
+  let hours = 9;
+  let minutes = 0;
+  if (noonMatch) {
+    hours = 12;
+    minutes = 0;
+  } else if (effectiveTimeMatch) {
+    hours = parseInt(effectiveTimeMatch[1], 10);
+    minutes = effectiveTimeMatch[2] ? parseInt(effectiveTimeMatch[2], 10) : 0;
+    const meridiem = (effectiveTimeMatch[3] || '').toLowerCase();
+    if (meridiem === 'pm' && hours < 12) hours += 12;
+    if (meridiem === 'am' && hours === 12) hours = 0;
+    if (!meridiem && hours >= 1 && hours <= 7) hours += 12;
+  } else if (/\btonight\b|\bthis\s+evening\b/i.test(clean)) {
+    hours = 18;
+  } else if (/\bthis\s+afternoon\b/i.test(clean)) {
+    hours = 14;
+  }
+
+  let dueMs = targetDateParts
+    ? resolveLocalCalendarToUtcMs(
+        {
+          year: targetDateParts.year,
+          month: targetDateParts.month,
+          day: targetDateParts.day,
+          hour: hours,
+          minute: minutes,
+          second: 0
+        },
+        timezone,
+        utcOffsetMinutes
+      )
+    : resolveLocalDayOffsetToUtcMs(
+        anchorMs,
+        dayOffsetFromAnchor,
+        hours,
+        minutes,
+        timezone,
+        utcOffsetMinutes
+      );
+
+  // Only advance by +1 day relative to anchorMs when NO explicit date was given and the time already passed on anchor day
+  if (!dateFound && dueMs <= anchorMs + 5 * 60_000) {
+    dueMs = resolveLocalDayOffsetToUtcMs(anchorMs, 1, hours, minutes, timezone, utcOffsetMinutes);
+  }
+
+  return {
+    dueAt: new Date(dueMs).toISOString(),
+    summary: clean.slice(0, 110),
+    isPastRelativeToNow: dueMs <= nowMs - 5 * 60_000
+  };
+}
+
+/**
+ * Autonomously triages new inbound Email and SMS records:
+ * 1) Anchors extracted deadlines/appointments to message arrival timestamp & user timezone,
+ *    ignoring past/elapsed requests instead of scheduling bogus future reminders.
+ * 2) Correlates thread/participant outbound history so already-answered threads are not duplicated.
+ * 3) Gates unsolicited stale message reply drafts (>72h old unless tied to an active plan).
+ * Strictly never sends outbound messages automatically; all sends remain approval-gated.
+ */
+export async function runProactiveInboundTriage(
+  options: {
+    customBaseDir?: string;
+    timezone?: string;
+    utcOffsetMinutes?: number;
+    accessToken?: string;
+    maxMessages?: number;
+    nowMs?: number;
+    staleMessageMaxAgeHours?: number;
+  } = {}
+): Promise<{
+  triagedCount: number;
+  createdReminders: Array<{ id: string; title: string; dueAt: string }>;
+  createdCommitments: Array<{ id: string; title: string }>;
+  stagedProposals: OutboundApprovalProposal[];
+  actionsTaken: string[];
+}> {
+  const nowMs = options.nowMs ?? Date.now();
+  const effectiveProfile = getEffectiveUserTemporalProfile({
+    timezone: options.timezone,
+    utcOffsetMinutes: options.utcOffsetMinutes,
+    customBaseDir: options.customBaseDir
+  });
+  const effectiveTimezone = effectiveProfile.timezone;
+  const effectiveOffset = effectiveProfile.utcOffsetMinutes;
+  const staleCutoffMs = (options.staleMessageMaxAgeHours ?? 72) * 3_600_000;
+
+  const store = loadCommunicationsStore(options.customBaseDir);
+  const triagedSet = new Set(store.triagedMessageIds || []);
+  const maxMsgs = Math.max(1, Math.min(options.maxMessages ?? 12, 30));
+
+  const inboundCandidates = store.messages
+    .filter((m) => m.direction === 'inbound' && m.status === 'received' && !triagedSet.has(m.id))
+    .slice(0, maxMsgs);
+
+  if (inboundCandidates.length === 0) {
+    return {
+      triagedCount: 0,
+      createdReminders: [],
+      createdCommitments: [],
+      stagedProposals: [],
+      actionsTaken: []
+    };
+  }
+
+  const outboundMessages = store.messages.filter(
+    (m) => m.direction === 'outbound' && (m.status === 'sent' || m.status === 'delivered')
+  );
+
+  const { createReminder, listReminders } = await import('./reminders_engine.js');
+  const { loadLogisticsPlans } = await import('./logistics_planner.js');
+  const { createCommitment } = await import('./assistant_followup_engine.js');
+
+  const existingReminders = listReminders(options.customBaseDir);
+  const activePlans = loadLogisticsPlans(options.customBaseDir).filter(
+    (p) => p.status === 'active' || p.status === 'draft'
+  );
+
+  const createdReminders: Array<{ id: string; title: string; dueAt: string }> = [];
+  const createdCommitments: Array<{ id: string; title: string }> = [];
+  const stagedProposals: OutboundApprovalProposal[] = [];
+  const actionsTaken: string[] = [];
+
+  for (const msg of inboundCandidates) {
+    triagedSet.add(msg.id);
+    if (isAutomatedInboundMessage(msg)) {
+      continue;
+    }
+
+    const msgArrivalMs = Number.isFinite(Date.parse(msg.timestamp)) ? Date.parse(msg.timestamp) : nowMs;
+    const msgAgeMs = Math.max(0, nowMs - msgArrivalMs);
+    const senderKey = normalizeCommsParticipantKey(msg.participant);
+
+    // Check if an outbound reply has already been sent on this thread or to this participant AFTER msg arrived
+    const alreadyReplied = outboundMessages.some((out) => {
+      const outMs = Date.parse(out.timestamp);
+      if (!Number.isFinite(outMs) || outMs <= msgArrivalMs) return false;
+      if (msg.threadId && out.threadId && msg.threadId === out.threadId) return true;
+      return (
+        out.channel === msg.channel &&
+        senderKey.length > 0 &&
+        normalizeCommsParticipantKey(out.participant) === senderKey
+      );
+    });
+
+    const senderLabel = (msg.participantName || msg.participant || 'contact').trim();
+    const subject = (msg.subject || '').trim();
+    const preview = (msg.bodyPreview || '').trim();
+    const combinedText = `${subject ? `${subject}: ` : ''}${preview}`;
+    const lowerCombined = combinedText.toLowerCase();
+
+    // Match related active logistics plan if any
+    const relatedPlan = activePlans.find((p) => {
+      const partHit = p.participants.some(
+        (pt) =>
+          (pt.email && normalizeCommsParticipantKey(pt.email) === senderKey) ||
+          (pt.phone && normalizeCommsParticipantKey(pt.phone) === senderKey) ||
+          (senderLabel.length >= 3 && pt.name.toLowerCase().includes(senderLabel.toLowerCase()))
+      );
+      const titleHit = p.title.length >= 4 && lowerCombined.includes(p.title.toLowerCase().slice(0, 14));
+      return partHit || titleHit;
+    });
+
+    // 1. Extract concrete deadline/time request anchored to message arrival time + user timezone
+    const timing = extractInboundActionTiming(
+      combinedText,
+      msgArrivalMs,
+      effectiveTimezone,
+      effectiveOffset,
+      nowMs
+    );
+    let linkedRemId: string | undefined;
+    if (timing && !timing.isPastRelativeToNow && !alreadyReplied) {
+      const remTitle = `${senderLabel}: ${(subject || preview).slice(0, 72)}`.trim();
+      const duplicateRem = existingReminders.some(
+        (r) =>
+          r.status !== 'dismissed' &&
+          (r.title.toLowerCase().includes(senderLabel.toLowerCase()) ||
+            Math.abs(Date.parse(r.dueAt) - Date.parse(timing.dueAt)) < 15 * 60_000) &&
+          r.sourceText?.includes(msg.id)
+      );
+      if (!duplicateRem) {
+        try {
+          const remRes = createReminder({
+            title: remTitle,
+            dueAt: timing.dueAt,
+            timezone: effectiveTimezone,
+            sourceText: `Auto-triaged from ${msg.channel} (${msg.id}, received ${formatCompactAge(msgArrivalMs, nowMs)}): ${preview.slice(0, 120)}`,
+            customBaseDir: options.customBaseDir
+          });
+          linkedRemId = remRes.reminder.id;
+          existingReminders.push(remRes.reminder);
+          createdReminders.push({
+            id: remRes.reminder.id,
+            title: remRes.reminder.title,
+            dueAt: remRes.reminder.dueAt
+          });
+          actionsTaken.push(
+            `Scheduled reminder from ${msg.channel} (${senderLabel}, ${formatInTimezone(Date.parse(timing.dueAt), effectiveTimezone, effectiveOffset)}): "${remTitle}"`
+          );
+        } catch {
+          // non-fatal
+        }
+      }
+    } else if (timing && timing.isPastRelativeToNow) {
+      actionsTaken.push(
+        `Skipped scheduling elapsed timing from ${msg.channel} (${senderLabel}, received ${formatCompactAge(msgArrivalMs, nowMs)} — window already passed)`
+      );
+    }
+
+    // 2. Check if message asks a question or invites coordination/confirmation -> stage ready draft reply
+    // Skip if already replied OR if unsolicited message is stale (> 72h old) without active plan relevance
+    const isStaleWithoutActivePlan = msgAgeMs > staleCutoffMs && !relatedPlan;
+    const needsReply =
+      !alreadyReplied &&
+      !isStaleWithoutActivePlan &&
+      (combinedText.includes('?') ||
+        Boolean(timing && !timing.isPastRelativeToNow) ||
+        Boolean(relatedPlan) ||
+        /\b(confirm|let me know|reply|available|works for you|reschedule|update|status|send|could you|can you|please)\b/i.test(
+          lowerCombined
+        ));
+
+    if (needsReply && msg.participant && msg.participant !== 'unknown') {
+      const memories = !options.customBaseDir
+        ? searchMemories({
+            query: `${senderLabel} ${subject} ${preview}`.slice(0, 100),
+            status: 'active',
+            limit: 2
+          })
+        : [];
+      const planTargetLocal =
+        relatedPlan?.targetAt && Number.isFinite(Date.parse(relatedPlan.targetAt))
+          ? formatInTimezone(Date.parse(relatedPlan.targetAt), effectiveTimezone, effectiveOffset)
+          : '';
+      const planSnippet = relatedPlan
+        ? ` Looking at "${relatedPlan.title}" (${relatedPlan.readinessScore}% ready${planTargetLocal ? `, scheduled ${planTargetLocal}` : ''}),`
+        : '';
+      const memSnippet = memories[0]
+        ? ` Note on file: ${memories[0].item.content.slice(0, 100)}.`
+        : '';
+      const timingLocal =
+        timing && !timing.isPastRelativeToNow
+          ? formatInTimezone(Date.parse(timing.dueAt), effectiveTimezone, effectiveOffset)
+          : '';
+
+      const draftBody =
+        msg.channel === 'sms'
+          ? `Hi ${senderLabel.split(' ')[0]}, thanks for the text.${planSnippet ? ` Regarding ${relatedPlan!.title}:` : ''} ${
+              timingLocal ? `I noted this for ${timingLocal} — ` : ''
+            }sounds good, I'll follow up shortly.`
+          : [
+              `Hi ${senderLabel.split(' ')[0]},`,
+              '',
+              `Thanks for reaching out regarding "${subject || preview.slice(0, 48)}".${planSnippet}${
+                timingLocal ? ` I have noted the timing for ${timingLocal}.` : ''
+              }${memSnippet}`,
+              '',
+              'Best,',
+              'Will'
+            ].join('\n');
+
+      const replySubject =
+        msg.channel === 'email'
+          ? subject.toLowerCase().startsWith('re:')
+            ? subject
+            : `Re: ${subject || 'Follow-up'}`
+          : undefined;
+
+      const ageBadge = formatCompactAge(msgArrivalMs, nowMs);
+      const staged = await stageProactiveOutboundProposal({
+        channel: msg.channel === 'sms' ? 'sms' : 'email',
+        action: msg.channel === 'email' ? 'reply' : 'send',
+        to: msg.participant,
+        subject: replySubject,
+        body: draftBody,
+        threadId: msg.threadId,
+        sourceMessageId: msg.id,
+        linkedPlanId: relatedPlan?.id,
+        reasonSummary: relatedPlan
+          ? `Reply to ${senderLabel} (${ageBadge}, linked to "${relatedPlan.title}")`
+          : timingLocal
+          ? `Reply to ${senderLabel} (${ageBadge}) & confirm timing`
+          : `Prepared reply to ${senderLabel} (received ${ageBadge})`,
+        dedupeKey: `triage_reply:${msg.channel}:${msg.providerMessageId || msg.id}`,
+        accessToken: options.accessToken,
+        customBaseDir: options.customBaseDir
+      });
+      if (staged.created) {
+        stagedProposals.push(staged.proposal);
+        actionsTaken.push(`Prepared ${msg.channel.toUpperCase()} reply draft for ${senderLabel} (received ${ageBadge})`);
+      }
+
+      if (!relatedPlan) {
+        try {
+          const comRes = createCommitment(
+            {
+              title: `Respond to ${senderLabel}: ${(subject || preview).slice(0, 56)}`,
+              details: `Received ${ageBadge}: ${preview.slice(0, 180)}`,
+              source: 'proactive_followthrough',
+              checkStrategy: linkedRemId ? 'reminder_sync' : 'general_checkin',
+              linkedReminderId: linkedRemId,
+              nextCheckAt:
+                timing && !timing.isPastRelativeToNow
+                  ? timing.dueAt
+                  : new Date(nowMs + 20 * 60_000).toISOString()
+            },
+            options.customBaseDir
+          );
+          if (comRes.created) {
+            createdCommitments.push({ id: comRes.commitment.id, title: comRes.commitment.title });
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+    } else if (alreadyReplied) {
+      actionsTaken.push(`Recognized ${msg.channel} from ${senderLabel} already answered; skipped duplicate draft`);
+    }
+  }
+
+  // Persist triagedMessageIds cleanly (reload store in case stageProactiveOutboundProposal appended proposals)
+  const latestStore = loadCommunicationsStore(options.customBaseDir);
+  latestStore.triagedMessageIds = Array.from(triagedSet).slice(-400);
+  saveCommunicationsStore(latestStore, options.customBaseDir);
+
+  if (actionsTaken.length > 0) {
+    recordActionReceipt({
+      actionType: 'tool_exec',
+      actor: 'larua-inbound-triage',
+      capabilityUsed: 'communications_engine.runProactiveInboundTriage',
+      riskLevel: 'low',
+      reversible: true,
+      rawInput: {
+        triagedCount: inboundCandidates.length,
+        remindersCreated: createdReminders.length,
+        proposalsStaged: stagedProposals.length
+      },
+      summary: `Triaged ${inboundCandidates.length} inbound message(s): ${actionsTaken.slice(0, 3).join('; ')}`,
+      outcome: 'executed',
+      changedTarget: '.sovereign_state/communications.json',
+      provenance: 'Autonomous inbound communications triage'
+    });
+  }
+
+  return {
+    triagedCount: inboundCandidates.length,
+    createdReminders,
+    createdCommitments,
+    stagedProposals,
+    actionsTaken
+  };
+}
+
 

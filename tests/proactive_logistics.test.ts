@@ -46,12 +46,12 @@ describe('Proactive Planning & Logistics Engine', () => {
   after(() => {
     for (const rid of createdReminderIds) {
       try {
-        deleteReminder(rid);
+        deleteReminder(rid, tmpBaseDir);
       } catch {}
     }
     for (const tid of createdTaskIds) {
       try {
-        deleteBoundedTask(tid);
+        deleteBoundedTask(tid, tmpBaseDir);
       } catch {}
     }
     if (tmpBaseDir && fs.existsSync(tmpBaseDir)) {
@@ -254,7 +254,8 @@ describe('Proactive Planning & Logistics Engine', () => {
     const rem = createReminder({
       title: 'Team Standup Conflict Test',
       dueAt: new Date(Date.now() + 18 * 3_600_000).toISOString(),
-      timezone: 'UTC'
+      timezone: 'UTC',
+      customBaseDir: tmpBaseDir
     });
     createdReminderIds.push(rem.reminder.id);
 
@@ -289,15 +290,19 @@ describe('Proactive Planning & Logistics Engine', () => {
     // BoundedTask auto-plans logistics steps when objective requests planning/coordination
     const bt = createBoundedTask({
       objective: 'Plan and coordinate Tuesday product launch',
-      maxSteps: 5
+      maxSteps: 5,
+      customBaseDir: tmpBaseDir
     });
     createdTaskIds.push(bt.id);
     assert.ok(bt.steps.some((s) => s.toolName === 'larua_plan_logistics'));
-    const runOut = await runBoundedTaskUntilBoundary(bt.id, { authorizedByUser: true });
+    const runOut = await runBoundedTaskUntilBoundary(bt.id, {
+      authorizedByUser: true,
+      customBaseDir: tmpBaseDir
+    });
     assert.equal(runOut.task.status, 'completed');
     const createdByTask = runOut.task.steps.find((s) => s.toolName === 'larua_plan_logistics')?.output;
     if (createdByTask?.plan?.id) {
-      deleteLogisticsPlan(createdByTask.plan.id);
+      deleteLogisticsPlan(createdByTask.plan.id, tmpBaseDir);
     }
 
     // Tier 4 deterministic routing triggers real logistics tools

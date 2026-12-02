@@ -8,6 +8,8 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'events';
 import { GoogleGenAI } from '@google/genai';
 import {
+  RuntimeHeartbeatDeliveryRecord,
+  RuntimeHeartbeatStatusSnapshot,
   UnifiedExecutiveState,
   UnifiedCognitiveCycleRecord,
   UnifiedCognitiveStage,
@@ -20,6 +22,7 @@ import {
   conductIntrospectiveAudit
 } from './self_awareness_module.js';
 import {
+  arbitrateOpenContradictionsAutonomously,
   getContradictionKernelStatus
 } from './contradiction_kernel.js';
 import {
@@ -40,7 +43,8 @@ import {
   getLongTermMemory,
   addThought,
   getSelfState,
-  getStreamOfConsciousness
+  getStreamOfConsciousness,
+  selfHealCycle
 } from './sovereign_spine.js';
 import { verifyIdentityManifestChain } from './identity_manifest.js';
 import { verifyHistoricalJournalChain } from './open_memory_store.js';
@@ -50,18 +54,44 @@ import { runReminderMonitorTick } from './reminders_engine.js';
 import { listReasoningEngines } from './swappable_engine.js';
 import {
   distillExplorationFinding,
-  executeFollowThroughCycle
+  executeFollowThroughCycle,
+  publishAssistantNotice,
+  runSituationalObservationPass
 } from './assistant_followup_engine.js';
 import { runProactiveLogisticsScan } from './logistics_planner.js';
-import { loadBoundedTasks } from './bounded_tasks.js';
-import { loadLlmConnectionState } from './llm_connection_manager.js';
+import {
+  runProactiveInboundTriage,
+  syncGmailInboxBackground
+} from './communications_engine.js';
+import {
+  buildSituationalDecisionContext,
+  getEffectiveUserTemporalProfile
+} from './temporal_context.js';
+import {
+  loadBoundedTasks,
+  recoverStaleBoundedTaskLeases,
+  countActiveBoundedTaskLeases
+} from './bounded_tasks.js';
+import { loadLlmConnectionState, runConnectionHealthCheck } from './llm_connection_manager.js';
 import {
   runtimeBus,
   emitRuntimeEvent,
   claimNextRuntimeWorkItem,
-  finishRuntimeWorkItem
+  renewRuntimeWorkLease,
+  finishRuntimeWorkItem,
+  recoverStaleRuntimeWorkLeases,
+  countActiveRuntimeWorkLeases
 } from './assistant_runtime_bus.js';
 import { runConversationReviewCycle } from './conversation_review_engine.js';
+import {
+  claimScheduledExecutionWindow,
+  computeScheduleWindowBucket,
+  getRuntimeHeartbeatStatus,
+  isInProcessLoopActive,
+  recordHeartbeatDelivery,
+  recordScheduledExecutionOutcome,
+  setInProcessLoopActive
+} from './scheduled_idempotency.js';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const EXECUTIVE_FILENAME = 'executive_state.json';
@@ -84,6 +114,7 @@ let queueWakeTimer: NodeJS.Timeout | null = null;
 let queueWakeHandler: (() => void) | null = null;
 let isExecutingPulse = false;
 let isShuttingDown = false;
+let activeGoogleTokenProvider: (() => string | null) | null = null;
 const activeQueueWorkers = new Set<string>();
 
 function resolveExecutivePaths(customBaseDir?: string): { baseDir: string; filePath: string } {
@@ -342,6 +373,9 @@ export async function processRuntimeWorkQueueOnce(
       processed++;
 
       try {
+        if (item.leaseToken) {
+          renewRuntimeWorkLease(item.id, item.leaseToken, undefined, options.customBaseDir);
+        }
         if (item.kind === 'conversation_review') {
           const rev = await runConversationReviewCycle({
             customBaseDir: options.customBaseDir,
@@ -403,13 +437,28 @@ export async function processRuntimeWorkQueueOnce(
   return { processed, succeeded, failed, ranConversationReview };
 }
 
+export function getConsolidatedHeartbeatStatus(customBaseDir?: string): RuntimeHeartbeatStatusSnapshot {
+  const nowMs = Date.now();
+  return getRuntimeHeartbeatStatus({
+    inProcessLoopActive: customBaseDir ? false : isInProcessLoopActive(),
+    activeQueueLeasesCount: countActiveRuntimeWorkLeases(nowMs, customBaseDir),
+    activeTaskLeasesCount: countActiveBoundedTaskLeases(nowMs, customBaseDir),
+    customBaseDir
+  });
+}
+
 /**
  * Executes a unified background pulse: coordinates all 6 subsystems + event queue + async review
  */
 export async function executeAutonomousBackgroundPulse(
   trigger: 'autonomous_background_pulse' | 'manual_directive' = 'autonomous_background_pulse',
   aiClient?: GoogleGenAI | null,
-  options: { customBaseDir?: string } = {}
+  options: {
+    customBaseDir?: string;
+    nowMs?: number;
+    skipLeaseRecovery?: boolean;
+    googleAccessToken?: string | null;
+  } = {}
 ): Promise<UnifiedCognitiveCycleRecord> {
   if (isShuttingDown) {
     const data = loadPersistedExecutiveData(options.customBaseDir);
@@ -424,6 +473,8 @@ export async function executeAutonomousBackgroundPulse(
   if (!options.customBaseDir) {
     isExecutingPulse = true;
   }
+
+  const nowMs = options.nowMs ?? Date.now();
 
   const startTime = Date.now();
   const stages: UnifiedCognitiveStage[] = [];
@@ -462,16 +513,30 @@ export async function executeAutonomousBackgroundPulse(
     actionsTaken.push(`Sampled internal compute dynamics (Heap ${heapMB}MB, ${lagMs}ms lag)`);
 
     // -------------------------------------------------------------
-    // STAGE 2: DIALECTICAL TENSION & ARBITRATION AUDIT
+    // STAGE 2: AUTONOMOUS DIALECTICAL ARBITRATION
     // -------------------------------------------------------------
     const s2Start = Date.now();
-    const contradictionStatus = getContradictionKernelStatus();
+    let arbitrationResolved = 0;
+    if (data.isAutonomousRunning) {
+      const arb = arbitrateOpenContradictionsAutonomously({
+        customBaseDir: options.customBaseDir,
+        maxToResolve: 5
+      });
+      arbitrationResolved = arb.resolvedCount;
+      if (arb.actionsTaken.length > 0) {
+        actionsTaken.push(...arb.actionsTaken);
+      }
+    }
+
+    const contradictionStatus = getContradictionKernelStatus(options.customBaseDir);
     const activeBranches = contradictionStatus.metrics.activeBranchesCount;
     let protocolApplied = 'CONTEXTUALIZE';
 
-    if (activeBranches > 0) {
+    if (arbitrationResolved > 0) {
+      protocolApplied = 'CONTEXTUALIZE';
+    } else if (activeBranches > 0) {
       protocolApplied = 'BRANCH';
-      actionsTaken.push(`Arbitrated ${activeBranches} active dialectical branches adhering to Anti-Consensus mandate`);
+      actionsTaken.push(`Verified ${activeBranches} persistent dialectical reference branch(es)`);
     } else {
       actionsTaken.push('Verified memory ledger coherence; zero unhandled dialectical collisions');
     }
@@ -482,8 +547,8 @@ export async function executeAutonomousBackgroundPulse(
       subsystem: 'Contradiction Kernel',
       status: 'completed',
       latencyMs: Date.now() - s2Start,
-      details: `Strict Anti-Consensus Active • ${contradictionStatus.metrics.totalConflictsDetected} historical conflicts • Applied: ${protocolApplied}`,
-      data: { protocol: protocolApplied, activeBranches }
+      details: `Strict Anti-Consensus Active • ${arbitrationResolved} resolved this cycle • ${activeBranches} open branch(es) • Applied: ${protocolApplied}`,
+      data: { protocol: protocolApplied, activeBranches, arbitrationResolved }
     });
 
     // -------------------------------------------------------------
@@ -548,13 +613,27 @@ export async function executeAutonomousBackgroundPulse(
     });
 
     // -------------------------------------------------------------
-    // STAGE 4: ENGINE READINESS & BOUNDED WORK TELEMETRY
+    // STAGE 4: ENGINE READINESS & AUTONOMOUS RECOVERY CHECK
     // -------------------------------------------------------------
     const s4Start = Date.now();
-    const llmState = loadLlmConnectionState(options.customBaseDir);
-    const activeHealthRec =
+    let llmState = loadLlmConnectionState(options.customBaseDir);
+    let activeHealthRec =
       llmState.health?.[llmState.activeCandidateId] || llmState.health?.[llmState.activeEngineId];
-    const activeHealthStatus = activeHealthRec?.status || 'connected';
+    let activeHealthStatus = activeHealthRec?.status || 'connected';
+
+    // If active engine is degraded/disconnected, attempt an immediate internal health probe rather than waiting passively
+    if ((activeHealthStatus === 'disconnected' || activeHealthStatus === 'degraded') && !options.customBaseDir && aiClient) {
+      try {
+        await runConnectionHealthCheck({ geminiClient: aiClient });
+        llmState = loadLlmConnectionState(options.customBaseDir);
+        activeHealthRec =
+          llmState.health?.[llmState.activeCandidateId] || llmState.health?.[llmState.activeEngineId];
+        activeHealthStatus = activeHealthRec?.status || activeHealthStatus;
+      } catch {
+        // handled via degraded telemetry below
+      }
+    }
+
     const availableEngines = listReasoningEngines().filter((e) => e.available);
     const boundedTasksSnapshot = loadBoundedTasks(options.customBaseDir);
     const activeTaskCount = boundedTasksSnapshot.filter(
@@ -582,10 +661,45 @@ export async function executeAutonomousBackgroundPulse(
     );
 
     // -------------------------------------------------------------
-    // STAGE 5: EVENT QUEUE DRAIN, ASYNC REVIEW & FOLLOW-THROUGH
+    // STAGE 5: TEMPORAL ORIENTATION, LEASE RECOVERY, QUEUE DRAIN & FOLLOW-THROUGH
     // -------------------------------------------------------------
     const s5Start = Date.now();
     let executedTaskCount = 0;
+
+    const effectiveTemporal = getEffectiveUserTemporalProfile({ customBaseDir: options.customBaseDir });
+    const situationalContext = buildSituationalDecisionContext({
+      nowMs,
+      timezone: effectiveTemporal.timezone,
+      utcOffsetMinutes: effectiveTemporal.utcOffsetMinutes,
+      customBaseDir: options.customBaseDir
+    });
+    if (
+      situationalContext.overdueItems.length > 0 ||
+      situationalContext.unansweredInbound.length > 0 ||
+      situationalContext.imminentItems.length > 0
+    ) {
+      actionsTaken.push(
+        `Situational orientation (${effectiveTemporal.timezone}, ${situationalContext.dayPhase.replace('_', ' ')}): ${situationalContext.situationalSummary}`
+      );
+    }
+
+    if (!options.skipLeaseRecovery) {
+      const qRec = recoverStaleRuntimeWorkLeases(nowMs, options.customBaseDir);
+      const tRec = recoverStaleBoundedTaskLeases(nowMs, options.customBaseDir);
+      if (qRec.recoveredCount > 0 || tRec.recoveredCount > 0) {
+        actionsTaken.push(
+          `Reclaimed ${qRec.recoveredCount} queue lease(s) and ${tRec.recoveredCount} task lease(s)`
+        );
+      }
+    }
+
+    if (!options.customBaseDir) {
+      try {
+        selfHealCycle();
+      } catch (healErr) {
+        console.warn('[AutonomousExecutive] Self-heal cycle warning:', healErr);
+      }
+    }
 
     const queueRes = await processRuntimeWorkQueueOnce({
       customBaseDir: options.customBaseDir,
@@ -644,6 +758,9 @@ export async function executeAutonomousBackgroundPulse(
     let followThroughSummary = '';
     try {
       const ft = await executeFollowThroughCycle({
+        nowMs,
+        timezone: effectiveTemporal.timezone,
+        utcOffsetMinutes: effectiveTemporal.utcOffsetMinutes,
         isAutonomousRunning: data.isAutonomousRunning,
         allowWebExplore: data.isAutonomousRunning && !options.customBaseDir,
         customBaseDir: options.customBaseDir
@@ -668,19 +785,154 @@ export async function executeAutonomousBackgroundPulse(
     }
 
     if (!options.customBaseDir && data.isAutonomousRunning) {
+      const logWindow = claimScheduledExecutionWindow({
+        jobKind: 'proactive_logistics_scan',
+        windowMs: 60_000,
+        nowMs,
+        customBaseDir: options.customBaseDir
+      });
+      if (logWindow.allowed) {
+        try {
+          const logScan = await runProactiveLogisticsScan({
+            nowMs,
+            timezone: effectiveTemporal.timezone,
+            utcOffsetMinutes: effectiveTemporal.utcOffsetMinutes,
+            autoProvisionMissingPrep: true
+          });
+          recordScheduledExecutionOutcome({
+            jobKind: 'proactive_logistics_scan',
+            windowBucket: logWindow.windowBucket,
+            status: 'completed',
+            summary: `Conflicts=${logScan.brief.conflictsCount}, autoActions=${logScan.autoActionsTaken.length}`,
+            customBaseDir: options.customBaseDir
+          });
+          if (logScan.autoActionsTaken.length > 0) {
+            executedTaskCount += logScan.autoActionsTaken.length;
+            actionsTaken.push(...logScan.autoActionsTaken);
+          }
+          if (logScan.brief.conflictsCount > 0) {
+            actionsTaken.push(
+              `Logistics monitor flagged ${logScan.brief.conflictsCount} schedule/readiness conflict(s)`
+            );
+          }
+          if (logScan.newlyProvisionedReminders.length > 0 || logScan.brief.conflictsCount > 0) {
+            const postLogObs = runSituationalObservationPass({
+              nowMs,
+              timezone: effectiveTemporal.timezone,
+              utcOffsetMinutes: effectiveTemporal.utcOffsetMinutes,
+              customBaseDir: options.customBaseDir
+            });
+            if (postLogObs.newlyCreatedNotices.length > 0) {
+              executiveEvents.emit('assistant_notice', postLogObs.newlyCreatedNotices);
+            }
+          }
+        } catch (logErr) {
+          console.warn('[AutonomousExecutive] Proactive logistics scan warning:', logErr);
+        }
+      }
+    }
+
+    const resolvedGoogleToken =
+      options.googleAccessToken !== undefined
+        ? options.googleAccessToken
+        : !options.customBaseDir && activeGoogleTokenProvider
+        ? activeGoogleTokenProvider()
+        : null;
+
+    if (
+      data.isAutonomousRunning &&
+      (!options.customBaseDir || Boolean(resolvedGoogleToken && resolvedGoogleToken.trim()))
+    ) {
+      const gmailWindow = claimScheduledExecutionWindow({
+        jobKind: 'gmail_inbox_sync',
+        windowMs: 60_000,
+        nowMs,
+        customBaseDir: options.customBaseDir
+      });
+      if (gmailWindow.allowed) {
+        try {
+          const syncRes = await syncGmailInboxBackground({
+            accessToken: resolvedGoogleToken,
+            maxResults: 8,
+            customBaseDir: options.customBaseDir
+          });
+          recordScheduledExecutionOutcome({
+            jobKind: 'gmail_inbox_sync',
+            windowBucket: gmailWindow.windowBucket,
+            status: syncRes.skipped ? 'skipped_duplicate' : 'completed',
+            summary: syncRes.skipped
+              ? 'Skipped Gmail sync (no active OAuth/GAS credentials)'
+              : syncRes.success
+              ? `Synced ${syncRes.syncedCount} new email(s) (${syncRes.unreadCount} unread) via ${syncRes.executionPath}`
+              : `Gmail sync failed: ${syncRes.error || syncRes.errorCode || 'error'}`,
+            customBaseDir: options.customBaseDir
+          });
+          if (syncRes.success && syncRes.syncedCount > 0) {
+            executedTaskCount += 1;
+            const latest = syncRes.newEmails[0];
+            actionsTaken.push(
+              `Synced ${syncRes.syncedCount} new Gmail message(s) (${syncRes.unreadCount} unread in inbox)`
+            );
+            const noticeRes = publishAssistantNotice(
+              {
+                dedupeKey: `email_in:${latest.id}`,
+                category: 'email_received',
+                severity: latest.unread ? 'attention' : 'info',
+                title:
+                  syncRes.syncedCount > 1
+                    ? `${syncRes.syncedCount} new emails (latest: ${latest.subject.slice(0, 48)})`
+                    : `Email from ${latest.from.split('<')[0].trim() || latest.from}: ${latest.subject.slice(0, 56)}`,
+                summary: latest.snippet || latest.subject,
+                sourceModule: 'communications_engine',
+                linkedEntityId: latest.recordId
+              },
+              options.customBaseDir
+            );
+            if (noticeRes.isNew && !options.customBaseDir) {
+              executiveEvents.emit('assistant_notice', [noticeRes.notice]);
+            }
+          }
+        } catch (gmailSyncErr: any) {
+          console.warn('[AutonomousExecutive] Background Gmail sync warning:', gmailSyncErr?.message || gmailSyncErr);
+        }
+      }
+    }
+
+    if (data.isAutonomousRunning && !options.customBaseDir) {
       try {
-        const logScan = await runProactiveLogisticsScan({ autoProvisionMissingPrep: true });
-        if (logScan.autoActionsTaken.length > 0) {
-          executedTaskCount += logScan.autoActionsTaken.length;
-          actionsTaken.push(...logScan.autoActionsTaken);
-        }
-        if (logScan.brief.conflictsCount > 0) {
+        const triageRes = await runProactiveInboundTriage({
+          nowMs,
+          timezone: effectiveTemporal.timezone,
+          utcOffsetMinutes: effectiveTemporal.utcOffsetMinutes,
+          customBaseDir: options.customBaseDir,
+          accessToken: resolvedGoogleToken || undefined
+        });
+        if (triageRes.createdReminders.length > 0 || triageRes.stagedProposals.length > 0) {
+          executedTaskCount += triageRes.createdReminders.length + triageRes.stagedProposals.length;
           actionsTaken.push(
-            `Logistics monitor flagged ${logScan.brief.conflictsCount} schedule/readiness conflict(s)`
+            `Triaged ${triageRes.triagedCount} inbound message(s): +${triageRes.createdReminders.length} reminder(s), +${triageRes.stagedProposals.length} reply draft(s)`
           );
+          if (triageRes.stagedProposals.length > 0) {
+            const firstDraft = triageRes.stagedProposals[0];
+            const draftNotice = publishAssistantNotice(
+              {
+                dedupeKey: `staged_prop:${firstDraft.id}`,
+                category: 'followup_due',
+                severity: 'attention',
+                title: `Reply draft ready: ${firstDraft.reasonSummary || firstDraft.exactParams.to}`,
+                summary: firstDraft.exactParams.body.slice(0, 140),
+                sourceModule: 'communications_engine',
+                linkedEntityId: firstDraft.id
+              },
+              options.customBaseDir
+            );
+            if (draftNotice.isNew) {
+              executiveEvents.emit('assistant_notice', [draftNotice.notice]);
+            }
+          }
         }
-      } catch (logErr) {
-        console.warn('[AutonomousExecutive] Proactive logistics scan warning:', logErr);
+      } catch (triageErr: any) {
+        console.warn('[AutonomousExecutive] Inbound triage warning:', triageErr?.message || triageErr);
       }
     }
 
@@ -697,7 +949,15 @@ export async function executeAutonomousBackgroundPulse(
       details: executedTaskCount > 0
         ? `Executed ${executedTaskCount} autonomous proactive/bounded step(s)${followThroughSummary ? ` (${followThroughSummary})` : ''}`
         : followThroughSummary || `Anticipation & follow-through active (${allTasks.filter(t => t.status === 'completed').length} completed total)`,
-      data: { executedCount: executedTaskCount, queueProcessed: queueRes.processed, queueFailed: queueRes.failed }
+      data: {
+        executedCount: executedTaskCount,
+        queueProcessed: queueRes.processed,
+        queueFailed: queueRes.failed,
+        timezone: effectiveTemporal.timezone,
+        dayPhase: situationalContext.dayPhase,
+        unansweredInboundCount: situationalContext.unansweredInbound.length,
+        overdueCount: situationalContext.overdueItems.length
+      }
     });
 
     // -------------------------------------------------------------
@@ -716,7 +976,7 @@ export async function executeAutonomousBackgroundPulse(
     }
 
     try {
-      const remTick = runReminderMonitorTick(Date.now(), options.customBaseDir);
+      const remTick = runReminderMonitorTick(nowMs, options.customBaseDir);
       if (remTick.newlyTriggered.length > 0) {
         if (!options.customBaseDir) {
           executiveEvents.emit('reminders_triggered', remTick.newlyTriggered);
@@ -724,6 +984,21 @@ export async function executeAutonomousBackgroundPulse(
         actionsTaken.push(`Triggered ${remTick.newlyTriggered.length} due reminder(s)`);
       }
     } catch {}
+
+    if (!options.customBaseDir && cycleNumber % 2 === 0 && aiClient) {
+      try {
+        const hc = await runConnectionHealthCheck({ geminiClient: aiClient });
+        if (hc.newlyDisconnected.length > 0) {
+          executiveEvents.emit('engine_disconnection', hc.newlyDisconnected);
+          const obs = runSituationalObservationPass({ customBaseDir: options.customBaseDir });
+          if (obs.newlyCreatedNotices.length > 0) {
+            executiveEvents.emit('assistant_notice', obs.newlyCreatedNotices);
+          }
+        }
+      } catch (hcErr: any) {
+        console.warn('[AutonomousExecutive] Health check notice:', hcErr?.message || hcErr);
+      }
+    }
 
     const manifestValid = verifyIdentityManifestChain().valid;
     const journalValid = verifyHistoricalJournalChain().valid;
@@ -831,14 +1106,153 @@ export async function executeAutonomousBackgroundPulse(
   }
 }
 
+export interface UnifiedHeartbeatCycleInput {
+  source: 'in_process' | 'external_http' | 'manual_ui';
+  verified?: boolean;
+  aiClient?: GoogleGenAI | null;
+  googleAccessToken?: string | null;
+  customBaseDir?: string;
+  expectedIntervalMs?: number;
+  allowDuplicateWindow?: boolean;
+  nowMs?: number;
+}
+
+export interface UnifiedHeartbeatCycleResult {
+  skippedDuplicate: boolean;
+  windowBucket: string;
+  staleLeasesRecovered: number;
+  workClaimedCount: number;
+  cycle?: UnifiedCognitiveCycleRecord;
+  delivery: RuntimeHeartbeatDeliveryRecord;
+  status: RuntimeHeartbeatStatusSnapshot;
+}
+
+/**
+ * Single authoritative entry point for both the in-process loop and authenticated HTTP heartbeat ticks.
+ * Enforces periodic stale-lease recovery, scheduled window idempotency, and verified delivery logging.
+ */
+export async function runUnifiedHeartbeatCycle(
+  input: UnifiedHeartbeatCycleInput
+): Promise<UnifiedHeartbeatCycleResult> {
+  const startMs = Date.now();
+  const nowMs = input.nowMs ?? startMs;
+  const expectedIntervalMs = Math.max(5_000, input.expectedIntervalMs ?? 20_000);
+
+  // 1. Always run periodic stale-lease recovery independent of user requests or window skips
+  const qRec = recoverStaleRuntimeWorkLeases(nowMs, input.customBaseDir);
+  const tRec = recoverStaleBoundedTaskLeases(nowMs, input.customBaseDir);
+  const staleLeasesRecovered = qRec.recoveredCount + tRec.recoveredCount;
+
+  // 2. Enforce idempotent scheduled window locking (unless explicitly bypassed for manual UI tick)
+  const windowBucket = computeScheduleWindowBucket(expectedIntervalMs, nowMs);
+  if (!input.allowDuplicateWindow && input.source !== 'manual_ui') {
+    const claim = claimScheduledExecutionWindow({
+      jobKind: 'executive_pulse',
+      windowMs: expectedIntervalMs,
+      nowMs,
+      customBaseDir: input.customBaseDir
+    });
+    if (!claim.allowed) {
+      recordScheduledExecutionOutcome({
+        jobKind: 'executive_pulse',
+        windowBucket: claim.windowBucket,
+        status: 'skipped_duplicate',
+        summary: `Skipped overlapping ${input.source} pulse within active window.`,
+        customBaseDir: input.customBaseDir
+      });
+      const delivery = recordHeartbeatDelivery({
+        source: input.source,
+        verified: input.verified ?? true,
+        durationMs: Date.now() - startMs,
+        staleLeasesRecovered,
+        workClaimedCount: 0,
+        skippedDuplicate: true,
+        windowBucket: claim.windowBucket,
+        expectedIntervalMs,
+        nowMs,
+        note: 'Window already executed; skipped duplicate cycle cleanly.',
+        customBaseDir: input.customBaseDir
+      });
+      const status = getConsolidatedHeartbeatStatus(input.customBaseDir);
+      if (!input.customBaseDir) {
+        executiveEvents.emit('heartbeat_recorded', { delivery, status });
+      }
+      return {
+        skippedDuplicate: true,
+        windowBucket: claim.windowBucket,
+        staleLeasesRecovered,
+        workClaimedCount: 0,
+        delivery,
+        status
+      };
+    }
+  }
+
+  // 3. Execute full consolidated pulse
+  const trigger = input.source === 'manual_ui' ? 'manual_directive' : 'autonomous_background_pulse';
+  const cycle = await executeAutonomousBackgroundPulse(trigger, input.aiClient, {
+    customBaseDir: input.customBaseDir,
+    nowMs,
+    skipLeaseRecovery: true,
+    googleAccessToken: input.googleAccessToken
+  });
+
+  const workClaimedCount = cycle.proactiveTasksCount || 0;
+
+  recordScheduledExecutionOutcome({
+    jobKind: 'executive_pulse',
+    windowBucket,
+    status: 'completed',
+    summary: `Pulse #${cycle.cycleNumber} (${input.source}) completed with ${workClaimedCount} work item(s).`,
+    customBaseDir: input.customBaseDir
+  });
+
+  const delivery = recordHeartbeatDelivery({
+    source: input.source,
+    verified: input.verified ?? true,
+    durationMs: Date.now() - startMs,
+    staleLeasesRecovered,
+    workClaimedCount,
+    skippedDuplicate: false,
+    windowBucket,
+    expectedIntervalMs,
+    nowMs,
+    note: `Cycle #${cycle.cycleNumber} completed`,
+    customBaseDir: input.customBaseDir
+  });
+
+  const status = getConsolidatedHeartbeatStatus(input.customBaseDir);
+  if (!input.customBaseDir) {
+    executiveEvents.emit('heartbeat_recorded', { delivery, status });
+  }
+
+  return {
+    skippedDuplicate: false,
+    windowBucket,
+    staleLeasesRecovered,
+    workClaimedCount,
+    cycle,
+    delivery,
+    status
+  };
+}
+
 /**
  * Boots the continuous 24/7 autonomic background heart-beat + event-driven queue wake
  */
-export function startAutonomousExecutiveLoop(intervalMs = 20000): void {
+export function startAutonomousExecutiveLoop(
+  intervalMs = 20000,
+  options?: {
+    getAiClient?: () => GoogleGenAI | null;
+    getGoogleAccessToken?: () => string | null;
+  }
+): void {
   isShuttingDown = false;
+  activeGoogleTokenProvider = options?.getGoogleAccessToken ?? null;
   if (backgroundPulseTimer) {
     clearInterval(backgroundPulseTimer);
   }
+  setInProcessLoopActive(true);
 
   // Event-driven wake for queued background work (conversation review, task resume, reminder sync)
   if (!queueWakeHandler) {
@@ -851,7 +1265,9 @@ export function startAutonomousExecutiveLoop(intervalMs = 20000): void {
       queueWakeTimer = setTimeout(() => {
         queueWakeTimer = null;
         if (!isShuttingDown) {
-          processRuntimeWorkQueueOnce().catch((err) => {
+          processRuntimeWorkQueueOnce({
+            geminiClient: options?.getAiClient?.() ?? null
+          }).catch((err) => {
             console.warn('[AutonomousExecutive] Event-driven queue notice:', err?.message || err);
           });
         }
@@ -863,22 +1279,38 @@ export function startAutonomousExecutiveLoop(intervalMs = 20000): void {
     runtimeBus.on('queue_wake', queueWakeHandler);
   }
 
-  // Run immediate first pulse
-  executeAutonomousBackgroundPulse('autonomous_background_pulse').catch(err => {
+  // Run immediate first pulse via unified heartbeat runner
+  runUnifiedHeartbeatCycle({
+    source: 'in_process',
+    verified: true,
+    expectedIntervalMs: intervalMs,
+    aiClient: options?.getAiClient?.() ?? null,
+    googleAccessToken: options?.getGoogleAccessToken?.() ?? null
+  }).catch((err) => {
     console.warn('[AutonomousExecutive] Initial pulse notice:', err?.message || err);
   });
 
   // Schedule continuous lightweight heartbeat checks
   backgroundPulseTimer = setInterval(() => {
-    executeAutonomousBackgroundPulse('autonomous_background_pulse').catch(err => {
+    runUnifiedHeartbeatCycle({
+      source: 'in_process',
+      verified: true,
+      expectedIntervalMs: intervalMs,
+      aiClient: options?.getAiClient?.() ?? null,
+      googleAccessToken: options?.getGoogleAccessToken?.() ?? null
+    }).catch((err) => {
       console.warn('[AutonomousExecutive] Periodic pulse notice:', err?.message || err);
     });
   }, intervalMs);
+  if (typeof backgroundPulseTimer.unref === 'function') {
+    backgroundPulseTimer.unref();
+  }
 
   console.log(`[AutonomousExecutive] Unified Autonomous Executive Engine activated (Interval: ${intervalMs / 1000}s, Event-driven wake: active)`);
 }
 
 export function stopAutonomousExecutiveLoop(): void {
+  setInProcessLoopActive(false);
   if (backgroundPulseTimer) {
     clearInterval(backgroundPulseTimer);
     backgroundPulseTimer = null;

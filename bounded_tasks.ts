@@ -1,13 +1,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { ActionReceipt, BoundedTask, BoundedTaskStep } from './src/types.js';
+import type {
+  ActionReceipt,
+  BoundedTask,
+  BoundedTaskStep,
+  TaskLedgerNextAction
+} from './src/types.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { dispatchCompanionChatTool } from './larua_control_bridge.js';
 import { autonomousSearch } from './autonomous_web_engine.js';
 import { updateWorkingMemory } from './persistent_knowledge_base.js';
 import { recordEmpiricalLearningOutcome } from './self_awareness_module.js';
 import { emitRuntimeEvent, enqueueRuntimeWork } from './assistant_runtime_bus.js';
+import { classifyToolTier, evaluateToolExecutionPolicy } from './permission_policy_evaluator.js';
+
+const DEFAULT_TASK_LEASE_MS = 120_000;
+const DEFAULT_MAX_RETRIES_PER_STEP = 3;
+const DEFAULT_MAX_STEP_RUNTIME_MS = 60_000;
 
 const STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 
@@ -36,6 +46,79 @@ function safeWriteJsonSync(filePath: string, data: unknown, customBaseDir?: stri
 // In-process atomic claim lock to prevent duplicate concurrent execution of the same task step
 const activeStepClaims = new Set<string>();
 
+export function computeNextEligibleAction(task: BoundedTask): TaskLedgerNextAction {
+  if (task.status === 'completed' || task.status === 'stopped' || task.status === 'failed') {
+    return { kind: 'none', blockingReason: task.stopReason };
+  }
+  const openQuestion = (task.unresolvedQuestions || []).find((q) => !q.resolvedAt);
+  if (openQuestion && task.status === 'blocked') {
+    return {
+      kind: 'await_answer',
+      stepId: openQuestion.stepId,
+      blockingReason: openQuestion.question
+    };
+  }
+  const nextStep = task.steps.find(
+    (s) => s.status === 'pending' || s.status === 'ready' || s.status === 'awaiting_approval' || s.status === 'blocked'
+  );
+  if (!nextStep) {
+    return { kind: 'none', blockingReason: 'No remaining runnable steps' };
+  }
+  if (nextStep.status === 'awaiting_approval' || task.status === 'awaiting_approval') {
+    return {
+      kind: 'await_approval',
+      stepId: nextStep.id,
+      toolName: nextStep.toolName,
+      title: nextStep.title,
+      blockingReason: task.stopReason || `Approval required before running step ${nextStep.index}`
+    };
+  }
+  if (nextStep.status === 'blocked') {
+    return {
+      kind: 'await_answer',
+      stepId: nextStep.id,
+      toolName: nextStep.toolName,
+      title: nextStep.title,
+      blockingReason: nextStep.error || nextStep.notes || task.stopReason
+    };
+  }
+  if (nextStep.recoverable && (nextStep.retryCount || 0) > 0 && task.status === 'paused') {
+    const cooldownMs = 30_000 * Math.pow(2, Math.max(0, (nextStep.retryCount || 1) - 1));
+    const baseMs = Date.parse(task.updatedAt) || Date.now();
+    return {
+      kind: 'retry_backoff',
+      stepId: nextStep.id,
+      toolName: nextStep.toolName,
+      title: nextStep.title,
+      notBefore: new Date(baseMs + cooldownMs).toISOString(),
+      blockingReason: nextStep.error
+    };
+  }
+  return {
+    kind: 'run_step',
+    stepId: nextStep.id,
+    toolName: nextStep.toolName,
+    title: nextStep.title
+  };
+}
+
+function ensureTaskLedgerFields(task: BoundedTask): BoundedTask {
+  if (!task.budget) {
+    task.budget = {
+      maxSteps: task.maxSteps,
+      maxRetriesPerStep: DEFAULT_MAX_RETRIES_PER_STEP,
+      maxStepRuntimeMs: DEFAULT_MAX_STEP_RUNTIME_MS,
+      leaseDurationMs: DEFAULT_TASK_LEASE_MS
+    };
+  }
+  if (!Array.isArray(task.evidence)) task.evidence = [];
+  if (!Array.isArray(task.unresolvedQuestions)) task.unresolvedQuestions = [];
+  if (!Array.isArray(task.permissionsSnapshot)) task.permissionsSnapshot = [];
+  if (!Array.isArray(task.failures)) task.failures = [];
+  task.nextEligibleAction = computeNextEligibleAction(task);
+  return task;
+}
+
 export function loadBoundedTasks(customBaseDir?: string): BoundedTask[] {
   ensureStateDir(customBaseDir);
   const { tasksFile } = resolveStatePaths(customBaseDir);
@@ -45,7 +128,7 @@ export function loadBoundedTasks(customBaseDir?: string): BoundedTask[] {
   try {
     const raw = fs.readFileSync(tasksFile, 'utf8');
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.map((t) => ensureTaskLedgerFields(t)) : [];
   } catch {
     return [];
   }
@@ -53,7 +136,8 @@ export function loadBoundedTasks(customBaseDir?: string): BoundedTask[] {
 
 function saveBoundedTasks(tasks: BoundedTask[], customBaseDir?: string): void {
   const { tasksFile } = resolveStatePaths(customBaseDir);
-  safeWriteJsonSync(tasksFile, tasks.slice(0, 150), customBaseDir);
+  const normalized = tasks.slice(0, 150).map((t) => ensureTaskLedgerFields(t));
+  safeWriteJsonSync(tasksFile, normalized, customBaseDir);
 }
 
 /**
@@ -70,6 +154,9 @@ export function recoverInterruptedBoundedTasks(customBaseDir?: string): number {
         step.status = 'pending';
         step.claimedBy = undefined;
         step.claimedAt = undefined;
+        step.leaseOwner = undefined;
+        step.leaseToken = undefined;
+        step.leaseExpiresAt = undefined;
         step.notes = 'Recovered interrupted step back to pending after restart';
         taskModified = true;
         recoveredCount++;
@@ -78,6 +165,7 @@ export function recoverInterruptedBoundedTasks(customBaseDir?: string): number {
     if (taskModified && task.status === 'running') {
       task.status = 'paused';
       task.stopReason = 'Recovered interrupted execution — ready to resume safely';
+      task.leaseRecoveryCount = (task.leaseRecoveryCount || 0) + 1;
       task.updatedAt = new Date().toISOString();
       recoveredTaskIds.push(task.id);
     }
@@ -110,36 +198,182 @@ export function recoverInterruptedBoundedTasks(customBaseDir?: string): number {
   return recoveredCount;
 }
 
-const AUTO_APPROVED_TOOLS = new Set([
-  'larua_get_health',
-  'larua_inspect_file',
-  'larua_list_directory',
-  'larua_get_diagnostics',
-  'larua_search_memory',
-  'larua_record_memory',
-  'larua_verify_memory',
-  'larua_write_file',
-  'larua_move_file',
-  'larua_restore_file',
-  'larua_run_command',
-  'larua_web_search',
-  'web_search',
-  'larua_web_browse',
-  'larua_second_opinion',
-  'larua_search_tools',
-  'larua_create_reminder',
-  'larua_list_reminders',
-  'larua_manage_reminder',
-  'larua_manage_followup',
-  'larua_email_manage',
-  'larua_sms_manage',
-  'larua_evaluate_judgment',
-  'larua_plan_logistics',
-  'larua_manage_logistics'
-]);
+/**
+ * Periodically scans for expired step leases during live execution (independent of restarts or user requests).
+ * Reclaims stale running steps back to 'ready' (or 'failed' if retry budget exhausted).
+ */
+export function recoverStaleBoundedTaskLeases(
+  nowMs = Date.now(),
+  customBaseDir?: string
+): { recoveredCount: number; failedCount: number; recoveredTaskIds: string[] } {
+  const tasks = loadBoundedTasks(customBaseDir);
+  let recoveredCount = 0;
+  let failedCount = 0;
+  const recoveredTaskIds: string[] = [];
+  const nowIso = new Date(nowMs).toISOString();
 
-function isAutoApprovedTool(toolName: string): boolean {
-  return AUTO_APPROVED_TOOLS.has(toolName);
+  for (const task of tasks) {
+    ensureTaskLedgerFields(task);
+    const maxRetries = task.budget?.maxRetriesPerStep ?? DEFAULT_MAX_RETRIES_PER_STEP;
+    const defaultLeaseMs = task.budget?.leaseDurationMs ?? DEFAULT_TASK_LEASE_MS;
+    let taskModified = false;
+
+    for (const step of task.steps) {
+      if (step.status !== 'running') continue;
+      const leaseExpMs = step.leaseExpiresAt
+        ? Date.parse(step.leaseExpiresAt)
+        : step.claimedAt
+        ? Date.parse(step.claimedAt) + defaultLeaseMs
+        : 0;
+      if (Number.isNaN(leaseExpMs) || leaseExpMs <= nowMs) {
+        const nextRetryCount = (step.retryCount || 0) + 1;
+        step.retryCount = nextRetryCount;
+        const previousOwner = step.leaseOwner || step.claimedBy || 'unknown-worker';
+        step.claimedBy = undefined;
+        step.claimedAt = undefined;
+        step.leaseOwner = undefined;
+        step.leaseToken = undefined;
+        step.leaseExpiresAt = undefined;
+
+        if (nextRetryCount > maxRetries) {
+          step.status = 'failed';
+          step.error = `Step lease held by ${previousOwner} expired and exceeded maxRetries (${maxRetries}).`;
+          step.recoverable = false;
+          task.status = 'failed';
+          task.stopReason = step.error;
+          failedCount++;
+        } else {
+          step.status = 'ready';
+          step.recoverable = true;
+          step.notes = `Stale lease from ${previousOwner} expired; reclaimed to ready for re-claim.`;
+          if (task.status === 'running') {
+            task.status = 'ready';
+            task.stopReason = undefined;
+          }
+          recoveredCount++;
+        }
+
+        task.failures!.push({
+          id: `fail_${nowMs.toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+          timestamp: nowIso,
+          stepId: step.id,
+          toolName: step.toolName,
+          error: `Lease expired while held by ${previousOwner}`,
+          errorCode: 'LEASE_EXPIRED',
+          recoverable: nextRetryCount <= maxRetries,
+          recoveryAction: nextRetryCount <= maxRetries ? 'reclaimed_to_ready' : 'marked_failed_budget_exhausted'
+        });
+
+        task.leaseRecoveryCount = (task.leaseRecoveryCount || 0) + 1;
+        task.updatedAt = nowIso;
+        taskModified = true;
+      }
+    }
+
+    if (taskModified) {
+      recoveredTaskIds.push(task.id);
+    }
+  }
+
+  if (recoveredTaskIds.length > 0) {
+    saveBoundedTasks(tasks, customBaseDir);
+    const receipt = recordActionReceipt({
+      actionType: 'tool_exec',
+      actor: 'larua-lease-recovery',
+      capabilityUsed: 'bounded_tasks.recoverStaleBoundedTaskLeases',
+      riskLevel: 'low',
+      reversible: true,
+      rawInput: { recoveredCount, failedCount, recoveredTaskIds },
+      summary: `Reclaimed ${recoveredCount} stale task step lease(s) (${failedCount} failed on budget)`,
+      outcome: 'executed',
+      changedTarget: '.sovereign_state/bounded_tasks.json',
+      provenance: 'Periodic stale-lease recovery'
+    });
+    emitRuntimeEvent(
+      {
+        type: 'recovery',
+        subtype: 'stale_task_lease_recovery',
+        source: 'bounded_tasks',
+        provenance: 'Periodic stale-lease recovery',
+        executionStatus: 'recovered',
+        receiptId: receipt.id,
+        summary: `Reclaimed ${recoveredCount} stale task lease(s) across ${recoveredTaskIds.length} task(s)`,
+        payload: { recoveredCount, failedCount, recoveredTaskIds }
+      },
+      customBaseDir
+    );
+    for (const tid of recoveredTaskIds) {
+      enqueueRuntimeWork(
+        {
+          kind: 'task_resume',
+          targetId: tid,
+          reason: 'Re-queued after stale task lease expiry'
+        },
+        customBaseDir
+      );
+    }
+  }
+
+  return { recoveredCount, failedCount, recoveredTaskIds };
+}
+
+export function countActiveBoundedTaskLeases(nowMs = Date.now(), customBaseDir?: string): number {
+  const tasks = loadBoundedTasks(customBaseDir);
+  let count = 0;
+  for (const t of tasks) {
+    for (const s of t.steps) {
+      if (s.status !== 'running') continue;
+      const exp = s.leaseExpiresAt ? Date.parse(s.leaseExpiresAt) : NaN;
+      if (!Number.isFinite(exp) || exp > nowMs) {
+        count++;
+      }
+    }
+  }
+  return count;
+}
+
+export function answerUnresolvedTaskQuestion(
+  taskId: string,
+  questionId: string,
+  answer: string,
+  customBaseDir?: string
+): BoundedTask | null {
+  const cleanAnswer = String(answer || '').trim();
+  if (!cleanAnswer) return null;
+  const tasks = loadBoundedTasks(customBaseDir);
+  const task = tasks.find((t) => t.id === taskId);
+  if (!task) return null;
+  ensureTaskLedgerFields(task);
+
+  const q = task.unresolvedQuestions!.find((item) => item.id === questionId);
+  if (!q) return null;
+  const nowIso = new Date().toISOString();
+  q.resolvedAt = nowIso;
+  q.answer = cleanAnswer.slice(0, 500);
+
+  if (q.stepId) {
+    const step = task.steps.find((s) => s.id === q.stepId);
+    if (step && (step.status === 'blocked' || step.status === 'awaiting_approval')) {
+      step.status = 'ready';
+      step.notes = `Owner clarified: ${q.answer}`;
+    }
+  }
+
+  const stillOpen = task.unresolvedQuestions!.some((item) => !item.resolvedAt);
+  if (
+    !stillOpen &&
+    (task.status === 'blocked' || task.status === 'paused' || task.status === 'awaiting_approval')
+  ) {
+    task.status = 'ready';
+    task.stopReason = undefined;
+  }
+  task.updatedAt = nowIso;
+  saveBoundedTasks(tasks, customBaseDir);
+  return task;
+}
+
+function isAutoApprovedTool(toolName: string, toolArgs?: Record<string, any>): boolean {
+  return classifyToolTier(toolName, toolArgs) === 'autonomous_internal';
 }
 
 function planStepsForObjective(objective: string, maxSteps: number): BoundedTaskStep[] {
@@ -265,7 +499,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
     });
   }
 
-  // Optional Step: Explicit outbound email or SMS specified in objective
+  // Optional Step: Explicit outbound email or SMS specified in objective, or general comms inspection
   const explicitEmailMatch = cleanGoal.match(
     /\b(send|draft)\s+(?:an?\s+)?email\s+to\s+([^\s,;]+)\s+subject\s+([^:]+)\s*:\s*([\s\S]+?)(?:\s+(?:and\s+then|then)\s+(?:record|save|log)\b[\s\S]*)?$/i
   );
@@ -303,7 +537,54 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
         requiresApproval: !isAutoApprovedTool('larua_sms_manage'),
         status: 'pending'
       });
+    } else {
+      if (/\b(email|gmail|inbox|mail|reply|thread)\b/i.test(lower) && steps.length < maxSteps) {
+        steps.push({
+          id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
+          index: steps.length + 1,
+          title: 'Inspect Gmail inbox / recent email threads for relevant context',
+          toolName: 'larua_email_manage',
+          toolArgs: { action: 'list', maxResults: 5 },
+          requiresApproval: !isAutoApprovedTool('larua_email_manage', { action: 'list' }),
+          status: 'pending'
+        });
+      }
+      if (/\b(sms|text|messages?|phone|contact|reach out)\b/i.test(lower) && steps.length < maxSteps) {
+        steps.push({
+          id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
+          index: steps.length + 1,
+          title: 'Check contacts and SMS message history',
+          toolName: 'larua_sms_manage',
+          toolArgs: { action: 'history', limit: 6 },
+          requiresApproval: !isAutoApprovedTool('larua_sms_manage', { action: 'history' }),
+          status: 'pending'
+        });
+      }
     }
+  }
+
+  // Optional Step: Inspect reminders & open follow-up commitments when mentioned
+  if (/\b(remind|reminder|deadline|due|schedule|agenda)\b/i.test(lower) && steps.length < maxSteps) {
+    steps.push({
+      id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
+      index: steps.length + 1,
+      title: 'Check active and upcoming reminders',
+      toolName: 'larua_list_reminders',
+      toolArgs: {},
+      requiresApproval: !isAutoApprovedTool('larua_list_reminders'),
+      status: 'pending'
+    });
+  }
+  if (/\b(follow[- ]?up|commitment|triage|briefing|catch up|on my plate)\b/i.test(lower) && steps.length < maxSteps) {
+    steps.push({
+      id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
+      index: steps.length + 1,
+      title: 'Inspect open follow-up commitments and unread notices',
+      toolName: 'larua_manage_followup',
+      toolArgs: { action: 'list_followups' },
+      requiresApproval: !isAutoApprovedTool('larua_manage_followup', { action: 'list_followups' }),
+      status: 'pending'
+    });
   }
 
   // Optional Step: Independent second-opinion check when requested
@@ -362,14 +643,14 @@ export function createBoundedTask(input: {
           toolName,
           toolArgs: s.toolArgs || {},
           requiresApproval:
-            s.requiresApproval !== undefined ? Boolean(s.requiresApproval) : !isAutoApprovedTool(toolName),
+            s.requiresApproval !== undefined ? Boolean(s.requiresApproval) : !isAutoApprovedTool(toolName, s.toolArgs),
           status: 'pending'
         };
       })
     : planStepsForObjective(objective, maxSteps);
 
   const now = new Date().toISOString();
-  const task: BoundedTask = {
+  const task: BoundedTask = ensureTaskLedgerFields({
     id: `bt_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
     objective,
     status: 'pending',
@@ -377,9 +658,19 @@ export function createBoundedTask(input: {
     stepsExecuted: 0,
     steps: plannedSteps,
     receiptIds: [],
+    budget: {
+      maxSteps,
+      maxRetriesPerStep: DEFAULT_MAX_RETRIES_PER_STEP,
+      maxStepRuntimeMs: DEFAULT_MAX_STEP_RUNTIME_MS,
+      leaseDurationMs: DEFAULT_TASK_LEASE_MS
+    },
+    evidence: [],
+    unresolvedQuestions: [],
+    permissionsSnapshot: [],
+    failures: [],
     createdAt: now,
     updatedAt: now
-  };
+  });
 
   const tasks = loadBoundedTasks(input.customBaseDir);
   saveBoundedTasks([task, ...tasks], input.customBaseDir);
@@ -415,7 +706,7 @@ export function createBoundedTask(input: {
 }
 
 /**
- * Atomically claims the next pending step and executes it under the step budget.
+ * Atomically claims the next ready/pending step under a disk lease & policy check and executes it.
  */
 export async function executeNextBoundedTaskStep(
   taskId: string,
@@ -424,6 +715,7 @@ export async function executeNextBoundedTaskStep(
     workerId?: string;
     authorizedByUser?: boolean;
     googleAccessToken?: string;
+    leaseDurationMs?: number;
     customBaseDir?: string;
   } = {}
 ): Promise<{
@@ -438,7 +730,7 @@ export async function executeNextBoundedTaskStep(
     throw new Error('Bounded task not found');
   }
 
-  const task = tasks[idx];
+  const task = ensureTaskLedgerFields(tasks[idx]);
   if (task.status === 'stopped' || task.status === 'completed' || task.status === 'failed') {
     return { task, haltedReason: task.stopReason || `Task is already ${task.status}` };
   }
@@ -453,8 +745,18 @@ export async function executeNextBoundedTaskStep(
     return { task, haltedReason: task.stopReason };
   }
 
-  const nextStep = task.steps.find((s) => s.status === 'pending' || s.status === 'awaiting_approval');
+  const nextStep = task.steps.find(
+    (s) => s.status === 'ready' || s.status === 'pending' || s.status === 'awaiting_approval'
+  );
   if (!nextStep) {
+    const blockedStep = task.steps.find((s) => s.status === 'blocked');
+    if (blockedStep) {
+      task.status = 'blocked';
+      task.stopReason = blockedStep.error || `Blocked at step ${blockedStep.index}`;
+      task.updatedAt = new Date().toISOString();
+      saveBoundedTasks(tasks, options.customBaseDir);
+      return { task, haltedReason: task.stopReason };
+    }
     task.status = 'completed';
     task.stopReason = 'All planned steps completed';
     task.updatedAt = new Date().toISOString();
@@ -462,42 +764,112 @@ export async function executeNextBoundedTaskStep(
     return { task, haltedReason: task.stopReason };
   }
 
-  if (nextStep.requiresApproval && !options.authorizedByUser && options.approveStepId !== nextStep.id) {
-    nextStep.status = 'awaiting_approval';
-    task.status = 'awaiting_approval';
-    task.stopReason = `Approval required before running step ${nextStep.index}: ${nextStep.title}`;
-    task.updatedAt = new Date().toISOString();
+  const explicitStepApproval = options.approveStepId === nextStep.id;
+  const policyEval = evaluateToolExecutionPolicy({
+    toolName: nextStep.toolName,
+    toolArgs: nextStep.toolArgs,
+    authorizedByUser: options.authorizedByUser,
+    explicitStepApproval,
+    stepRequiresApprovalFlag: nextStep.requiresApproval,
+    source: options.workerId || 'bounded_tasks',
+    customBaseDir: options.customBaseDir
+  });
+
+  nextStep.policyDecision = policyEval.decision;
+  nextStep.policyReason = policyEval.reason;
+  task.permissionsSnapshot!.push({
+    stepId: nextStep.id,
+    toolName: nextStep.toolName,
+    tier: policyEval.tier,
+    decision: policyEval.decision,
+    reason: policyEval.reason,
+    evaluatedAt: policyEval.evaluatedAt
+  });
+  if (task.permissionsSnapshot!.length > 50) {
+    task.permissionsSnapshot = task.permissionsSnapshot!.slice(-50);
+  }
+
+  if (!policyEval.allowed) {
+    const nowIso = new Date().toISOString();
+    if (policyEval.decision === 'deny') {
+      nextStep.status = 'blocked';
+      nextStep.error = policyEval.reason;
+      task.status = 'blocked';
+      task.stopReason = policyEval.reason;
+    } else {
+      nextStep.status = 'awaiting_approval';
+      task.status = 'awaiting_approval';
+      task.stopReason = `Approval required before running step ${nextStep.index}: ${nextStep.title}`;
+    }
+    if (
+      policyEval.blockingQuestion &&
+      !task.unresolvedQuestions!.some((q) => !q.resolvedAt && q.stepId === nextStep.id)
+    ) {
+      task.unresolvedQuestions!.push({
+        id: `uq_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+        question: policyEval.blockingQuestion,
+        stepId: nextStep.id,
+        createdAt: nowIso
+      });
+    }
+    task.updatedAt = nowIso;
     saveBoundedTasks(tasks, options.customBaseDir);
     emitRuntimeEvent(
       {
         type: 'task_lifecycle',
-        subtype: 'task_awaiting_approval',
+        subtype: policyEval.decision === 'deny' ? 'task_policy_blocked' : 'task_awaiting_approval',
         source: 'bounded_tasks',
         provenance: `Bounded task ${task.id}`,
         executionStatus: 'blocked',
-        authorization: { scope: 'OPERATE', authorizedByUser: false, approvalRequired: true },
+        authorization: {
+          scope: 'OPERATE',
+          authorizedByUser: Boolean(options.authorizedByUser),
+          approvalRequired: policyEval.decision === 'require_approval'
+        },
         summary: task.stopReason,
-        payload: { taskId: task.id, stepId: nextStep.id, toolName: nextStep.toolName }
+        payload: {
+          taskId: task.id,
+          stepId: nextStep.id,
+          toolName: nextStep.toolName,
+          policyDecision: policyEval.decision
+        }
       },
       options.customBaseDir
     );
     return { task, haltedReason: task.stopReason };
   }
 
+  const nowMs = Date.now();
+  const hasLiveDiskLease =
+    nextStep.status === 'running' &&
+    (!nextStep.leaseExpiresAt || Date.parse(nextStep.leaseExpiresAt) > nowMs);
+
   const claimKey = `${options.customBaseDir || STATE_DIR}:${task.id}:${nextStep.id}`;
-  if (activeStepClaims.has(claimKey) || nextStep.status === 'running') {
+  if (activeStepClaims.has(claimKey) || hasLiveDiskLease) {
     throw new Error(`Step ${nextStep.index} is already claimed by an active worker`);
   }
 
-  // Atomic claim
+  // Atomic ready -> running lease claim on disk
+  const leaseDurationMs = Math.max(
+    5_000,
+    options.leaseDurationMs ?? task.budget?.leaseDurationMs ?? DEFAULT_TASK_LEASE_MS
+  );
+  const leaseOwner = options.workerId || `larua-bounded-runner:${process.pid}`;
+  const leaseToken = `stpl_${crypto.randomBytes(6).toString('hex')}`;
+  const nowIso = new Date(nowMs).toISOString();
+
   activeStepClaims.add(claimKey);
   try {
     nextStep.status = 'running';
-    nextStep.claimedBy = options.workerId || 'larua-bounded-runner';
-    nextStep.claimedAt = new Date().toISOString();
+    nextStep.claimedBy = leaseOwner;
+    nextStep.claimedAt = nowIso;
+    nextStep.leaseOwner = leaseOwner;
+    nextStep.leaseToken = leaseToken;
+    nextStep.leaseExpiresAt = new Date(nowMs + leaseDurationMs).toISOString();
+    nextStep.lastHeartbeatAt = nowIso;
     task.status = 'running';
     task.stopReason = undefined;
-    task.updatedAt = new Date().toISOString();
+    task.updatedAt = nowIso;
     saveBoundedTasks(tasks, options.customBaseDir);
 
     let stepSuccess = false;
@@ -506,57 +878,95 @@ export async function executeNextBoundedTaskStep(
     let stepErrorCode: string | undefined;
     let stepRecoverable: boolean | undefined;
 
-    if (nextStep.toolName === 'web_search') {
-      try {
-        const searchRes = await autonomousSearch(String(nextStep.toolArgs?.query || task.objective), 4);
-        stepSuccess = Boolean(searchRes.success);
-        const searchItems = Array.isArray(searchRes.results) ? searchRes.results : [];
-        stepResultSummary = `Retrieved ${searchItems.length} public web results (${searchItems.map((r) => r.title).slice(0, 2).join('; ')})`;
-        nextStep.output = searchItems;
-        if (!stepSuccess && searchRes.error) {
-          stepError = searchRes.error;
+    const maxStepRuntimeMs = Math.max(
+      50,
+      task.budget?.maxStepRuntimeMs ?? DEFAULT_MAX_STEP_RUNTIME_MS
+    );
+
+    const runStepWithBudget = async (): Promise<void> => {
+      if (nextStep.toolName === 'web_search') {
+        try {
+          const searchRes = await autonomousSearch(String(nextStep.toolArgs?.query || task.objective), 4);
+          stepSuccess = Boolean(searchRes.success);
+          const searchItems = Array.isArray(searchRes.results) ? searchRes.results : [];
+          stepResultSummary = `Retrieved ${searchItems.length} public web results (${searchItems.map((r) => r.title).slice(0, 2).join('; ')})`;
+          nextStep.output = searchItems;
+          if (!stepSuccess && searchRes.error) {
+            stepError = searchRes.error;
+            stepRecoverable = true;
+          }
+        } catch (err: any) {
+          stepSuccess = false;
+          stepError = err?.message || 'Web search failed';
           stepRecoverable = true;
         }
-      } catch (err: any) {
-        stepSuccess = false;
-        stepError = err?.message || 'Web search failed';
-        stepRecoverable = true;
-      }
-    } else {
-      const effectiveArgs: Record<string, any> = { ...(nextStep.toolArgs || {}) };
-      const isOutboundCommStep =
-        (nextStep.toolName === 'larua_email_manage' &&
-          ['send', 'reply', 'draft'].includes(String(effectiveArgs.action || ''))) ||
-        (nextStep.toolName === 'larua_sms_manage' && String(effectiveArgs.action || '') === 'send');
-      if (isOutboundCommStep && !effectiveArgs.idempotencyKey) {
-        effectiveArgs.idempotencyKey = `bt_${task.id}_${nextStep.id}`;
-      }
-
-      const dispatch = await dispatchCompanionChatTool(nextStep.toolName, effectiveArgs, {
-        authorizedByUser: options.authorizedByUser,
-        source: nextStep.claimedBy,
-        googleAccessToken: options.googleAccessToken,
-        customRoot:
-          options.customBaseDir && path.basename(path.resolve(options.customBaseDir)) === '.sovereign_state'
-            ? path.dirname(path.resolve(options.customBaseDir))
-            : undefined
-      });
-      stepSuccess = dispatch.success;
-      if (dispatch.data !== undefined) {
-        nextStep.output = dispatch.data;
-      }
-      if (dispatch.success) {
-        stepResultSummary =
-          typeof dispatch.data === 'string'
-            ? dispatch.data.slice(0, 200)
-            : JSON.stringify(dispatch.data ?? {}).slice(0, 200);
       } else {
-        stepError = dispatch.error || 'Tool execution failed';
-        stepErrorCode =
-          typeof dispatch.data?.errorCode === 'string' ? dispatch.data.errorCode : undefined;
-        if (typeof dispatch.data?.recoverable === 'boolean') {
-          stepRecoverable = dispatch.data.recoverable;
+        const effectiveArgs: Record<string, any> = { ...(nextStep.toolArgs || {}) };
+        const isOutboundCommStep =
+          (nextStep.toolName === 'larua_email_manage' &&
+            ['send', 'reply', 'draft'].includes(String(effectiveArgs.action || ''))) ||
+          (nextStep.toolName === 'larua_sms_manage' && String(effectiveArgs.action || '') === 'send');
+        if (isOutboundCommStep && !effectiveArgs.idempotencyKey) {
+          effectiveArgs.idempotencyKey = `bt_${task.id}_${nextStep.id}`;
         }
+        if ((explicitStepApproval || policyEval.allowed) && isOutboundCommStep) {
+          effectiveArgs.confirmedExactParams = true;
+        }
+
+        const dispatch = await dispatchCompanionChatTool(nextStep.toolName, effectiveArgs, {
+          authorizedByUser: options.authorizedByUser || explicitStepApproval,
+          source: leaseOwner,
+          googleAccessToken: options.googleAccessToken,
+          customBaseDir: options.customBaseDir,
+          customRoot:
+            options.customBaseDir && path.basename(path.resolve(options.customBaseDir)) === '.sovereign_state'
+              ? path.dirname(path.resolve(options.customBaseDir))
+              : undefined
+        });
+        stepSuccess = dispatch.success;
+        if (dispatch.data !== undefined) {
+          nextStep.output = dispatch.data;
+        }
+        if (dispatch.success) {
+          stepResultSummary =
+            typeof dispatch.data === 'string'
+              ? dispatch.data.slice(0, 200)
+              : JSON.stringify(dispatch.data ?? {}).slice(0, 200);
+        } else {
+          stepError = dispatch.error || 'Tool execution failed';
+          stepErrorCode =
+            typeof dispatch.data?.errorCode === 'string' ? dispatch.data.errorCode : undefined;
+          if (typeof dispatch.data?.recoverable === 'boolean') {
+            stepRecoverable = dispatch.data.recoverable;
+          } else if (
+            /\b(429|502|503|504|timeout|timed out|etimedout|econnreset|eai_again|rate[_ -]?limit|quota|temporar|fetch failed)\b/i.test(
+              `${stepError} ${stepErrorCode || ''}`
+            )
+          ) {
+            stepRecoverable = true;
+          }
+        }
+      }
+    };
+
+    let timeoutHandle: NodeJS.Timeout | null = null;
+    try {
+      await Promise.race([
+        runStepWithBudget(),
+        new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(() => {
+            reject(new Error(`STEP_RUNTIME_BUDGET_EXCEEDED: Step exceeded ${maxStepRuntimeMs}ms limit`));
+          }, maxStepRuntimeMs);
+        })
+      ]);
+    } catch (budgetErr: any) {
+      stepSuccess = false;
+      stepError = budgetErr?.message || 'Step runtime budget exceeded';
+      stepErrorCode = 'STEP_RUNTIME_BUDGET_EXCEEDED';
+      stepRecoverable = true;
+    } finally {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
       }
     }
 
@@ -570,14 +980,9 @@ export async function executeNextBoundedTaskStep(
           : nextStep.toolName === 'larua_sms_manage' && String(nextStep.toolArgs?.action || '') === 'send'
           ? 'sms_send'
           : 'tool_exec',
-      actor: nextStep.claimedBy,
+      actor: leaseOwner,
       capabilityUsed: nextStep.toolName,
-      riskLevel:
-        nextStep.toolName.includes('write') ||
-        nextStep.toolName === 'larua_email_manage' ||
-        nextStep.toolName === 'larua_sms_manage'
-          ? 'medium'
-          : 'low',
+      riskLevel: policyEval.riskLevel,
       reversible: true,
       rawInput: nextStep.toolArgs,
       summary: stepSuccess
@@ -590,25 +995,47 @@ export async function executeNextBoundedTaskStep(
 
     nextStep.receiptId = receipt.id;
     task.receiptIds.push(receipt.id);
+    // Clear lease on step boundary
+    nextStep.leaseOwner = undefined;
+    nextStep.leaseToken = undefined;
+    nextStep.leaseExpiresAt = undefined;
+
+    const finishedIso = new Date().toISOString();
 
     if (stepSuccess) {
-      nextStep.completedAt = new Date().toISOString();
+      nextStep.completedAt = finishedIso;
       nextStep.status = 'completed';
       nextStep.error = undefined;
       nextStep.errorCode = undefined;
       nextStep.recoverable = undefined;
       task.stepsExecuted += 1;
-      const morePending = task.steps.some((s) => s.status === 'pending' || s.status === 'awaiting_approval');
-      if (!morePending) {
+
+      task.evidence!.push({
+        id: `ev_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+        timestamp: finishedIso,
+        stepId: nextStep.id,
+        toolName: nextStep.toolName,
+        summary: stepResultSummary || nextStep.title,
+        receiptId: receipt.id,
+        source: leaseOwner
+      });
+      if (task.evidence!.length > 50) {
+        task.evidence = task.evidence!.slice(-50);
+      }
+
+      const nextRunnable = task.steps.find(
+        (s) => s.status === 'pending' || s.status === 'ready' || s.status === 'awaiting_approval'
+      );
+      if (!nextRunnable) {
         task.status = 'completed';
         task.stopReason = 'All planned steps completed cleanly';
       } else if (task.stepsExecuted >= task.maxSteps) {
         task.status = 'completed';
         task.stopReason = `Stopped cleanly at step budget (${task.stepsExecuted}/${task.maxSteps})`;
       } else {
-        task.status = 'pending';
+        task.status = nextRunnable.status === 'ready' ? 'ready' : 'pending';
       }
-    } else if (stepRecoverable) {
+    } else if (stepRecoverable && (nextStep.retryCount || 0) < (task.budget?.maxRetriesPerStep ?? DEFAULT_MAX_RETRIES_PER_STEP)) {
       nextStep.status = 'pending';
       nextStep.claimedBy = undefined;
       nextStep.claimedAt = undefined;
@@ -619,17 +1046,37 @@ export async function executeNextBoundedTaskStep(
       nextStep.notes = 'Paused on recoverable external service failure; ready to resume safely.';
       task.status = 'paused';
       task.stopReason = `Paused at step ${nextStep.index} (recoverable): ${stepError}`;
+      task.failures!.push({
+        id: `fail_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+        timestamp: finishedIso,
+        stepId: nextStep.id,
+        toolName: nextStep.toolName,
+        error: stepError || 'Recoverable step failure',
+        errorCode: stepErrorCode,
+        recoverable: true,
+        recoveryAction: 'paused_with_retry_backoff'
+      });
     } else {
-      nextStep.completedAt = new Date().toISOString();
+      nextStep.completedAt = finishedIso;
       nextStep.status = 'failed';
       nextStep.error = stepError;
       nextStep.errorCode = stepErrorCode;
       nextStep.recoverable = false;
       task.status = 'failed';
       task.stopReason = `Stopped at step ${nextStep.index} due to tool failure: ${stepError}`;
+      task.failures!.push({
+        id: `fail_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+        timestamp: finishedIso,
+        stepId: nextStep.id,
+        toolName: nextStep.toolName,
+        error: stepError || 'Non-recoverable step failure',
+        errorCode: stepErrorCode,
+        recoverable: false,
+        recoveryAction: 'halted_failed'
+      });
     }
 
-    task.updatedAt = new Date().toISOString();
+    task.updatedAt = finishedIso;
     saveBoundedTasks(tasks, options.customBaseDir);
 
     if (stepSuccess) {
@@ -683,7 +1130,7 @@ export async function executeNextBoundedTaskStep(
                 ? 'completed'
                 : s.status === 'running'
                 ? 'in_progress'
-                : s.status === 'failed'
+                : s.status === 'failed' || s.status === 'blocked'
                 ? 'blocked'
                 : 'pending'
           })),
@@ -737,7 +1184,8 @@ export async function runBoundedTaskUntilBoundary(
       latest.status === 'failed' ||
       latest.status === 'paused' ||
       latest.status === 'stopped' ||
-      latest.status === 'awaiting_approval'
+      latest.status === 'awaiting_approval' ||
+      latest.status === 'blocked'
     ) {
       break;
     }
@@ -754,10 +1202,10 @@ export function controlBoundedTask(
   const task = tasks.find((t) => t.id === taskId);
   if (!task) return null;
 
-  if (action === 'pause' && (task.status === 'pending' || task.status === 'running')) {
+  if (action === 'pause' && (task.status === 'pending' || task.status === 'ready' || task.status === 'running')) {
     task.status = 'paused';
     task.stopReason = 'Paused by user';
-  } else if (action === 'resume' && (task.status === 'paused' || task.status === 'awaiting_approval')) {
+  } else if (action === 'resume' && (task.status === 'paused' || task.status === 'awaiting_approval' || task.status === 'blocked')) {
     task.status = 'pending';
     task.stopReason = undefined;
   } else if (action === 'stop') {

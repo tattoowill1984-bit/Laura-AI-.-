@@ -440,6 +440,20 @@ export function ChatMessage({
             </div>
           )}
 
+          {message.coordinatedActions && message.coordinatedActions.length > 0 && (
+            <div className="pt-2 border-t border-white/8 text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="font-medium text-slate-300">Coordinated:</span>
+              {message.coordinatedActions.map((act, idx) => (
+                <React.Fragment key={`${act.label}-${idx}`}>
+                  {idx > 0 && <span className="text-slate-600">·</span>}
+                  <span className="text-slate-300" title={act.detail || act.category}>
+                    {act.label}
+                  </span>
+                </React.Fragment>
+              ))}
+            </div>
+          )}
+
           {message.citations && message.citations.length > 0 && (
             <div className="pt-2.5 border-t border-white/8 text-xs text-slate-400 space-y-1">
               <span className="block font-medium text-slate-300">Sources</span>

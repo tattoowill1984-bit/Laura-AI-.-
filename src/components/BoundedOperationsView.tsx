@@ -9,7 +9,10 @@ import {
   LogisticsReadinessBrief,
   OutboundApprovalProposal,
   ReminderItem,
-  SecondOpinionResult
+  RuntimeHeartbeatStatusSnapshot,
+  ScheduledIdempotencyRecord,
+  SecondOpinionResult,
+  StandingPermissionPolicy
 } from '../types';
 import {
   ListChecks,
@@ -38,7 +41,12 @@ import {
   CalendarClock,
   AlertTriangle,
   MapPin,
-  Users
+  Users,
+  Paperclip,
+  Download,
+  Smartphone,
+  Activity,
+  ShieldCheck
 } from 'lucide-react';
 import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 import { clearGoogleAccessToken, getGoogleAuthHeaders } from '../lib/googleWorkspaceAuth';
@@ -58,9 +66,11 @@ interface GmailSummaryItem {
 
 interface BoundedOperationsViewProps {
   onRemindersChanged?: (reminders: ReminderItem[]) => void;
-  initialSubTab?: 'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review';
+  initialSubTab?: 'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime';
   googleUserEmail?: string | null;
   googleAccessToken?: string | null;
+  gmailServerConnected?: boolean;
+  onGmailServerStatusChange?: (connected: boolean) => void;
   onGoogleSignIn?: () => Promise<void> | void;
   onGoogleSignOut?: () => Promise<void> | void;
 }
@@ -70,10 +80,16 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   initialSubTab = 'tasks',
   googleUserEmail,
   googleAccessToken,
+  gmailServerConnected,
+  onGmailServerStatusChange,
   onGoogleSignIn,
   onGoogleSignOut
 }) => {
-  const [subTab, setSubTab] = useState<'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review'>(initialSubTab);
+  const [subTab, setSubTab] = useState<'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime'>(initialSubTab);
+
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
 
   // Bounded Tasks state
   const [tasks, setTasks] = useState<BoundedTask[]>([]);
@@ -102,27 +118,52 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   const [isLoadingGmail, setIsLoadingGmail] = useState(false);
   const [gmailError, setGmailError] = useState<string | null>(null);
   const [selectedThreadMessages, setSelectedThreadMessages] = useState<
-    Array<{ id: string; threadId: string; from: string; to: string; subject: string; date: string; bodyText: string; messageIdHeader?: string }>
+    Array<{
+      id: string;
+      threadId: string;
+      from: string;
+      to: string;
+      subject: string;
+      date: string;
+      bodyText: string;
+      messageIdHeader?: string;
+      attachments?: Array<{ filename: string; mimeType: string; size: number; attachmentId?: string }>;
+    }>
   >([]);
   const [emailTo, setEmailTo] = useState('');
   const [emailSubject, setEmailSubject] = useState('');
   const [emailBody, setEmailBody] = useState('');
   const [emailReplyThreadId, setEmailReplyThreadId] = useState<string | undefined>(undefined);
   const [emailReplyMessageId, setEmailReplyMessageId] = useState<string | undefined>(undefined);
+  const [emailAttachments, setEmailAttachments] = useState<
+    Array<{ filename: string; mimeType: string; dataBase64: string; size: number }>
+  >([]);
+  const [downloadingAttachmentKey, setDownloadingAttachmentKey] = useState<string | null>(null);
   const [isSendingEmail, setIsSendingEmail] = useState(false);
   const [emailFeedback, setEmailFeedback] = useState<string | null>(null);
 
-  // SMS & Contact state
+  // SMS, Android Companion & Contact state
   const [smsTo, setSmsTo] = useState('');
   const [smsBody, setSmsBody] = useState('');
+  const [smsProvider, setSmsProvider] = useState<'auto' | 'android' | 'twilio'>('auto');
   const [isSendingSms, setIsSendingSms] = useState(false);
   const [smsFeedback, setSmsFeedback] = useState<string | null>(null);
+  const [pairingDeviceName, setPairingDeviceName] = useState('');
+  const [pairingPhone, setPairingPhone] = useState('');
+  const [isPairingAndroid, setIsPairingAndroid] = useState(false);
+  const [pairingResult, setPairingResult] = useState<{ pin: string; expiresAt: string; instructions: string } | null>(null);
+  const [androidFeedback, setAndroidFeedback] = useState<string | null>(null);
+  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
   const [pendingCommsPreview, setPendingCommsPreview] = useState<OutboundApprovalProposal | null>(null);
   const [isLoadingCommsPreview, setIsLoadingCommsPreview] = useState(false);
   const [newContactName, setNewContactName] = useState('');
   const [newContactPhone, setNewContactPhone] = useState('');
   const [newContactEmail, setNewContactEmail] = useState('');
   const [isSavingContact, setIsSavingContact] = useState(false);
+
+  const isGmailConnected = Boolean(
+    googleAccessToken || commsStatus?.gmail?.sessionConnected || gmailServerConnected
+  );
 
   // Action Receipts state
   const [receipts, setReceipts] = useState<ActionReceipt[]>([]);
@@ -153,6 +194,18 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   const [isScanningLogistics, setIsScanningLogistics] = useState(false);
   const [busyPlanId, setBusyPlanId] = useState<string | null>(null);
   const [logisticsError, setLogisticsError] = useState<string | null>(null);
+
+  // Runtime Heartbeat, Policy & Durable Task Ledger state
+  const [heartbeatStatus, setHeartbeatStatus] = useState<RuntimeHeartbeatStatusSnapshot | null>(null);
+  const [idempotencyRecords, setIdempotencyRecords] = useState<ScheduledIdempotencyRecord[]>([]);
+  const [standingPolicy, setStandingPolicy] = useState<StandingPermissionPolicy | null>(null);
+  const [isLoadingRuntime, setIsLoadingRuntime] = useState(false);
+  const [isRunningHeartbeatTick, setIsRunningHeartbeatTick] = useState(false);
+  const [isSavingPolicy, setIsSavingPolicy] = useState(false);
+  const [runtimeFeedback, setRuntimeFeedback] = useState<string | null>(null);
+  const [expandedLedgerTaskId, setExpandedLedgerTaskId] = useState<string | null>(null);
+  const [taskAnswerDrafts, setTaskAnswerDrafts] = useState<Record<string, string>>({});
+  const [isSubmittingAnswerKey, setIsSubmittingAnswerKey] = useState<string | null>(null);
 
   const loadTasks = useCallback(async () => {
     try {
@@ -198,13 +251,21 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     try {
       const headers = getLaruaAuthHeaders(getGoogleAuthHeaders());
       const [statusRes, contactsRes, histRes] = await Promise.all([
-        fetch('/api/comms/status', { headers }),
-        fetch('/api/comms/contacts', { headers }),
-        fetch('/api/comms/history?limit=30', { headers })
+        fetch('/api/comms/status', { credentials: 'include', headers }),
+        fetch('/api/comms/contacts', { credentials: 'include', headers }),
+        fetch('/api/comms/history?limit=30', { credentials: 'include', headers })
       ]);
       if (statusRes.ok) {
         const sData = await statusRes.json();
-        setCommsStatus({ gmail: sData.gmail, sms: sData.sms, gasRelay: sData.gasRelay });
+        setCommsStatus({
+          gmail: sData.gmail,
+          sms: sData.sms,
+          androidCompanion: sData.androidCompanion,
+          gasRelay: sData.gasRelay
+        });
+        if (typeof sData.gmail?.sessionConnected === 'boolean') {
+          onGmailServerStatusChange?.(sData.gmail.sessionConnected);
+        }
       }
       if (contactsRes.ok) {
         const cData = await contactsRes.json();
@@ -217,23 +278,34 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     } catch {
       // ignore transient load failures
     }
-  }, []);
+  }, [onGmailServerStatusChange]);
 
   const loadGmailInbox = useCallback(async () => {
-    if (!googleAccessToken && !commsStatus?.gasRelay?.configured) {
+    if (!isGmailConnected && !commsStatus?.gasRelay?.configured) {
       setGmailMessages([]);
       return;
     }
     setIsLoadingGmail(true);
     setGmailError(null);
     try {
+      const headers = getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' }));
       const qs = gmailQuery.trim() ? `?q=${encodeURIComponent(gmailQuery.trim())}` : '';
-      const res = await fetch(`/api/comms/email/messages${qs}`, {
-        headers: getLaruaAuthHeaders(getGoogleAuthHeaders())
-      });
+      const [res] = await Promise.all([
+        fetch(`/api/comms/email/messages${qs}`, {
+          credentials: 'include',
+          headers: getLaruaAuthHeaders(getGoogleAuthHeaders())
+        }),
+        fetch('/api/comms/email/sync', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify({ query: gmailQuery.trim() || 'in:inbox', maxResults: 10 })
+        }).catch(() => null)
+      ]);
       const data = await res.json();
       if (res.status === 401 || data.errorCode === 'GMAIL_AUTH_EXPIRED') {
         clearGoogleAccessToken();
+        onGmailServerStatusChange?.(false);
       }
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Unable to load Gmail inbox');
@@ -244,7 +316,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     } finally {
       setIsLoadingGmail(false);
     }
-  }, [googleAccessToken, commsStatus?.gasRelay?.configured, gmailQuery]);
+  }, [isGmailConnected, commsStatus?.gasRelay?.configured, gmailQuery, onGmailServerStatusChange]);
 
   const loadLogistics = useCallback(async () => {
     try {
@@ -259,19 +331,43 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     }
   }, []);
 
+  const loadRuntimeAndPolicy = useCallback(async () => {
+    setIsLoadingRuntime(true);
+    try {
+      const [hbRes, polRes] = await Promise.all([
+        fetch('/api/runtime/heartbeat/status', { headers: getLaruaAuthHeaders() }),
+        fetch('/api/runtime/policy', { headers: getLaruaAuthHeaders() })
+      ]);
+      if (hbRes.ok) {
+        const hbData = await hbRes.json();
+        if (hbData.status) setHeartbeatStatus(hbData.status);
+        if (Array.isArray(hbData.idempotencyRecords)) setIdempotencyRecords(hbData.idempotencyRecords);
+      }
+      if (polRes.ok) {
+        const polData = await polRes.json();
+        if (polData.policy) setStandingPolicy(polData.policy);
+      }
+    } catch {
+      // ignore transient errors
+    } finally {
+      setIsLoadingRuntime(false);
+    }
+  }, []);
+
   useEffect(() => {
     loadTasks();
     loadLogistics();
     loadReminders();
     loadReceipts();
     loadCommsOverview();
-  }, [loadTasks, loadLogistics, loadReminders, loadReceipts, loadCommsOverview]);
+    loadRuntimeAndPolicy();
+  }, [loadTasks, loadLogistics, loadReminders, loadReceipts, loadCommsOverview, loadRuntimeAndPolicy]);
 
   useEffect(() => {
-    if (subTab === 'comms' && (googleAccessToken || commsStatus?.gasRelay?.configured)) {
+    if (subTab === 'comms' && (isGmailConnected || commsStatus?.gasRelay?.configured)) {
       loadGmailInbox();
     }
-  }, [subTab, googleAccessToken, commsStatus?.gasRelay?.configured, loadGmailInbox]);
+  }, [subTab, isGmailConnected, commsStatus?.gasRelay?.configured, loadGmailInbox]);
 
   // --- Bounded Task handlers ---
   const createBoundedTaskFromUi = async (autoRun: boolean) => {
@@ -459,16 +555,100 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     setGmailError(null);
     try {
       const res = await fetch(`/api/comms/email/thread/${encodeURIComponent(threadId)}`, {
+        credentials: 'include',
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders())
       });
       const data = await res.json();
       if (res.status === 401 || data.errorCode === 'GMAIL_AUTH_EXPIRED') {
         clearGoogleAccessToken();
+        onGmailServerStatusChange?.(false);
       }
       if (!res.ok || !data.success) throw new Error(data.error || 'Failed to read thread');
       setSelectedThreadMessages(Array.isArray(data.messages) ? data.messages : []);
     } catch (err: any) {
       setGmailError(err?.message || 'Failed to read Gmail thread');
+    }
+  };
+
+  const handleDownloadEmailAttachment = async (
+    messageId: string,
+    att: { filename: string; mimeType: string; attachmentId?: string }
+  ) => {
+    if (!att.attachmentId) return;
+    const key = `${messageId}:${att.attachmentId}`;
+    setDownloadingAttachmentKey(key);
+    setGmailError(null);
+    try {
+      const res = await fetch(
+        `/api/comms/email/attachment/${encodeURIComponent(messageId)}/${encodeURIComponent(att.attachmentId)}`,
+        {
+          credentials: 'include',
+          headers: getLaruaAuthHeaders(getGoogleAuthHeaders())
+        }
+      );
+      const data = await res.json();
+      if (res.status === 401 || data.errorCode === 'GMAIL_AUTH_EXPIRED') {
+        clearGoogleAccessToken();
+        onGmailServerStatusChange?.(false);
+      }
+      if (!res.ok || !data.success || !data.dataBase64) {
+        throw new Error(data.error || 'Failed to download attachment');
+      }
+      const binary = atob(data.dataBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: att.mimeType || 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = att.filename || 'attachment';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      setGmailError(err?.message || 'Failed to download attachment');
+    } finally {
+      setDownloadingAttachmentKey(null);
+    }
+  };
+
+  const handleSelectEmailFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    const maxAllowed = 5 - emailAttachments.length;
+    if (maxAllowed <= 0) {
+      setEmailFeedback('Maximum 5 attachments per email.');
+      return;
+    }
+    const next: Array<{ filename: string; mimeType: string; dataBase64: string; size: number }> = [];
+    for (const file of files.slice(0, maxAllowed)) {
+      if (file.size > 10 * 1024 * 1024) {
+        setEmailFeedback(`Skipped "${file.name}" (exceeds 10MB limit).`);
+        continue;
+      }
+      const dataBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || '');
+          const commaIdx = result.indexOf(',');
+          resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+        };
+        reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+        reader.readAsDataURL(file);
+      });
+      next.push({
+        filename: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        dataBase64,
+        size: file.size
+      });
+    }
+    if (next.length > 0) {
+      setEmailAttachments((prev) => [...prev, ...next].slice(0, 5));
     }
   };
 
@@ -481,12 +661,14 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     try {
       const res = await fetch('/api/comms/email/organize', {
         method: 'POST',
+        credentials: 'include',
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
         body: JSON.stringify({ messageId, operation })
       });
       const data = await res.json();
       if (res.status === 401 || data.errorCode === 'GMAIL_AUTH_EXPIRED') {
         clearGoogleAccessToken();
+        onGmailServerStatusChange?.(false);
       }
       if (!res.ok || !data.success) throw new Error(data.error || 'Organize failed');
       if (operation === 'trash') {
@@ -506,6 +688,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     try {
       const res = await fetch('/api/comms/email/draft', {
         method: 'POST',
+        credentials: 'include',
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
         body: JSON.stringify({
           to: emailTo.trim(),
@@ -513,12 +696,21 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
           body: emailBody.trim(),
           threadId: emailReplyThreadId,
           inReplyTo: emailReplyMessageId,
+          attachments:
+            emailAttachments.length > 0
+              ? emailAttachments.map(({ filename, mimeType, dataBase64 }) => ({
+                  filename,
+                  mimeType,
+                  dataBase64
+                }))
+              : undefined,
           idempotencyKey
         })
       });
       const data = await res.json();
       if (res.status === 401 || data.errorCode === 'GMAIL_AUTH_EXPIRED') {
         clearGoogleAccessToken();
+        onGmailServerStatusChange?.(false);
       }
       if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save draft');
       setEmailFeedback(`Saved Gmail draft via ${data.executionPath || 'direct_gmail_api'} (ID: ${data.providerMessageId || 'ok'}).`);
@@ -541,9 +733,11 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     } else {
       setSmsFeedback(null);
     }
+    const chosenProvider = smsProvider === 'auto' ? undefined : smsProvider;
     try {
       const res = await fetch('/api/comms/preview-context', {
         method: 'POST',
+        credentials: 'include',
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
         body: JSON.stringify({
           channel,
@@ -552,7 +746,11 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
           subject: channel === 'email' ? emailSubject.trim() || '(No Subject)' : undefined,
           body: bodyVal,
           threadId: channel === 'email' ? emailReplyThreadId : undefined,
-          inReplyTo: channel === 'email' ? emailReplyMessageId : undefined
+          inReplyTo: channel === 'email' ? emailReplyMessageId : undefined,
+          attachments:
+            channel === 'email' && emailAttachments.length > 0
+              ? emailAttachments.map((a) => a.filename)
+              : undefined
         })
       });
       const data = await res.json();
@@ -564,7 +762,19 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
         id: `ui_prev_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         channel: p.channel,
         action: p.action,
-        exactParams: p.exactParams,
+        exactParams: {
+          ...p.exactParams,
+          ...(channel === 'email' && emailAttachments.length > 0
+            ? {
+                attachmentPayloads: emailAttachments.map(({ filename, mimeType, dataBase64 }) => ({
+                  filename,
+                  mimeType,
+                  dataBase64
+                }))
+              }
+            : {}),
+          ...(channel === 'sms' && chosenProvider ? { provider: chosenProvider } : {})
+        },
         contextUsed: p.contextUsed,
         safety: p.safety,
         status: 'pending_approval',
@@ -591,6 +801,11 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     const targetBody = confirmedProposal ? confirmedProposal.exactParams.body : emailBody.trim();
     const targetThreadId = confirmedProposal ? confirmedProposal.exactParams.threadId : emailReplyThreadId;
     const targetInReplyTo = confirmedProposal ? confirmedProposal.exactParams.inReplyTo : emailReplyMessageId;
+    const targetAttachments = confirmedProposal
+      ? confirmedProposal.exactParams.attachmentPayloads
+      : emailAttachments.length > 0
+      ? emailAttachments.map(({ filename, mimeType, dataBase64 }) => ({ filename, mimeType, dataBase64 }))
+      : undefined;
     if (!targetTo || !targetBody || isSendingEmail) return;
     setIsSendingEmail(true);
     setEmailFeedback(null);
@@ -600,6 +815,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     try {
       const res = await fetch('/api/comms/email/send', {
         method: 'POST',
+        credentials: 'include',
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
         body: JSON.stringify({
           to: targetTo,
@@ -607,12 +823,14 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
           body: targetBody,
           threadId: targetThreadId,
           inReplyTo: targetInReplyTo,
+          attachments: targetAttachments,
           idempotencyKey
         })
       });
       const data = await res.json();
       if (res.status === 401 || data.errorCode === 'GMAIL_AUTH_EXPIRED') {
         clearGoogleAccessToken();
+        onGmailServerStatusChange?.(false);
       }
       if (!res.ok || !data.success) throw new Error(data.error || 'Send failed');
       setPendingCommsPreview(null);
@@ -621,6 +839,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       setEmailBody('');
       setEmailReplyThreadId(undefined);
       setEmailReplyMessageId(undefined);
+      setEmailAttachments([]);
       setEmailFeedback(
         `Email accepted by provider via ${data.executionPath || 'direct_gmail_api'} (state: ${data.deliveryState || 'provider_accepted'}, ID: ${data.providerMessageId || 'accepted'}; final recipient inbox delivery unverified).`
       );
@@ -637,6 +856,8 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       ? confirmedProposal.exactParams.resolvedRecipient || confirmedProposal.exactParams.to
       : smsTo.trim();
     const targetBody = confirmedProposal ? confirmedProposal.exactParams.body : smsBody.trim();
+    const targetProvider =
+      confirmedProposal?.exactParams.provider ?? (smsProvider === 'auto' ? undefined : smsProvider);
     if (!targetTo || !targetBody || isSendingSms) return;
     setIsSendingSms(true);
     setSmsFeedback(null);
@@ -645,8 +866,14 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     try {
       const res = await fetch('/api/comms/sms/send', {
         method: 'POST',
+        credentials: 'include',
         headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ to: targetTo, body: targetBody, idempotencyKey })
+        body: JSON.stringify({
+          to: targetTo,
+          body: targetBody,
+          ...(targetProvider ? { provider: targetProvider } : {}),
+          idempotencyKey
+        })
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'SMS send failed');
@@ -674,10 +901,64 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     try {
       await fetch(`/api/comms/sms/${encodeURIComponent(recordId)}/refresh-status`, {
         method: 'POST',
+        credentials: 'include',
         headers: getLaruaAuthHeaders()
       });
       await loadCommsOverview();
     } catch {}
+  };
+
+  const handleGenerateAndroidPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isPairingAndroid) return;
+    setIsPairingAndroid(true);
+    setAndroidFeedback(null);
+    try {
+      const res = await fetch('/api/comms/android/pair', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          name: pairingDeviceName.trim() || undefined,
+          phoneNumber: pairingPhone.trim() || undefined
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to generate pairing PIN');
+      setPairingResult({
+        pin: data.pin,
+        expiresAt: data.expiresAt,
+        instructions: data.instructions
+      });
+      setPairingDeviceName('');
+      setPairingPhone('');
+      await loadReceipts();
+    } catch (err: any) {
+      setAndroidFeedback(err?.message || 'Failed to generate Android pairing PIN');
+    } finally {
+      setIsPairingAndroid(false);
+    }
+  };
+
+  const handleRevokeAndroidDevice = async (deviceId: string) => {
+    if (revokingDeviceId) return;
+    setRevokingDeviceId(deviceId);
+    setAndroidFeedback(null);
+    try {
+      const res = await fetch(`/api/comms/android/devices/${encodeURIComponent(deviceId)}/revoke`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to revoke device');
+      setAndroidFeedback('Revoked Android companion device.');
+      await Promise.all([loadCommsOverview(), loadReceipts()]);
+    } catch (err: any) {
+      setAndroidFeedback(err?.message || 'Failed to revoke Android device');
+    } finally {
+      setRevokingDeviceId(null);
+    }
   };
 
   const handleSaveContact = async (e: React.FormEvent) => {
@@ -741,6 +1022,79 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       setReviewError(err?.message || 'Failed to obtain second opinion');
     } finally {
       setIsLoadingReview(false);
+    }
+  };
+
+  // --- Runtime, Policy & Task Ledger handlers ---
+  const handleRunRuntimeHeartbeatTick = async () => {
+    if (isRunningHeartbeatTick) return;
+    setIsRunningHeartbeatTick(true);
+    setRuntimeFeedback(null);
+    try {
+      const res = await fetch('/api/runtime/heartbeat', {
+        method: 'POST',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ force: true })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || data.message || 'Heartbeat tick failed');
+      setRuntimeFeedback(
+        `Tick recorded (${data.delivery?.source || 'manual_ui'}): recovered ${data.staleLeasesRecovered ?? 0} stale lease(s), processed ${data.workClaimedCount ?? 0} work item(s).`
+      );
+      await Promise.all([loadRuntimeAndPolicy(), loadTasks(), loadReceipts()]);
+    } catch (err: any) {
+      setRuntimeFeedback(err?.message || 'Failed to trigger heartbeat tick');
+    } finally {
+      setIsRunningHeartbeatTick(false);
+    }
+  };
+
+  const handlePatchStandingPolicy = async (patch: {
+    tiers?: Partial<StandingPermissionPolicy['tiers']>;
+    quietHours?: StandingPermissionPolicy['quietHours'];
+  }) => {
+    if (isSavingPolicy) return;
+    setIsSavingPolicy(true);
+    setRuntimeFeedback(null);
+    try {
+      const res = await fetch('/api/runtime/policy', {
+        method: 'PATCH',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(patch)
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || data.message || 'Failed to update policy');
+      if (data.policy) setStandingPolicy(data.policy);
+      setRuntimeFeedback('Standing permission policy saved.');
+      await loadReceipts();
+    } catch (err: any) {
+      setRuntimeFeedback(err?.message || 'Failed to update standing policy');
+    } finally {
+      setIsSavingPolicy(false);
+    }
+  };
+
+  const handleAnswerTaskQuestion = async (taskId: string, questionId: string) => {
+    const draftKey = `${taskId}:${questionId}`;
+    const answer = (taskAnswerDrafts[draftKey] || '').trim();
+    if (!answer || isSubmittingAnswerKey) return;
+    setIsSubmittingAnswerKey(draftKey);
+    setRuntimeFeedback(null);
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/answer`, {
+        method: 'POST',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ questionId, answer })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to submit answer');
+      setTaskAnswerDrafts((prev) => ({ ...prev, [draftKey]: '' }));
+      setRuntimeFeedback(`Recorded answer on task ${taskId}; blocked step restored to ready.`);
+      await Promise.all([loadTasks(), loadRuntimeAndPolicy()]);
+    } catch (err: any) {
+      setRuntimeFeedback(err?.message || 'Unable to submit answer');
+    } finally {
+      setIsSubmittingAnswerKey(null);
     }
   };
 
@@ -844,6 +1198,19 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
           >
             <ShieldAlert className="w-3.5 h-3.5" />
             <span>Second Opinion</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('runtime')}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border font-medium transition-colors cursor-pointer ${
+              subTab === 'runtime'
+                ? 'bg-purple-600 border-purple-500 text-white'
+                : 'bg-white/5 border-white/10 text-slate-300 hover:bg-white/10'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>Runtime &amp; Policy</span>
           </button>
         </div>
       </div>
@@ -1210,13 +1577,18 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       {/* SUBTAB 3: EMAIL & SMS COMMUNICATIONS */}
       {subTab === 'comms' && (
         <div className="space-y-4">
-          {/* Gmail Integration Section */}
+          {/* Authoritative Gmail Workspace Integration Card */}
           <div className="p-3.5 bg-white/[0.03] border border-white/10 rounded-xl space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="font-medium text-slate-100 flex items-center gap-1.5">
                   <Mail className="w-3.5 h-3.5 text-purple-300" />
                   <span>Gmail Workspace Integration</span>
+                  {isGmailConnected && (
+                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                      Connected{googleUserEmail ? ` · ${googleUserEmail}` : ''}
+                    </span>
+                  )}
                   {commsStatus?.gasRelay?.configured && (
                     <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
                       GAS Relay Ready
@@ -1224,15 +1596,15 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                   )}
                 </div>
                 <p className="text-[11px] text-slate-400 mt-0.5">
-                  {googleAccessToken
-                    ? `Connected in session${googleUserEmail ? ` as ${googleUserEmail}` : ''}. Direct Gmail API active${commsStatus?.gasRelay?.configured ? ' (GAS fallback relay available)' : ''}.`
+                  {isGmailConnected
+                    ? `Active Google OAuth session${googleUserEmail ? ` (${googleUserEmail})` : ''}. Direct Gmail API active${commsStatus?.gasRelay?.configured ? ' (GAS fallback relay available)' : ''}.`
                     : commsStatus?.gasRelay?.configured
-                    ? `No live Google OAuth token in tab; authenticated Google Apps Script relay (${commsStatus.gasRelay.relayHost || 'configured'}) is available as fallback.`
-                    : 'Connect your Google account in this session to allow reading, drafting, organizing, and sending Gmail messages.'}
+                    ? `No active Google OAuth token; authenticated Google Apps Script relay (${commsStatus.gasRelay.relayHost || 'configured'}) is available as fallback.`
+                    : 'Connect your Google account to read, search, summarize, draft, attach files, and send Gmail messages.'}
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                {googleAccessToken ? (
+                {isGmailConnected ? (
                   <>
                     <button
                       type="button"
@@ -1260,7 +1632,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
               </div>
             </div>
 
-            {(googleAccessToken || commsStatus?.gasRelay?.configured) && (
+            {(isGmailConnected || commsStatus?.gasRelay?.configured) && (
               <>
                 <div className="flex gap-2">
                   <input
@@ -1310,9 +1682,13 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                             <button
                               type="button"
                               onClick={() => {
+                                const matchingThreadMsg = [...selectedThreadMessages]
+                                  .reverse()
+                                  .find((tm) => tm.threadId === msg.threadId || tm.id === msg.id);
                                 setEmailTo(msg.from);
                                 setEmailSubject(msg.subject.startsWith('Re:') ? msg.subject : `Re: ${msg.subject}`);
                                 setEmailReplyThreadId(msg.threadId);
+                                setEmailReplyMessageId(matchingThreadMsg?.messageIdHeader);
                                 setEmailFeedback(null);
                               }}
                               className="px-2 py-1 bg-white/5 hover:bg-white/10 border border-white/10 rounded text-[10px] cursor-pointer"
@@ -1351,7 +1727,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                 )}
 
                 {selectedThreadMessages.length > 0 && (
-                  <div className="p-2.5 rounded-lg bg-black/30 border border-white/10 space-y-2 max-h-48 overflow-y-auto">
+                  <div className="p-2.5 rounded-lg bg-black/30 border border-white/10 space-y-2 max-h-60 overflow-y-auto">
                     <div className="flex items-center justify-between text-[11px] text-slate-300 font-medium">
                       <span>Thread Preview ({selectedThreadMessages.length} messages)</span>
                       <button
@@ -1363,11 +1739,51 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                       </button>
                     </div>
                     {selectedThreadMessages.map((tm) => (
-                      <div key={tm.id} className="p-2 rounded bg-[#18181F] border border-white/5 space-y-1">
-                        <div className="text-[10px] text-slate-400">
-                          <strong className="text-slate-200">{tm.from}</strong> · {tm.date}
+                      <div key={tm.id} className="p-2 rounded bg-[#18181F] border border-white/5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                          <div>
+                            <strong className="text-slate-200">{tm.from}</strong> · {tm.date}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEmailTo(tm.from);
+                              setEmailSubject(tm.subject?.startsWith('Re:') ? tm.subject : `Re: ${tm.subject || ''}`);
+                              setEmailReplyThreadId(tm.threadId);
+                              setEmailReplyMessageId(tm.messageIdHeader);
+                              setEmailFeedback(null);
+                            }}
+                            className="px-1.5 py-0.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded text-[10px] text-slate-200 cursor-pointer"
+                          >
+                            Reply
+                          </button>
                         </div>
                         <div className="text-[11px] text-slate-200 whitespace-pre-wrap">{tm.bodyText}</div>
+                        {tm.attachments && tm.attachments.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {tm.attachments.map((att, idx) => {
+                              const dlKey = `${tm.id}:${att.attachmentId || idx}`;
+                              const isDownloading = downloadingAttachmentKey === dlKey;
+                              return (
+                                <button
+                                  key={dlKey}
+                                  type="button"
+                                  disabled={!att.attachmentId || isDownloading}
+                                  onClick={() => handleDownloadEmailAttachment(tm.id, att)}
+                                  className="flex items-center gap-1 px-2 py-1 rounded bg-white/5 hover:bg-white/10 disabled:opacity-50 border border-white/10 text-[10px] text-indigo-200 cursor-pointer"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>{att.filename}</span>
+                                  {att.size > 0 && (
+                                    <span className="text-slate-400">
+                                      ({Math.max(1, Math.round(att.size / 1024))} KB)
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -1401,7 +1817,39 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                     placeholder="Write email message..."
                     className="w-full bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
                   />
+                  {emailAttachments.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {emailAttachments.map((att, idx) => (
+                        <span
+                          key={`${att.filename}-${idx}`}
+                          className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-white/5 border border-white/10 text-[10px] text-slate-200"
+                        >
+                          <Paperclip className="w-3 h-3 text-purple-300" />
+                          <span>{att.filename}</span>
+                          <span className="text-slate-400">({Math.max(1, Math.round(att.size / 1024))} KB)</span>
+                          <button
+                            type="button"
+                            onClick={() => setEmailAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                            className="text-slate-400 hover:text-white cursor-pointer"
+                            aria-label={`Remove ${att.filename}`}
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs text-slate-200 cursor-pointer">
+                      <Paperclip className="w-3.5 h-3.5" />
+                      <span>Attach Files</span>
+                      <input
+                        type="file"
+                        multiple
+                        onChange={handleSelectEmailFiles}
+                        className="hidden"
+                      />
+                    </label>
                     <button
                       type="button"
                       disabled={isSendingEmail || !emailTo.trim() || !emailBody.trim()}
@@ -1484,9 +1932,20 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                     </span>
                   </div>
                 )}
+                {pendingCommsPreview.channel === 'sms' && pendingCommsPreview.exactParams.provider && (
+                  <div>
+                    <span className="text-slate-400">Route: </span>
+                    <span className="text-cyan-300 font-mono">{pendingCommsPreview.exactParams.provider}</span>
+                  </div>
+                )}
                 {pendingCommsPreview.exactParams.threadId && (
                   <div className="text-[10px] font-mono text-slate-400">
                     Thread: {pendingCommsPreview.exactParams.threadId}
+                  </div>
+                )}
+                {pendingCommsPreview.exactParams.attachments.length > 0 && (
+                  <div className="text-[10px] text-purple-200">
+                    Attachments: {pendingCommsPreview.exactParams.attachments.join(', ')}
                   </div>
                 )}
                 <div className="pt-1 border-t border-white/10 text-slate-100 whitespace-pre-wrap">
@@ -1538,57 +1997,136 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
             </div>
           )}
 
-          {/* Google Account, SMS Gateway & Contacts Hub */}
+          {/* Android Companion Phone Bridge, SMS Messaging & Contacts Hub */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="p-3.5 bg-white/[0.03] border border-white/10 rounded-xl space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="font-medium text-slate-100 flex items-center gap-1.5">
-                  <Mail className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>Google Account &amp; Gmail</span>
+            <div className="p-3.5 bg-white/[0.03] border border-white/10 rounded-xl space-y-3">
+              {/* Android Companion Phone Bridge */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-medium text-slate-100 flex items-center gap-1.5">
+                    <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Google Messages (Android Companion)</span>
+                  </div>
+                  <span
+                    className={`font-mono text-[10px] px-2 py-0.5 rounded border ${
+                      (commsStatus?.androidCompanion?.activeDevicesCount || 0) > 0
+                        ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                        : (commsStatus?.androidCompanion?.pairedDevicesCount || 0) > 0
+                        ? 'bg-amber-500/15 border-amber-500/30 text-amber-200'
+                        : 'bg-white/5 border-white/10 text-slate-400'
+                    }`}
+                  >
+                    {(commsStatus?.androidCompanion?.activeDevicesCount || 0) > 0
+                      ? `${commsStatus?.androidCompanion?.activeDevicesCount} Active`
+                      : (commsStatus?.androidCompanion?.pairedDevicesCount || 0) > 0
+                      ? `${commsStatus?.androidCompanion?.pairedDevicesCount} Paired (Offline)`
+                      : 'Not Paired'}
+                    {(commsStatus?.androidCompanion?.outboxQueuedCount || 0) > 0
+                      ? ` · ${commsStatus?.androidCompanion?.outboxQueuedCount} Queued`
+                      : ''}
+                  </span>
                 </div>
-                <span
-                  className={`font-mono text-[10px] px-2 py-0.5 rounded border ${
-                    googleUserEmail
-                      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                      : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-200'
-                  }`}
-                >
-                  {googleUserEmail ? googleUserEmail : 'Google Sign-In Required'}
-                </span>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Google Messages has no cloud OAuth API, so SMS routes through your paired Android phone running <code className="font-mono text-slate-300">scripts/android_companion_bridge.ts</code> (Termux + Termux:API). Twilio stays optional as-is.
+                </p>
+                <form onSubmit={handleGenerateAndroidPin} className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    value={pairingDeviceName}
+                    onChange={(e) => setPairingDeviceName(e.target.value)}
+                    placeholder="Device name (optional)"
+                    className="bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-white"
+                  />
+                  <input
+                    type="text"
+                    value={pairingPhone}
+                    onChange={(e) => setPairingPhone(e.target.value)}
+                    placeholder="Phone +1... (optional)"
+                    className="bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-white"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isPairingAndroid}
+                    className="sm:col-span-2 flex items-center justify-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
+                  >
+                    <Smartphone className="w-3.5 h-3.5" />
+                    <span>{isPairingAndroid ? 'Generating PIN...' : 'Pair Android Phone'}</span>
+                  </button>
+                </form>
+
+                {pairingResult && (
+                  <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 space-y-1 text-[11px]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-emerald-200 font-medium">Pairing PIN (15 min):</span>
+                      <span className="font-mono text-sm font-semibold tracking-widest text-white">
+                        {pairingResult.pin}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-emerald-100/80">{pairingResult.instructions}</div>
+                    <div className="text-[10px] font-mono text-slate-300 break-all">
+                      CLI: npx tsx scripts/android_companion_bridge.ts
+                    </div>
+                  </div>
+                )}
+
+                {androidFeedback && <div className="text-[11px] text-emerald-300">{androidFeedback}</div>}
+
+                {commsStatus?.androidCompanion?.devices && commsStatus.androidCompanion.devices.length > 0 && (
+                  <div className="space-y-1 max-h-32 overflow-y-auto pr-1">
+                    {commsStatus.androidCompanion.devices.map((dev) => (
+                      <div
+                        key={dev.id}
+                        className="p-2 rounded bg-[#18181F] border border-white/10 flex items-center justify-between gap-2 text-[10px]"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-slate-100 truncate">
+                            {dev.name} {dev.phoneNumber ? `· ${dev.phoneNumber}` : ''}
+                          </div>
+                          <div className="text-slate-400 truncate">
+                            Status: {dev.status}
+                            {typeof dev.batteryPercent === 'number'
+                              ? ` · ${dev.batteryPercent}%${dev.isCharging ? ' (charging)' : ''}`
+                              : ''}
+                            {dev.networkType ? ` · ${dev.networkType}` : ''}
+                          </div>
+                        </div>
+                        {dev.status !== 'revoked' && (
+                          <button
+                            type="button"
+                            disabled={revokingDeviceId === dev.id}
+                            onClick={() => handleRevokeAndroidDevice(dev.id)}
+                            className="px-2 py-0.5 rounded bg-white/5 hover:bg-red-500/20 text-slate-300 hover:text-red-200 cursor-pointer shrink-0"
+                          >
+                            {revokingDeviceId === dev.id ? '...' : 'Revoke'}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
-              <p className="text-[11px] text-slate-400 leading-relaxed">
-                Read, search, summarize, draft, and organize Gmail immediately after Google sign-in. Outbound sends and replies show exact parameters for your confirmation first.
-              </p>
-              {googleUserEmail ? (
-                <div className="flex items-center gap-2 pt-1">
-                  <span className="inline-block w-2 h-2 rounded-full bg-emerald-400" />
-                  <span className="text-xs text-emerald-300 font-medium">Gmail Active &amp; Ready</span>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onGoogleSignIn}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium cursor-pointer"
-                >
-                  <span>Connect Google Account</span>
-                </button>
-              )}
 
               {/* SMS Messaging Form */}
-              <div className="pt-2.5 mt-2.5 border-t border-white/10 space-y-2">
-                <div className="flex items-center justify-between gap-2">
+              <div className="pt-2.5 border-t border-white/10 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-medium text-slate-100 flex items-center gap-1.5">
                     <MessageSquare className="w-3.5 h-3.5 text-cyan-400" />
                     <span>SMS Messaging</span>
                   </div>
                   <span
                     className={`font-mono text-[10px] px-2 py-0.5 rounded border ${
-                      commsStatus?.sms?.configured || commsStatus?.gasRelay?.configured
+                      (commsStatus?.androidCompanion?.pairedDevicesCount || 0) > 0 ||
+                      commsStatus?.sms?.configured ||
+                      commsStatus?.gasRelay?.configured
                         ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
                         : 'bg-amber-500/15 border-amber-500/30 text-amber-200'
                     }`}
                   >
-                    {commsStatus?.sms?.configured
+                    {(commsStatus?.androidCompanion?.pairedDevicesCount || 0) > 0 && commsStatus?.sms?.configured
+                      ? 'Android + Twilio Ready'
+                      : (commsStatus?.androidCompanion?.pairedDevicesCount || 0) > 0
+                      ? 'Android Companion Ready'
+                      : commsStatus?.sms?.configured
                       ? `Twilio ${commsStatus.sms.fromNumberMasked || 'Ready'}`
                       : commsStatus?.gasRelay?.configured
                       ? 'GAS Relay Ready'
@@ -1596,16 +2134,27 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Uses Twilio SMS (or configured GAS relay). Google Messages / native phone-number SMS is not supported without a dedicated bridge.
+                  Auto-routes through your paired Google Messages Android phone when connected, with optional Twilio or GAS relay fallback.
                 </p>
                 <form onSubmit={handleSendSms} className="space-y-1.5">
-                  <input
-                    type="text"
-                    value={smsTo}
-                    onChange={(e) => setSmsTo(e.target.value)}
-                    placeholder="Phone (+1...) or contact name"
-                    className="w-full bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
-                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                    <input
+                      type="text"
+                      value={smsTo}
+                      onChange={(e) => setSmsTo(e.target.value)}
+                      placeholder="Phone (+1...) or contact name"
+                      className="sm:col-span-2 bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                    />
+                    <select
+                      value={smsProvider}
+                      onChange={(e) => setSmsProvider(e.target.value as 'auto' | 'android' | 'twilio')}
+                      className="bg-[#18181F] border border-white/10 rounded-lg px-2 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value="auto">Auto Route</option>
+                      <option value="android">Android Phone</option>
+                      <option value="twilio">Twilio SMS</option>
+                    </select>
+                  </div>
                   <textarea
                     rows={2}
                     value={smsBody}
@@ -2256,6 +2805,400 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                   </div>
                 );
               })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SUBTAB 7: RUNTIME, HEARTBEAT, POLICY & DURABLE LEDGERS */}
+      {subTab === 'runtime' && (
+        <div className="space-y-4">
+          {/* Heartbeat Verification Card */}
+          <div className="p-4 bg-white/[0.03] border border-white/10 rounded-xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                  <Activity className="w-4 h-4 text-indigo-300" />
+                  <span>Heartbeat &amp; Lease Recovery</span>
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Verifies live in-process executive ticks and external authenticated cron pings (<span className="font-mono text-slate-300">POST /api/runtime/heartbeat</span>).
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isLoadingRuntime}
+                  onClick={loadRuntimeAndPolicy}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-[11px] cursor-pointer disabled:opacity-50"
+                >
+                  Refresh
+                </button>
+                <button
+                  type="button"
+                  disabled={isRunningHeartbeatTick}
+                  onClick={handleRunRuntimeHeartbeatTick}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-medium text-[11px] cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRunningHeartbeatTick ? 'animate-spin' : ''}`} />
+                  <span>{isRunningHeartbeatTick ? 'Running Tick...' : 'Run Heartbeat Tick'}</span>
+                </button>
+              </div>
+            </div>
+
+            {runtimeFeedback && (
+              <div className="px-3 py-2 rounded-lg bg-indigo-950/30 border border-indigo-500/25 text-indigo-200 text-[11px]">
+                {runtimeFeedback}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+              <div className="p-2.5 rounded-lg bg-[#18181F] border border-white/8 space-y-1">
+                <div className="text-slate-400">In-Process Loop</div>
+                <div className={`font-mono tabular-nums font-medium ${heartbeatStatus?.inProcessLoopActive ? 'text-emerald-300' : 'text-amber-300'}`}>
+                  {heartbeatStatus?.inProcessLoopActive ? 'ACTIVE' : 'STOPPED'} ({heartbeatStatus?.totalInProcessCount ?? 0})
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-[#18181F] border border-white/8 space-y-1">
+                <div className="text-slate-400">External HTTP Cron</div>
+                <div className={`font-mono tabular-nums font-medium ${heartbeatStatus?.externalDeliveryVerified ? 'text-emerald-300' : 'text-slate-300'}`}>
+                  {heartbeatStatus?.externalDeliveryVerified
+                    ? `VERIFIED (${heartbeatStatus.totalExternalHttpCount})`
+                    : 'UNVERIFIED (0 pings)'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-[#18181F] border border-white/8 space-y-1">
+                <div className="text-slate-400">Leases &amp; Recoveries</div>
+                <div className="font-mono tabular-nums font-medium text-slate-100">
+                  {(heartbeatStatus?.activeQueueLeasesCount ?? 0) + (heartbeatStatus?.activeTaskLeasesCount ?? 0)} active · {heartbeatStatus?.totalStaleLeasesRecovered ?? 0} reclaimed
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-[#18181F] border border-white/8 space-y-1">
+                <div className="text-slate-400">Window Integrity</div>
+                <div className="font-mono tabular-nums font-medium text-slate-100">
+                  {heartbeatStatus?.totalIdempotentSkips ?? 0} deduped · {heartbeatStatus?.missedWindowsDetected ?? 0} missed
+                </div>
+              </div>
+            </div>
+
+            <div className="text-[11px] font-mono text-slate-400 bg-black/25 border border-white/8 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                External Secret (<span className="text-slate-200">LARUA_HEARTBEAT_SECRET</span>):{' '}
+                <span className={heartbeatStatus?.externalSecretConfigured ? 'text-emerald-300' : 'text-amber-300'}>
+                  {heartbeatStatus?.externalSecretConfigured ? 'CONFIGURED' : 'NOT SET'}
+                </span>
+              </span>
+              <span className="tabular-nums">
+                Last External Ping: {heartbeatStatus?.lastExternalHttpAt ? new Date(heartbeatStatus.lastExternalHttpAt).toLocaleString() : 'Never'}
+              </span>
+            </div>
+
+            {/* Recent Deliveries & Idempotent Windows */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-slate-300 uppercase tracking-wider">Recent Heartbeat Deliveries</div>
+                {(!heartbeatStatus?.recentDeliveries || heartbeatStatus.recentDeliveries.length === 0) ? (
+                  <div className="p-3 rounded-lg bg-[#18181F] border border-white/8 text-[11px] text-slate-500">
+                    No heartbeat deliveries persisted yet.
+                  </div>
+                ) : (
+                  <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
+                    {heartbeatStatus.recentDeliveries.slice(0, 10).map((d) => (
+                      <div key={d.id} className="px-2.5 py-1.5 rounded bg-[#18181F] border border-white/8 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="uppercase text-indigo-300">{d.source}</span>
+                          {d.skippedDuplicate && <span className="text-amber-300">[dedup]</span>}
+                          <span className="text-slate-400 truncate">
+                            rec:{d.staleLeasesRecovered} work:{d.workClaimedCount} {d.durationMs}ms
+                          </span>
+                        </div>
+                        <span className="text-slate-500 shrink-0">{new Date(d.timestamp).toLocaleTimeString()}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-slate-300 uppercase tracking-wider">Idempotency Window Log</div>
+                {idempotencyRecords.length === 0 ? (
+                  <div className="p-3 rounded-lg bg-[#18181F] border border-white/8 text-[11px] text-slate-500">
+                    No scheduled window claims recorded yet.
+                  </div>
+                ) : (
+                  <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
+                    {idempotencyRecords.slice(0, 10).map((rec, idx) => (
+                      <div key={`${rec.key}:${idx}`} className="px-2.5 py-1.5 rounded bg-[#18181F] border border-white/8 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                        <div className="min-w-0">
+                          <span className="text-slate-200">{rec.jobKind}</span>
+                          <span className={`ml-2 ${rec.status === 'completed' ? 'text-emerald-300' : 'text-amber-300'}`}>
+                            {rec.status}
+                          </span>
+                        </div>
+                        <span className="text-slate-500 shrink-0">{new Date(rec.executedAt).toLocaleTimeString()}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Standing Permission Policy Card */}
+          <div className="p-4 bg-white/[0.03] border border-white/10 rounded-xl space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-300" />
+                <span>Standing Permission Policy</span>
+              </h3>
+              {standingPolicy && (
+                <span className="text-[10px] font-mono text-slate-400 tabular-nums">
+                  Updated {new Date(standingPolicy.updatedAt).toLocaleString()}
+                </span>
+              )}
+            </div>
+
+            {standingPolicy && (
+              <div className="space-y-2.5">
+                <label className="flex items-start justify-between gap-3 p-3 rounded-lg bg-[#18181F] border border-white/8 cursor-pointer">
+                  <div>
+                    <div className="font-medium text-slate-100">Tier 1 — Autonomous Internal Operations</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      Diagnostics, memory reads/writes, web search, reminders, logistics planning, email reads/drafts.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    disabled={isSavingPolicy}
+                    checked={standingPolicy.tiers.autonomousInternal}
+                    onChange={(e) =>
+                      handlePatchStandingPolicy({
+                        tiers: { autonomousInternal: e.target.checked }
+                      })
+                    }
+                    className="mt-1 accent-purple-500 cursor-pointer"
+                  />
+                </label>
+
+                <label className="flex items-start justify-between gap-3 p-3 rounded-lg bg-[#18181F] border border-white/8 cursor-pointer">
+                  <div>
+                    <div className="font-medium text-slate-100">Tier 2 — Owner-Authorized Workspace Actions</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      File writes, moves, restores, and allowlisted workspace commands in background tasks.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    disabled={isSavingPolicy}
+                    checked={standingPolicy.tiers.ownerAuthorizedWorkspace}
+                    onChange={(e) =>
+                      handlePatchStandingPolicy({
+                        tiers: { ownerAuthorizedWorkspace: e.target.checked }
+                      })
+                    }
+                    className="mt-1 accent-purple-500 cursor-pointer"
+                  />
+                </label>
+
+                <div className="p-3 rounded-lg bg-amber-950/20 border border-amber-500/25 space-y-1">
+                  <div className="font-medium text-amber-200 flex items-center justify-between gap-2">
+                    <span>Tier 3 — Explicit Approval External Sends (Locked)</span>
+                    <span className="font-mono text-[10px] uppercase text-amber-300">Always Required</span>
+                  </div>
+                  <ul className="text-[11px] text-amber-100/80 space-y-0.5 list-disc pl-4">
+                    {standingPolicy.immutableGuardrails.map((g, i) => (
+                      <li key={i}>{g}</li>
+                    ))}
+                  </ul>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-[#18181F] border border-white/8 text-[11px]">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={isSavingPolicy}
+                      checked={Boolean(standingPolicy.quietHours?.enabled)}
+                      onChange={(e) =>
+                        handlePatchStandingPolicy({
+                          quietHours: {
+                            enabled: e.target.checked,
+                            startHour: standingPolicy.quietHours?.startHour ?? 22,
+                            endHour: standingPolicy.quietHours?.endHour ?? 7
+                          }
+                        })
+                      }
+                      className="accent-purple-500 cursor-pointer"
+                    />
+                    <span className="text-slate-200 font-medium">Quiet Hours Outbound Deferral</span>
+                  </label>
+                  <div className="flex items-center gap-2 font-mono tabular-nums text-slate-300">
+                    <span>From</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      disabled={isSavingPolicy}
+                      value={standingPolicy.quietHours?.startHour ?? 22}
+                      onChange={(e) =>
+                        handlePatchStandingPolicy({
+                          quietHours: {
+                            enabled: Boolean(standingPolicy.quietHours?.enabled),
+                            startHour: Number(e.target.value) || 0,
+                            endHour: standingPolicy.quietHours?.endHour ?? 7
+                          }
+                        })
+                      }
+                      className="w-14 bg-black/30 border border-white/10 rounded px-2 py-1 text-slate-100"
+                    />
+                    <span>to</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      disabled={isSavingPolicy}
+                      value={standingPolicy.quietHours?.endHour ?? 7}
+                      onChange={(e) =>
+                        handlePatchStandingPolicy({
+                          quietHours: {
+                            enabled: Boolean(standingPolicy.quietHours?.enabled),
+                            startHour: standingPolicy.quietHours?.startHour ?? 22,
+                            endHour: Number(e.target.value) || 0
+                          }
+                        })
+                      }
+                      className="w-14 bg-black/30 border border-white/10 rounded px-2 py-1 text-slate-100"
+                    />
+                    <span>hrs</span>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Cross-Session Durable Task Ledgers */}
+          <div className="p-4 bg-white/[0.03] border border-white/10 rounded-xl space-y-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">Durable Task Ledgers</h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Cross-session task evidence, policy evaluations, failure recovery history, and unresolved blocking questions.
+              </p>
+            </div>
+
+            {tasks.length === 0 ? (
+              <div className="p-4 rounded-lg bg-[#18181F] border border-white/8 text-[11px] text-slate-500 text-center">
+                No bounded task ledgers recorded yet.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {tasks.map((task) => {
+                  const isExpanded = expandedLedgerTaskId === task.id;
+                  const openQuestions = (task.unresolvedQuestions || []).filter((q) => !q.resolvedAt);
+                  return (
+                    <div key={task.id} className="p-3 rounded-lg bg-[#18181F] border border-white/8 space-y-2">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="font-medium text-slate-100">{task.objective}</div>
+                          <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono tabular-nums text-slate-400">
+                            <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 uppercase text-slate-200">
+                              {task.status}
+                            </span>
+                            <span>Steps: {task.stepsExecuted}/{task.maxSteps}</span>
+                            <span>Evidence: {task.evidence?.length ?? 0}</span>
+                            <span>Recoveries: {task.leaseRecoveryCount ?? 0}</span>
+                            {openQuestions.length > 0 && (
+                              <span className="text-amber-300">{openQuestions.length} open question(s)</span>
+                            )}
+                          </div>
+                          {task.nextEligibleAction && (
+                            <div className="text-[11px] text-indigo-300 font-mono tabular-nums">
+                              Next: {task.nextEligibleAction.kind}
+                              {task.nextEligibleAction.title ? ` — ${task.nextEligibleAction.title}` : ''}
+                              {task.nextEligibleAction.blockingReason ? ` (${task.nextEligibleAction.blockingReason})` : ''}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedLedgerTaskId(isExpanded ? null : task.id)}
+                          className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-[11px] cursor-pointer shrink-0"
+                        >
+                          {isExpanded ? 'Hide Ledger' : 'Inspect Ledger'}
+                        </button>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="pt-2 border-t border-white/8 space-y-2.5 text-[11px]">
+                          {openQuestions.length > 0 && (
+                            <div className="space-y-1.5">
+                              <div className="font-medium text-amber-200">Unresolved Questions</div>
+                              {openQuestions.map((q) => {
+                                const draftKey = `${task.id}:${q.id}`;
+                                return (
+                                  <div key={q.id} className="p-2 rounded bg-amber-950/20 border border-amber-500/25 space-y-1.5">
+                                    <div className="text-amber-100">{q.question}</div>
+                                    <div className="flex items-center gap-2">
+                                      <input
+                                        type="text"
+                                        value={taskAnswerDrafts[draftKey] || ''}
+                                        onChange={(e) =>
+                                          setTaskAnswerDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
+                                        }
+                                        placeholder="Provide clarification or authorization note..."
+                                        className="flex-1 bg-black/30 border border-white/10 rounded px-2 py-1 text-slate-100 text-[11px]"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={!(taskAnswerDrafts[draftKey] || '').trim() || isSubmittingAnswerKey === draftKey}
+                                        onClick={() => handleAnswerTaskQuestion(task.id, q.id)}
+                                        className="px-2.5 py-1 rounded bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-medium cursor-pointer"
+                                      >
+                                        Answer &amp; Resume
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {task.evidence && task.evidence.length > 0 && (
+                            <div className="space-y-1">
+                              <div className="font-medium text-slate-300">Evidence ({task.evidence.length})</div>
+                              {task.evidence.slice(-5).map((ev) => (
+                                <div key={ev.id} className="px-2 py-1 rounded bg-black/25 border border-white/5 font-mono text-[10px] text-slate-300">
+                                  [{ev.toolName}] {ev.summary}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {task.permissionsSnapshot && task.permissionsSnapshot.length > 0 && (
+                            <div className="space-y-1">
+                              <div className="font-medium text-slate-300">Policy Evaluations</div>
+                              {task.permissionsSnapshot.slice(-5).map((perm, idx) => (
+                                <div key={`${perm.stepId}:${idx}`} className="px-2 py-1 rounded bg-black/25 border border-white/5 font-mono text-[10px] text-slate-400">
+                                  {perm.toolName} · {perm.tier} → <span className="text-slate-200">{perm.decision}</span> ({perm.reason})
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {task.failures && task.failures.length > 0 && (
+                            <div className="space-y-1">
+                              <div className="font-medium text-red-300">Failure &amp; Lease History</div>
+                              {task.failures.slice(-5).map((f) => (
+                                <div key={f.id} className="px-2 py-1 rounded bg-red-950/20 border border-red-500/20 font-mono text-[10px] text-red-200">
+                                  {f.toolName} [{f.errorCode || (f.recoverable ? 'recoverable' : 'fatal')}] — {f.error} ({f.recoveryAction || 'logged'})
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         </div>

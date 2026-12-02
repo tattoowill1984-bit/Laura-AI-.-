@@ -58,8 +58,14 @@ export interface RuntimeWorkItem {
   updatedAt: string;
   lastError?: string;
   receiptId?: string;
+  leaseOwner?: string;
+  leaseToken?: string;
+  leaseExpiresAt?: string;
+  lastHeartbeatAt?: string;
   payload?: Record<string, unknown>;
 }
+
+const DEFAULT_WORK_LEASE_MS = 120_000;
 
 const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const EVENTS_FILENAME = 'runtime_events.json';
@@ -241,7 +247,8 @@ export function enqueueRuntimeWork(
 
 export function claimNextRuntimeWorkItem(
   nowMs = Date.now(),
-  customBaseDir?: string
+  customBaseDir?: string,
+  options: { workerId?: string; leaseDurationMs?: number } = {}
 ): RuntimeWorkItem | null {
   const { queueFile } = resolvePaths(customBaseDir);
   const queue = readJsonArray<RuntimeWorkItem>(queueFile);
@@ -253,15 +260,45 @@ export function claimNextRuntimeWorkItem(
 
   if (idx === -1) return null;
 
+  const leaseMs = Math.max(5_000, Math.min(options.leaseDurationMs ?? DEFAULT_WORK_LEASE_MS, 15 * 60_000));
+  const nowIso = new Date(nowMs).toISOString();
   const claimed: RuntimeWorkItem = {
     ...queue[idx],
     status: 'processing',
     attempts: queue[idx].attempts + 1,
-    updatedAt: new Date(nowMs).toISOString()
+    updatedAt: nowIso,
+    leaseOwner: options.workerId || `worker_pid_${process.pid}`,
+    leaseToken: `wl_${crypto.randomBytes(6).toString('hex')}`,
+    leaseExpiresAt: new Date(nowMs + leaseMs).toISOString(),
+    lastHeartbeatAt: nowIso
   };
   queue[idx] = claimed;
   safeWriteJsonAtomic(queueFile, queue);
   return claimed;
+}
+
+export function renewRuntimeWorkLease(
+  workId: string,
+  leaseToken: string,
+  extendMs = DEFAULT_WORK_LEASE_MS,
+  customBaseDir?: string
+): boolean {
+  const { queueFile } = resolvePaths(customBaseDir);
+  const queue = readJsonArray<RuntimeWorkItem>(queueFile);
+  const idx = queue.findIndex(
+    (q) => q.id === workId && q.status === 'processing' && q.leaseToken === leaseToken
+  );
+  if (idx === -1) return false;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  queue[idx] = {
+    ...queue[idx],
+    lastHeartbeatAt: nowIso,
+    leaseExpiresAt: new Date(nowMs + Math.max(5_000, extendMs)).toISOString(),
+    updatedAt: nowIso
+  };
+  safeWriteJsonAtomic(queueFile, queue);
+  return true;
 }
 
 export function finishRuntimeWorkItem(
@@ -288,6 +325,9 @@ export function finishRuntimeWorkItem(
     ...current,
     status: outcome.success ? 'completed' : canRetry ? 'queued' : 'failed',
     updatedAt: new Date(nowMs).toISOString(),
+    leaseOwner: undefined,
+    leaseToken: undefined,
+    leaseExpiresAt: undefined,
     ...(outcome.error ? { lastError: outcome.error.slice(0, 300) } : {}),
     ...(outcome.receiptId ? { receiptId: outcome.receiptId } : {}),
     ...(canRetry
@@ -304,6 +344,81 @@ export function finishRuntimeWorkItem(
   return updated;
 }
 
+export function recoverStaleRuntimeWorkLeases(
+  nowMs = Date.now(),
+  customBaseDir?: string
+): { recoveredCount: number; failedCount: number; recoveredIds: string[] } {
+  const { queueFile } = resolvePaths(customBaseDir);
+  const queue = readJsonArray<RuntimeWorkItem>(queueFile);
+  let recoveredCount = 0;
+  let failedCount = 0;
+  const recoveredIds: string[] = [];
+  const nowIso = new Date(nowMs).toISOString();
+
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i];
+    if (item.status !== 'processing') continue;
+    const expiresMs = item.leaseExpiresAt
+      ? Date.parse(item.leaseExpiresAt)
+      : Date.parse(item.updatedAt) + DEFAULT_WORK_LEASE_MS;
+    if (Number.isNaN(expiresMs) || expiresMs <= nowMs) {
+      if (item.attempts >= item.maxAttempts) {
+        queue[i] = {
+          ...item,
+          status: 'failed',
+          leaseOwner: undefined,
+          leaseToken: undefined,
+          leaseExpiresAt: undefined,
+          updatedAt: nowIso,
+          lastError: 'Lease expired repeatedly and reached maxAttempts budget.'
+        };
+        failedCount++;
+      } else {
+        queue[i] = {
+          ...item,
+          status: 'queued',
+          leaseOwner: undefined,
+          leaseToken: undefined,
+          leaseExpiresAt: undefined,
+          nextRunAt: nowIso,
+          updatedAt: nowIso,
+          lastError: 'Stale worker lease expired; reclaimed automatically for retry.'
+        };
+        recoveredCount++;
+      }
+      recoveredIds.push(item.id);
+    }
+  }
+
+  if (recoveredIds.length > 0) {
+    safeWriteJsonAtomic(queueFile, queue);
+    emitRuntimeEvent(
+      {
+        type: 'recovery',
+        subtype: 'stale_queue_lease_recovery',
+        source: 'assistant_runtime_bus',
+        provenance: 'Periodic stale-lease recovery scan',
+        executionStatus: 'recovered',
+        summary: `Reclaimed ${recoveredCount} stale queue lease(s) (${failedCount} exhausted budget)`,
+        payload: { recoveredCount, failedCount, recoveredIds }
+      },
+      customBaseDir
+    );
+  }
+
+  return { recoveredCount, failedCount, recoveredIds };
+}
+
+export function countActiveRuntimeWorkLeases(nowMs = Date.now(), customBaseDir?: string): number {
+  const { queueFile } = resolvePaths(customBaseDir);
+  const queue = readJsonArray<RuntimeWorkItem>(queueFile);
+  return queue.filter((q) => {
+    if (q.status !== 'processing') return false;
+    const exp = q.leaseExpiresAt ? Date.parse(q.leaseExpiresAt) : NaN;
+    return !Number.isFinite(exp) || exp > nowMs;
+  }).length;
+}
+
 export function recoverInterruptedRuntimeWork(customBaseDir?: string): number {
   const { queueFile } = resolvePaths(customBaseDir);
   const queue = readJsonArray<RuntimeWorkItem>(queueFile);
@@ -315,6 +430,9 @@ export function recoverInterruptedRuntimeWork(customBaseDir?: string): number {
       queue[i] = {
         ...queue[i],
         status: 'queued',
+        leaseOwner: undefined,
+        leaseToken: undefined,
+        leaseExpiresAt: undefined,
         nextRunAt: nowIso,
         updatedAt: nowIso,
         lastError: 'Interrupted while processing; re-queued cleanly after startup recovery'

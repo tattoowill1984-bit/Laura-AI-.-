@@ -385,6 +385,23 @@ export interface MemorySearchOptions {
   status?: 'active' | 'archived' | 'superseded' | 'all';
   limit?: number;
   minConfidence?: number;
+  sinceMs?: number;
+  untilMs?: number;
+  nowMs?: number;
+}
+
+function formatMemoryRelativeAge(isoOrMs: string | number | undefined, nowMs: number): string {
+  if (!isoOrMs) return 'unknown age';
+  const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs);
+  if (!Number.isFinite(ms)) return 'unknown age';
+  const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  const diffDays = Math.floor(diffHours / 24);
+  return `${diffDays}d ago`;
 }
 
 export function searchMemories(options: MemorySearchOptions = {}): MemorySearchResult[] {
@@ -402,7 +419,10 @@ export function searchMemories(options: MemorySearchOptions = {}): MemorySearchR
   const normalizedQuery = query.trim().toLowerCase();
 
   const results: MemorySearchResult[] = [];
-  const nowMs = Date.now();
+  const nowMs = typeof options.nowMs === 'number' ? options.nowMs : Date.now();
+  const hasTemporalQueryCue = /\b(recent|latest|today|yesterday|earlier|just now|this week|current|now)\b/i.test(
+    query
+  );
 
   for (const item of store.items) {
     // Status filter
@@ -413,6 +433,11 @@ export function searchMemories(options: MemorySearchOptions = {}): MemorySearchR
 
     // Confidence filter
     if (item.confidence < minConfidence) continue;
+
+    // Time window filter
+    const itemMs = Date.parse(item.updatedAt || item.createdAt);
+    if (typeof options.sinceMs === 'number' && (!Number.isFinite(itemMs) || itemMs < options.sinceMs)) continue;
+    if (typeof options.untilMs === 'number' && (!Number.isFinite(itemMs) || itemMs > options.untilMs)) continue;
 
     // Tag filter
     if (tags && tags.length > 0) {
@@ -473,11 +498,20 @@ export function searchMemories(options: MemorySearchOptions = {}): MemorySearchR
       relevanceScore += 15;
     }
 
-    // Recency decay: slight penalty for very old unpinned items
-    if (!item.pinned && item.updatedAt) {
-      const ageHours = (nowMs - new Date(item.updatedAt).getTime()) / (1000 * 3600);
-      if (ageHours > 720) { // > 30 days
-        relevanceScore = Math.max(10, relevanceScore - 5);
+    // Tiered recency & staleness calibration
+    if (Number.isFinite(itemMs)) {
+      const ageHours = Math.max(0, (nowMs - itemMs) / (1000 * 3600));
+      const recencyMultiplier = hasTemporalQueryCue ? 1.5 : 1.0;
+      if (ageHours <= 1) {
+        relevanceScore += Math.round(8 * recencyMultiplier);
+      } else if (ageHours <= 24) {
+        relevanceScore += Math.round(5 * recencyMultiplier);
+      } else if (ageHours <= 168) {
+        relevanceScore += Math.round(2 * recencyMultiplier);
+      } else if (!item.pinned && ageHours > 24 * 90) {
+        relevanceScore = Math.max(8, relevanceScore - 10);
+      } else if (!item.pinned && ageHours > 24 * 30) {
+        relevanceScore = Math.max(10, relevanceScore - 6);
       }
     }
 
@@ -1303,11 +1337,12 @@ export function importMemoryVault(
  * Formulates a rich, structured memory context to inject into prompt system/context
  * strictly distinguishing Verified Facts, User Statements, Project Decisions, and Inferences.
  */
-export function getMemoryPromptContext(userPrompt: string, maxItems: number = 6): string {
+export function getMemoryPromptContext(userPrompt: string, maxItems: number = 6, nowMs: number = Date.now()): string {
   const matches = searchMemories({
     query: userPrompt,
     status: 'active',
-    limit: maxItems
+    limit: maxItems,
+    nowMs
   });
 
   if (matches.length === 0) {
@@ -1315,21 +1350,26 @@ export function getMemoryPromptContext(userPrompt: string, maxItems: number = 6)
   }
 
   let block = `\n\n[Larua Persistent Memory Vault - Verified Continuity & Provenance]:\n`;
-  block += `The following items have been retrieved from your persistent local memory. Adhere strictly to the epistemic distinction:\n`;
+  block += `The following items have been retrieved from your persistent local memory. Adhere strictly to epistemic status AND temporal freshness:\n`;
 
   for (const m of matches) {
     const item = m.item;
     const label = item.type.replace('_', ' ');
     const confPct = Math.round((item.confidence || 1.0) * 100);
+    const refIso = item.updatedAt || item.createdAt;
+    const refMs = Date.parse(refIso);
+    const ageLabel = formatMemoryRelativeAge(refIso, nowMs);
+    const staleTag =
+      !item.pinned && Number.isFinite(refMs) && nowMs - refMs > 30 * 86_400_000 ? ' | AGING>30d' : '';
 
     // Track recall
-    item.lastRecalledAt = new Date().toISOString();
+    item.lastRecalledAt = new Date(nowMs).toISOString();
     item.accessCount = (item.accessCount || 0) + 1;
 
-    block += `• [${label}] (Key: ${item.key}, Confidence: ${confPct}%, Source: ${item.provenance.source}):\n  "${item.content}"\n`;
+    block += `• [${label} | Updated ${ageLabel}${staleTag}] (Key: ${item.key}, Confidence: ${confPct}%, Source: ${item.provenance.source}, Recorded: ${refIso}):\n  "${item.content}"\n`;
   }
 
-  block += `RULE: Never contradict a USER STATEMENT or PROJECT DECISION. Never present an INFERENCE or UNCERTAIN item as established fact without verification.\n`;
+  block += `RULE: Never contradict a USER STATEMENT or PROJECT DECISION. Never present an INFERENCE or UNCERTAIN item as established fact without verification. Weigh older unpinned items against newer updates.\n`;
 
   // Update access count asynchronously in store
   const store = loadUnifiedMemoryStore();

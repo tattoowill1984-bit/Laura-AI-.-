@@ -256,18 +256,20 @@ describe('Deterministic Execution During Provider Outages & Tier 3/4 Tool Bridge
 
   it('6. Autonomous pulse Stage 5 runs scanAndAnticipateTasks and advances pending safe bounded task without an LLM', async () => {
     const pendingTask = createBoundedTask({
-      objective: 'Audit package.json readiness',
+      objective: 'Audit workspace diagnostics readiness',
       maxSteps: 2,
+      customBaseDir: tmpBaseDir,
       steps: [
-        { title: 'Inspect package.json', toolName: 'larua_inspect_file', toolArgs: { path: 'package.json' } },
+        { title: 'Check health', toolName: 'larua_get_health' },
         { title: 'Check diagnostics', toolName: 'larua_get_diagnostics' }
       ]
     });
-    createdTaskIdsToClean.push(pendingTask.id);
 
-    const cycle = await executeAutonomousBackgroundPulse('autonomous_background_pulse', null);
+    const cycle = await executeAutonomousBackgroundPulse('autonomous_background_pulse', null, {
+      customBaseDir: tmpBaseDir
+    });
     assert.ok(cycle.proactiveTasksCount >= 1, 'Pulse should execute pending bounded/proactive work without Gemini');
-    const updatedTask = loadBoundedTasks().find((t) => t.id === pendingTask.id);
+    const updatedTask = loadBoundedTasks(tmpBaseDir).find((t) => t.id === pendingTask.id);
     assert.ok(updatedTask && updatedTask.stepsExecuted >= 1, 'Executive pulse should advance bounded task step');
   });
 });
