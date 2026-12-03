@@ -145,6 +145,7 @@ import {
   ASSISTANT_CAPABILITY_TOOL_DECLARATIONS,
   PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
   UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
+  TELEGRAM_TOOL_DECLARATIONS,
   dispatchChatAutonomyTool,
   dispatchCompanionChatTool,
   isSensitiveTarget,
@@ -162,6 +163,18 @@ import {
   updateLogisticsPlan
 } from './logistics_planner';
 import { getDefenseState } from './ransomware_defense_engine';
+import {
+  bootNightwatchDefense,
+  buildEvidencePackage,
+  enterLockdown,
+  exitLockdown,
+  getNightwatchStatus,
+  listNightwatchCases,
+  resolveNightwatchCase,
+  runFullDefensiveCycle,
+  stopNightwatchPeriodicIntegrity,
+  writeEvidencePackage
+} from './nightwatch/index';
 import {
   DEFAULT_SESSION_TTL_MS,
   createAuthenticatedSession,
@@ -205,8 +218,22 @@ import {
   snoozeReminder,
   getOverdueReminders,
   deleteReminder,
-  runReminderMonitorTick
+  runReminderMonitorTick,
+  registerReminderTriggeredListener
 } from './reminders_engine';
+import {
+  getOrCreateVapidKeys,
+  listPushSubscriptions,
+  savePushSubscription,
+  removePushSubscription,
+  dispatchReminderPushNotifications
+} from './push_notifications_engine';
+import {
+  getTelegramBotStatus,
+  pollTelegramUpdates,
+  startTelegramPollingLoop,
+  stopTelegramPollingLoop
+} from './telegram_bridge';
 import {
   loadBoundedTasks,
   createBoundedTask,
@@ -439,6 +466,11 @@ if (process.env.NODE_ENV !== 'test') {
     targetId: 'chat_sessions',
     reason: 'Startup catch-up conversation review'
   });
+  // Dispatch Web Push notifications automatically whenever a reminder transitions to triggered
+  registerReminderTriggeredListener((triggered) => {
+    void dispatchReminderPushNotifications(triggered);
+  });
+
   // Immediately catch missed/overdue reminders across server restarts
   try {
     const bootRemTick = runReminderMonitorTick();
@@ -451,6 +483,22 @@ if (process.env.NODE_ENV !== 'test') {
   startAutonomousExecutiveLoop(20000, {
     getAiClient: () => getGenAI(),
     getGoogleAccessToken: () => getActiveBackgroundGoogleToken()
+  });
+
+  // Start Telegram Bot inbound long-polling when TELEGRAM_BOT_TOKEN is configured
+  startTelegramPollingLoop({
+    onMessage: (msg) => {
+      try {
+        recordInboundSms({
+          from: msg.chatId,
+          senderName: msg.senderName,
+          body: msg.text,
+          messageSid: String(msg.messageId),
+          provider: 'telegram_bot',
+          executionPath: 'telegram_bot'
+        });
+      } catch {}
+    }
   });
 
   // Automatic model discovery, health check, LLM auto-connect, and situational observation on boot
@@ -926,6 +974,10 @@ export function isAuthorizedCaller(
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  const nwBoot = bootNightwatchDefense();
+  if (nwBoot.frozenOnBoot) {
+    console.warn('[Nightwatch] Integrity compromise detected at boot — capability freeze activated.');
+  }
   const portArgIndex = process.argv.indexOf('--port');
   const cliPort = portArgIndex !== -1 && process.argv[portArgIndex + 1] ? parseInt(process.argv[portArgIndex + 1], 10) : null;
   const PORT = cliPort || Number(process.env.PORT) || 3000;
@@ -1229,6 +1281,13 @@ async function startServer() {
 
   // 1. SSE Chat Streaming Endpoint with Robust Buffer Flushing & Error Boundaries
   app.post('/api/chat', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'Chat requires OPERATE authorization or a trusted dev workspace session.'
+      });
+    }
     // Ensure SSE headers are written cleanly
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -2131,6 +2190,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       const allChatToolDeclarations = [
         ...CHAT_AUTONOMOUS_TOOL_DECLARATIONS,
         ...COMPANION_CHAT_TOOL_DECLARATIONS,
+        ...TELEGRAM_TOOL_DECLARATIONS,
         ...ASSISTANT_CAPABILITY_TOOL_DECLARATIONS,
         ...PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
         ...UNIFIED_COORDINATOR_TOOL_DECLARATIONS
@@ -2160,12 +2220,14 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         });
 
         const toolActionStr = String(fc.args?.action || '').trim().toLowerCase();
+        const isTelegramTool = fc.name === 'larua_telegram_manage' || fc.name === 'larua_telegram_send';
         const isOutboundSendAction =
           (fc.name === 'larua_email_manage' && (toolActionStr === 'send' || toolActionStr === 'reply')) ||
-          (fc.name === 'larua_sms_manage' && toolActionStr === 'send');
+          ((fc.name === 'larua_sms_manage' || fc.name === 'larua_telegram_manage') && toolActionStr === 'send') ||
+          fc.name === 'larua_telegram_send';
 
         if (isOutboundSendAction && fc.args?.confirmedExactParams !== true) {
-          const channel = fc.name === 'larua_sms_manage' ? 'sms' : 'email';
+          const channel = fc.name === 'larua_sms_manage' || isTelegramTool ? 'sms' : 'email';
           const rawAttachments = Array.isArray(fc.args?.attachments) ? fc.args.attachments : [];
           const attachmentNames = rawAttachments
             .map((a: any) => (typeof a === 'string' ? a : typeof a?.filename === 'string' ? a.filename : ''))
@@ -2178,16 +2240,22 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
               mimeType: typeof a.mimeType === 'string' ? a.mimeType : 'application/octet-stream',
               dataBase64: String(a.dataBase64)
             }));
+          const effectiveProvider = isTelegramTool
+            ? 'telegram'
+            : fc.args?.provider === 'android' || fc.args?.provider === 'twilio' || fc.args?.provider === 'telegram'
+            ? fc.args.provider
+            : undefined;
           const preview = await buildScopedCommunicationContext({
             channel,
             action: toolActionStr === 'reply' ? 'reply' : 'send',
-            to: String(fc.args?.to || ''),
+            to: String(fc.args?.to || (isTelegramTool ? 'owner' : '')),
             subject: typeof fc.args?.subject === 'string' ? fc.args.subject : undefined,
             body: String(fc.args?.body || ''),
             threadId: typeof fc.args?.threadId === 'string' ? fc.args.threadId : undefined,
             inReplyTo: typeof fc.args?.inReplyTo === 'string' ? fc.args.inReplyTo : undefined,
             attachments: attachmentNames,
             accessToken: googleAccessToken,
+            preferredProvider: effectiveProvider,
             recentConversationMessages: Array.isArray(history) ? history : undefined
           });
           const proposal = {
@@ -2197,9 +2265,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
             exactParams: {
               ...preview.exactParams,
               ...(attachmentPayloads.length > 0 ? { attachmentPayloads } : {}),
-              ...(fc.args?.provider === 'android' || fc.args?.provider === 'twilio'
-                ? { provider: fc.args.provider }
-                : {})
+              ...(effectiveProvider ? { provider: effectiveProvider } : {})
             },
             contextUsed: preview.contextUsed,
             safety: preview.safety,
@@ -2251,7 +2317,9 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
           actionType:
             fc.name === 'larua_email_manage' && fc.args?.action === 'send'
               ? 'email_send'
-              : fc.name === 'larua_sms_manage' && fc.args?.action === 'send'
+              : (fc.name === 'larua_sms_manage' && fc.args?.action === 'send') ||
+                (fc.name === 'larua_telegram_manage' && fc.args?.action === 'send') ||
+                fc.name === 'larua_telegram_send'
               ? 'sms_send'
               : 'tool_exec',
           actor: actorLabel,
@@ -2261,7 +2329,9 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
             fc.name.includes('memory') ||
             fc.name.includes('command') ||
             fc.name === 'larua_email_manage' ||
-            fc.name === 'larua_sms_manage'
+            fc.name === 'larua_sms_manage' ||
+            fc.name === 'larua_telegram_manage' ||
+            fc.name === 'larua_telegram_send'
               ? 'medium'
               : 'low',
           reversible: true,
@@ -2289,10 +2359,15 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
           if (fc.name === 'larua_manage_reminder') {
             turnChangedArtifacts.push('.sovereign_state/reminders.json');
           }
-          if (fc.name === 'larua_email_manage' || fc.name === 'larua_sms_manage') {
+          if (
+            fc.name === 'larua_email_manage' ||
+            fc.name === 'larua_sms_manage' ||
+            fc.name === 'larua_telegram_manage' ||
+            fc.name === 'larua_telegram_send'
+          ) {
             turnChangedArtifacts.push('.sovereign_state/communications.json');
-            if (fc.args?.action === 'send' || fc.args?.action === 'reply') {
-              turnExternalSent.push(`${fc.name}:${String(fc.args?.action)} -> ${String(fc.args?.to || 'thread')}`);
+            if (fc.args?.action === 'send' || fc.args?.action === 'reply' || fc.name === 'larua_telegram_send') {
+              turnExternalSent.push(`${fc.name}:${String(fc.args?.action || 'send')} -> ${String(fc.args?.to || 'thread')}`);
             }
           }
           if (fc.name === 'larua_web_search' && Array.isArray(dispatchRes.data?.results)) {
@@ -2382,10 +2457,15 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
           if (ev.toolName === 'larua_manage_reminder') {
             turnChangedArtifacts.push('.sovereign_state/reminders.json');
           }
-          if (ev.toolName === 'larua_email_manage' || ev.toolName === 'larua_sms_manage') {
+          if (
+            ev.toolName === 'larua_email_manage' ||
+            ev.toolName === 'larua_sms_manage' ||
+            ev.toolName === 'larua_telegram_manage' ||
+            ev.toolName === 'larua_telegram_send'
+          ) {
             turnChangedArtifacts.push('.sovereign_state/communications.json');
-            if (ev.args?.action === 'send' || ev.args?.action === 'reply') {
-              turnExternalSent.push(`${ev.toolName}:${String(ev.args?.action)} -> ${String(ev.args?.to || 'thread')}`);
+            if (ev.args?.action === 'send' || ev.args?.action === 'reply' || ev.toolName === 'larua_telegram_send') {
+              turnExternalSent.push(`${ev.toolName}:${String(ev.args?.action || 'send')} -> ${String(ev.args?.to || 'thread')}`);
             }
           }
           if (ev.toolName === 'larua_plan_logistics' || ev.toolName === 'larua_manage_logistics') {
@@ -3223,6 +3303,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   // 2. Mind State Pulse Endpoint
   app.get('/api/mind/state', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'INSPECT authorization required.'
+      });
+    }
     const identity = getIdentity();
     const thoughts = getStreamOfConsciousness(25);
     const longTermMemory = getLongTermMemory();
@@ -3253,6 +3340,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   // 3. Autonomous Deep Investigation Endpoint
   app.post('/api/mind/investigate', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'OPERATE authorization required.'
+      });
+    }
     try {
       const { topic, hypothesis } = req.body;
       const cleanTopic = topic || 'Quantum computing advancements';
@@ -3350,6 +3444,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   // 4.1 Production Epistemic Memory Vault API Suite
   app.get('/api/memory', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'INSPECT authorization required.'
+      });
+    }
     try {
       const q = typeof req.query.q === 'string' ? req.query.q : '';
       const typeStr = typeof req.query.type === 'string' ? req.query.type : undefined;
@@ -4250,7 +4351,14 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     }
   });
 
-  app.get('/api/memory/portable', (_req, res) => {
+  app.get('/api/memory/portable', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'INSPECT authorization required.'
+      });
+    }
     try {
       ensureSixTierOpenMemoryStore();
       const overview = getPortableMemoryOverview();
@@ -5236,6 +5344,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
   });
 
   app.post('/api/web/search', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'OPERATE authorization required.'
+      });
+    }
     try {
       const { query, limit } = req.body || {};
       if (!query) {
@@ -5250,6 +5365,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
   });
 
   app.post('/api/web/browse', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'OPERATE authorization required.'
+      });
+    }
     try {
       const { url } = req.body || {};
       if (!url) {
@@ -5805,6 +5927,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         success: true,
         gmail: { ...status.gmail, sessionConnected: hasGoogleToken },
         sms: status.sms,
+        telegram: status.telegram,
         androidCompanion: status.androidCompanion,
         gasRelay: status.gasRelay
       });
@@ -6034,6 +6157,14 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         inReplyTo: typeof inReplyTo === 'string' ? inReplyTo : undefined,
         attachments: attachmentNames,
         accessToken,
+        preferredProvider:
+          req.body?.provider === 'telegram'
+            ? 'telegram'
+            : req.body?.provider === 'android'
+            ? 'android'
+            : req.body?.provider === 'twilio'
+            ? 'twilio'
+            : undefined,
         recentConversationMessages: Array.isArray(recentConversationMessages) ? recentConversationMessages : undefined
       });
       res.json({ success: true, preview });
@@ -6102,7 +6233,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       const headerIdem = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined;
       const { to, body, isUrgent, provider, idempotencyKey } = req.body || {};
       const preferredProvider =
-        provider === 'android' ? 'android' : provider === 'twilio' ? 'twilio' : undefined;
+        provider === 'telegram'
+          ? 'telegram'
+          : provider === 'android'
+          ? 'android'
+          : provider === 'twilio'
+          ? 'twilio'
+          : undefined;
       const result = await sendSmsMessage({
         to: String(to || ''),
         body: String(body || ''),
@@ -6352,6 +6489,108 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     }
   });
 
+  // 6.2b Web Push Notification & Telegram Bot Transport Endpoints
+  app.get('/api/push/vapid-public-key', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      const keys = getOrCreateVapidKeys();
+      res.json({ success: true, publicKey: keys.publicKey, subject: keys.subject });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to load VAPID public key' });
+    }
+  });
+
+  app.get('/api/push/status', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      const subs = listPushSubscriptions();
+      const keys = getOrCreateVapidKeys();
+      res.json({
+        success: true,
+        configured: Boolean(keys.publicKey),
+        subscriptionCount: subs.length,
+        subscriptions: subs.map((s) => ({
+          id: s.id,
+          updatedAt: s.updatedAt,
+          userAgent: s.userAgent
+        }))
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read push status' });
+    }
+  });
+
+  app.post('/api/push/subscribe', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const subPayload = req.body?.subscription || req.body;
+      const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 160) : undefined;
+      const stored = savePushSubscription(subPayload, ua);
+      res.json({
+        success: true,
+        subscription: { id: stored.id, updatedAt: stored.updatedAt }
+      });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Invalid push subscription' });
+    }
+  });
+
+  app.post('/api/push/unsubscribe', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
+      if (!endpoint) {
+        return res.status(400).json({ success: false, error: 'endpoint is required' });
+      }
+      const removed = removePushSubscription(endpoint);
+      res.json({ success: true, removed });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to unsubscribe' });
+    }
+  });
+
+  app.get('/api/comms/telegram/status', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      res.json({ success: true, telegram: getTelegramBotStatus() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read Telegram status' });
+    }
+  });
+
+  app.post('/api/comms/telegram/poll', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const pollRes = await pollTelegramUpdates({
+        onMessage: (msg) => {
+          recordInboundSms({
+            from: msg.chatId,
+            senderName: msg.senderName,
+            body: msg.text,
+            messageSid: String(msg.messageId),
+            provider: 'telegram_bot',
+            executionPath: 'telegram_bot'
+          });
+        }
+      });
+      res.status(pollRes.ok ? 200 : 400).json({ success: pollRes.ok, ...pollRes });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Telegram poll failed' });
+    }
+  });
+
   // 6.3 Foundational AI Model Architecture & Inference Endpoints
   app.get('/api/foundational/architecture', (req, res) => {
     try {
@@ -6367,6 +6606,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
   });
 
   app.post('/api/foundational/infer', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'OPERATE authorization required.'
+      });
+    }
     try {
       const { prompt, temperature, topP, maxTokens, mode } = req.body || {};
       if (!prompt) {
@@ -6480,7 +6726,14 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
   // -------------------------------------------------------------
   // 6.5 PERSISTENT KNOWLEDGE BASE & EPISTEMIC AUTHORITY ENDPOINTS
   // -------------------------------------------------------------
-  app.get('/api/knowledge-base/overview', (_req, res) => {
+  app.get('/api/knowledge-base/overview', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'INSPECT authorization required.'
+      });
+    }
     try {
       const stats = getKnowledgeBaseStats();
       const workingMemory = getWorkingMemory();
@@ -6498,6 +6751,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
   });
 
   app.get('/api/knowledge-base/query', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'INSPECT authorization required.'
+      });
+    }
     try {
       const query = (req.query.q as string) || '';
       const category = (req.query.category as any) || 'all';
@@ -6893,6 +7153,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   // 7. Real-time Memory Synthesizer Endpoint
   app.post('/api/synthesize-memory', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'OPERATE authorization required.'
+      });
+    }
     try {
       const { history } = req.body;
       const conversationText = extractTextFromHistory(history);
@@ -7408,6 +7675,105 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     }
   });
 
+  // Nightwatch Defensive Security Endpoints
+  app.get('/api/nightwatch/status', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      res.json({ success: true, status: getNightwatchStatus() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read Nightwatch status' });
+    }
+  });
+
+  app.get('/api/nightwatch/cases', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      res.json({ success: true, cases: listNightwatchCases() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to list Nightwatch cases' });
+    }
+  });
+
+  app.post('/api/nightwatch/scan', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const cycle = runFullDefensiveCycle({ autoContain: true });
+      res.json({ success: true, ...cycle });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Nightwatch scan failed' });
+    }
+  });
+
+  app.post('/api/nightwatch/lockdown', (req, res) => {
+    if (!isAuthorizedCaller(req, 'ADMINISTER')) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'Changing Nightwatch lockdown state requires ADMINISTER authorization.'
+      });
+    }
+    try {
+      const { active, reason, capabilities } = req.body || {};
+      const state = active
+        ? enterLockdown(
+            typeof reason === 'string' && reason.trim() ? reason.trim() : 'Owner manual lockdown',
+            Array.isArray(capabilities) ? capabilities : undefined,
+            'owner_api'
+          )
+        : exitLockdown(
+            typeof reason === 'string' && reason.trim() ? reason.trim() : 'Owner cleared lockdown',
+            'owner_api'
+          );
+      res.json({ success: true, lockdown: state.lockdown, frozenCapabilities: Object.keys(state.frozenCapabilities) });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to update Nightwatch lockdown' });
+    }
+  });
+
+  app.post('/api/nightwatch/cases/:caseId/resolve', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const resolved = resolveNightwatchCase(
+        req.params.caseId,
+        typeof req.body?.resolutionNote === 'string' ? req.body.resolutionNote : 'Resolved by operator',
+        'operator_api'
+      );
+      if (!resolved) {
+        return res.status(404).json({ success: false, error: 'Nightwatch case not found' });
+      }
+      res.json({ success: true, caseRecord: resolved });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to resolve case' });
+    }
+  });
+
+  app.post('/api/nightwatch/evidence', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const caseId = typeof req.body?.caseId === 'string' ? req.body.caseId : undefined;
+      const pkg = buildEvidencePackage({ caseId });
+      const written = writeEvidencePackage(pkg, { actor: 'operator_api' });
+      res.json({
+        success: true,
+        packageId: written.packageId,
+        packageSha256: written.packageSha256,
+        evidencePackage: pkg
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to export Nightwatch evidence package' });
+    }
+  });
+
   // 10. Vite Dev / Production Static Middleware
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -7453,6 +7819,8 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[Larua Shutdown] Received ${signal}; draining autonomous runtime...`);
+    stopNightwatchPeriodicIntegrity();
+    stopTelegramPollingLoop();
     try {
       await shutdownAutonomousRuntime();
     } catch {}

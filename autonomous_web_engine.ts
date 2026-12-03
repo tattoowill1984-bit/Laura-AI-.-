@@ -2,6 +2,7 @@
 import fs from 'fs';
 import path from 'path';
 import { isGeminiQuotaExhausted, isQuotaError, recordGeminiQuotaError } from './gemini_quota_guard';
+import { gatedFetch, gateOutboundUrlWithNightwatch } from './nightwatch/integration';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const AUDIT_LOG_PATH = path.join(STORAGE_PATH, 'web_audit.json');
@@ -267,6 +268,15 @@ export function validateUrlSafety(rawUrl: string): { safe: boolean; reason?: str
         totalBlockedSSRFCount++;
         return { safe: false, reason: `Port ${portNum} is restricted for security.` };
       }
+    }
+
+    const nwEgress = gateOutboundUrlWithNightwatch(rawUrl, {
+      purpose: 'web',
+      recordBlockedSignal: false
+    });
+    if (!nwEgress.allowed) {
+      totalBlockedSSRFCount++;
+      return { safe: false, reason: nwEgress.reason };
     }
 
     return { safe: true, parsedUrl: parsed };
@@ -737,14 +747,17 @@ export async function autonomousSearch(
   try {
     const encoded = encodeURIComponent(cleanQuery);
     const searchUrl = `https://html.duckduckgo.com/html/?q=${encoded}`;
-    const searchRes = await fetch(searchUrl, {
-      headers: {
-        'User-Agent': USER_AGENT,
-        'Accept': 'text/html,application/xhtml+xml',
-        'Accept-Language': 'en-US,en;q=0.9'
+    const searchRes = await gatedFetch(
+      searchUrl,
+      {
+        headers: {
+          'User-Agent': USER_AGENT,
+          'Accept': 'text/html,application/xhtml+xml',
+          'Accept-Language': 'en-US,en;q=0.9'
+        }
       },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-    });
+      { purpose: 'web', timeoutMs: REQUEST_TIMEOUT_MS }
+    );
 
     if (searchRes.ok) {
       const html = await searchRes.text();

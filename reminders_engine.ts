@@ -13,6 +13,20 @@ import {
 
 const STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 
+export type ReminderTriggeredListener = (
+  newlyTriggered: ReminderItem[],
+  customBaseDir?: string
+) => void | Promise<void>;
+
+const reminderTriggeredListeners = new Set<ReminderTriggeredListener>();
+
+export function registerReminderTriggeredListener(listener: ReminderTriggeredListener): () => void {
+  reminderTriggeredListeners.add(listener);
+  return () => {
+    reminderTriggeredListeners.delete(listener);
+  };
+}
+
 function resolveRemindersPaths(customBaseDir?: string): { baseDir: string; remindersFile: string } {
   const baseDir = customBaseDir ? path.resolve(customBaseDir) : STATE_DIR;
   return {
@@ -670,6 +684,16 @@ export function runReminderMonitorTick(
 
   if (changed) {
     saveAllReminders(all, customBaseDir);
+  }
+
+  if (newlyTriggered.length > 0 && reminderTriggeredListeners.size > 0) {
+    for (const listener of reminderTriggeredListeners) {
+      try {
+        void Promise.resolve(listener(newlyTriggered, customBaseDir)).catch(() => {});
+      } catch {
+        // never break reminder monitor tick on push dispatch errors
+      }
+    }
   }
 
   return {

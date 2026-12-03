@@ -9,6 +9,10 @@ import type {
 } from './src/types.js';
 import { detectSensitiveDisclosure, evaluateAssistantActionJudgment } from './assistant_judgment.js';
 import { recordActionReceipt } from './action_receipts.js';
+import {
+  gateToolPolicyWithNightwatch,
+  recordToolPolicyDecisionSignal
+} from './nightwatch/integration.js';
 
 const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const POLICY_FILENAME = 'standing_policy.json';
@@ -51,7 +55,12 @@ const OWNER_AUTHORIZED_WORKSPACE_TOOLS = new Set([
   'larua_run_command'
 ]);
 
-const EXTERNAL_COMM_TOOLS = new Set(['larua_email_manage', 'larua_sms_manage']);
+const EXTERNAL_COMM_TOOLS = new Set([
+  'larua_email_manage',
+  'larua_sms_manage',
+  'larua_telegram_manage',
+  'larua_telegram_send'
+]);
 
 function resolvePolicyPath(customBaseDir?: string): string {
   const baseDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
@@ -217,8 +226,11 @@ export function isOutboundExternalMutation(toolName: string, toolArgs?: Record<s
   if (toolName === 'larua_email_manage') {
     return action === 'send' || action === 'reply';
   }
-  if (toolName === 'larua_sms_manage') {
+  if (toolName === 'larua_sms_manage' || toolName === 'larua_telegram_manage') {
     return action === 'send';
+  }
+  if (toolName === 'larua_telegram_send') {
+    return true;
   }
   return false;
 }
@@ -250,6 +262,24 @@ export function evaluateToolExecutionPolicy(input: {
   customBaseDir?: string;
 }): PolicyEvaluationResult {
   const evaluatedAt = new Date().toISOString();
+  const nwGate = gateToolPolicyWithNightwatch({
+    toolName: input.toolName,
+    toolArgs: input.toolArgs,
+    source: input.source,
+    customBaseDir: input.customBaseDir
+  });
+  if (!nwGate.allowed) {
+    return {
+      allowed: false,
+      decision: 'deny',
+      tier: classifyToolTier(input.toolName, input.toolArgs),
+      reason: nwGate.reason || 'Blocked by Nightwatch containment gate.',
+      riskLevel: 'high',
+      immutableGuardrailTriggered: true,
+      evaluatedAt
+    };
+  }
+
   const policy = loadStandingPermissionPolicy(input.customBaseDir);
   const tier = classifyToolTier(input.toolName, input.toolArgs);
   const argsText = JSON.stringify(input.toolArgs || {});
@@ -257,11 +287,21 @@ export function evaluateToolExecutionPolicy(input: {
   // 1. Hard secret & financial/legal guardrails (never overridable)
   const sensitive = detectSensitiveDisclosure(argsText);
   if (sensitive && isOutboundExternalMutation(input.toolName, input.toolArgs)) {
+    const reason = `Immutable guardrail blocked ${input.toolName}: detected sensitive credential pattern (${sensitive}).`;
+    recordToolPolicyDecisionSignal({
+      toolName: input.toolName,
+      decision: 'deny',
+      reason,
+      secretPattern: sensitive,
+      toolArgsText: argsText,
+      source: input.source,
+      customBaseDir: input.customBaseDir
+    });
     return {
       allowed: false,
       decision: 'deny',
       tier,
-      reason: `Immutable guardrail blocked ${input.toolName}: detected sensitive credential pattern (${sensitive}).`,
+      reason,
       riskLevel: 'high',
       immutableGuardrailTriggered: true,
       evaluatedAt
@@ -276,16 +316,19 @@ export function evaluateToolExecutionPolicy(input: {
       Boolean(input.authorizedByUser && input.toolArgs?.approvedProposalId) ||
       Boolean(input.authorizedByUser && input.stepRequiresApprovalFlag === false);
 
-    const actionType: JudgmentActionType =
-      input.toolName === 'larua_sms_manage'
-        ? 'sms_send'
-        : input.toolArgs?.action === 'reply'
-        ? 'email_reply'
-        : 'email_send';
+    const isSmsOrTelegram =
+      input.toolName === 'larua_sms_manage' ||
+      input.toolName === 'larua_telegram_manage' ||
+      input.toolName === 'larua_telegram_send';
+    const actionType: JudgmentActionType = isSmsOrTelegram
+      ? 'sms_send'
+      : input.toolArgs?.action === 'reply'
+      ? 'email_reply'
+      : 'email_send';
 
     const judgment = evaluateAssistantActionJudgment({
       actionType,
-      channel: input.toolName === 'larua_sms_manage' ? 'sms' : 'email',
+      channel: isSmsOrTelegram ? 'sms' : 'email',
       targetRecipient: typeof input.toolArgs?.to === 'string' ? input.toolArgs.to : undefined,
       recipientResolved: Boolean(input.toolArgs?.to),
       subject: typeof input.toolArgs?.subject === 'string' ? input.toolArgs.subject : undefined,
@@ -301,6 +344,15 @@ export function evaluateToolExecutionPolicy(input: {
     });
 
     if (judgment.verdict === 'decline') {
+      recordToolPolicyDecisionSignal({
+        toolName: input.toolName,
+        decision: 'deny',
+        reason: judgment.reason,
+        secretPattern: sensitive || null,
+        toolArgsText: argsText,
+        source: input.source,
+        customBaseDir: input.customBaseDir
+      });
       return {
         allowed: false,
         decision: 'deny',
@@ -352,11 +404,19 @@ export function evaluateToolExecutionPolicy(input: {
   // 3. Per-tool override from standing policy
   const override = policy.toolOverrides[input.toolName];
   if (override === 'deny') {
+    const reason = `Standing policy explicitly denies background/tool execution for ${input.toolName}.`;
+    recordToolPolicyDecisionSignal({
+      toolName: input.toolName,
+      decision: 'deny',
+      reason,
+      source: input.source,
+      customBaseDir: input.customBaseDir
+    });
     return {
       allowed: false,
       decision: 'deny',
       tier,
-      reason: `Standing policy explicitly denies background/tool execution for ${input.toolName}.`,
+      reason,
       riskLevel: tier === 'owner_authorized_workspace' ? 'medium' : 'low',
       evaluatedAt
     };

@@ -379,7 +379,7 @@ export interface OutboundApprovalProposal {
     inReplyTo?: string;
     attachments: string[];
     attachmentPayloads?: Array<{ filename: string; mimeType?: string; dataBase64: string }>;
-    provider?: 'android' | 'twilio';
+    provider?: 'android' | 'twilio' | 'telegram';
   };
   contextUsed: {
     contact?: {
@@ -2047,6 +2047,7 @@ export interface AssistantContact {
   name: string;
   emails: string[];
   phones: string[];
+  telegramChatId?: string;
   relationship?: string;
   notes?: string;
   lastContactAt?: string;
@@ -2078,6 +2079,7 @@ export type CommunicationExecutionPath =
   | 'direct_gmail_api'
   | 'direct_twilio_api'
   | 'android_companion'
+  | 'telegram_bot'
   | 'gas_relay'
   | 'none';
 
@@ -2133,7 +2135,7 @@ export interface CommunicationMessageRecord {
   bodyPreview: string;
   threadId?: string;
   attachments?: CommunicationEmailAttachment[];
-  provider: 'gmail_api' | 'twilio_sms' | 'android_bridge' | 'gas_relay' | 'none';
+  provider: 'gmail_api' | 'twilio_sms' | 'android_bridge' | 'telegram_bot' | 'gas_relay' | 'none';
   providerMessageId?: string;
   error?: string;
   errorCode?: string;
@@ -2176,6 +2178,21 @@ export interface CommunicationProviderStatus {
     missingEnvVars: string[];
   };
   androidCompanion?: AndroidCompanionBridgeStatus;
+  telegram?: {
+    configured: boolean;
+    hasBotToken: boolean;
+    hasDefaultChatId: boolean;
+    defaultChatIdMasked?: string;
+    allowedChatIdsCount: number;
+    allowlistConfigured: boolean;
+    allowlistEnforced: boolean;
+    inboundReady: boolean;
+    preferTelegram: boolean;
+    pollingActive: boolean;
+    lastUpdateId: number;
+    lastPollAt?: string;
+    lastError?: string;
+  };
   gasRelay?: {
     configured: boolean;
     relayHost?: string;

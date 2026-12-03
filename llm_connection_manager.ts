@@ -38,6 +38,7 @@ import {
   sanitizeProviderErrorMessage
 } from './gemini_quota_guard.js';
 import { dispatchCompanionChatTool, COMPANION_CHAT_TOOL_DECLARATIONS } from './larua_control_bridge.js';
+import { gatedFetch } from './nightwatch/integration.js';
 
 const DEFAULT_FALLBACK_ORDER: ReasoningEngineId[] = [
   'gemini-4-hydrogen',
@@ -230,11 +231,17 @@ async function fetchJsonSafe(
   timeoutMs = 1200
 ): Promise<{ ok: boolean; status: number; data?: any; error?: string }> {
   try {
-    const res = await fetch(url, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(timeoutMs)
-    });
+    const res = await gatedFetch(
+      url,
+      {
+        method: 'GET',
+        headers
+      },
+      {
+        purpose: 'local_llm',
+        timeoutMs
+      }
+    );
     if (!res.ok) {
       return { ok: false, status: res.status, error: `HTTP ${res.status}` };
     }
@@ -738,17 +745,20 @@ export async function verifyModelCandidate(
       if (authToken) headers.Authorization = `Bearer ${authToken}`;
 
       // 1 & 2: Connection + Reasoning probe
-      const chatRes = await fetch(`${endpoint}/chat/completions`, {
-        method: 'POST',
-        headers,
-        signal: AbortSignal.timeout(10000),
-        body: JSON.stringify({
-          model: candidate.modelName,
-          messages: [{ role: 'user', content: 'Reply with OK_VERIFIED.' }],
-          max_tokens: 24,
-          temperature: 0
-        })
-      });
+      const chatRes = await gatedFetch(
+        `${endpoint}/chat/completions`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: candidate.modelName,
+            messages: [{ role: 'user', content: 'Reply with OK_VERIFIED.' }],
+            max_tokens: 24,
+            temperature: 0
+          })
+        },
+        { purpose: 'local_llm', timeoutMs: 10000 }
+      );
       if (!chatRes.ok) {
         throw new Error(`Endpoint returned HTTP ${chatRes.status} on reasoning probe`);
       }
@@ -760,30 +770,33 @@ export async function verifyModelCandidate(
 
       // 3: OpenAI tool-schema compatibility probe
       try {
-        const toolRes = await fetch(`${endpoint}/chat/completions`, {
-          method: 'POST',
-          headers,
-          signal: AbortSignal.timeout(10000),
-          body: JSON.stringify({
-            model: candidate.modelName,
-            messages: [{ role: 'user', content: 'Ping check.' }],
-            tools: [
-              {
-                type: 'function',
-                function: {
-                  name: 'larua_ping_tool',
-                  description: 'Runtime tool compatibility check',
-                  parameters: {
-                    type: 'object',
-                    properties: { echo: { type: 'string' } }
+        const toolRes = await gatedFetch(
+          `${endpoint}/chat/completions`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: candidate.modelName,
+              messages: [{ role: 'user', content: 'Ping check.' }],
+              tools: [
+                {
+                  type: 'function',
+                  function: {
+                    name: 'larua_ping_tool',
+                    description: 'Runtime tool compatibility check',
+                    parameters: {
+                      type: 'object',
+                      properties: { echo: { type: 'string' } }
+                    }
                   }
                 }
-              }
-            ],
-            max_tokens: 24,
-            temperature: 0
-          })
-        });
+              ],
+              max_tokens: 24,
+              temperature: 0
+            })
+          },
+          { purpose: 'local_llm', timeoutMs: 10000 }
+        );
         toolsOk = toolRes.ok;
         toolProbeSummary = toolRes.ok
           ? 'OpenAI-compatible endpoint accepted tools array schema.'

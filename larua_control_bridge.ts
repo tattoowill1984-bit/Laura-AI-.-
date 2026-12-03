@@ -30,6 +30,7 @@ import {
   isGeminiQuotaExhausted
 } from './gemini_quota_guard.js';
 import { evaluateToolExecutionPolicy } from './permission_policy_evaluator.js';
+import { gateFileWriteWithNightwatch } from './nightwatch/integration.js';
 
 function buildLlmRuntimeDiagnosticSummary() {
   const activeEngineId = getActiveReasoningEngineId();
@@ -702,6 +703,15 @@ export function safelyAdministerWorkspaceFile(params: {
       return { success: false, error: 'Access denied: Modifying sensitive credentials or system configs is prohibited' };
     }
 
+    const nwFileGate = gateFileWriteWithNightwatch({
+      targetPath: relPath,
+      operation: 'write',
+      customBaseDir: customRoot ? path.join(customRoot, '.sovereign_state') : undefined
+    });
+    if (!nwFileGate.allowed) {
+      return { success: false, error: nwFileGate.reason || 'Blocked by Nightwatch file_write freeze' };
+    }
+
     // Evaluate proposed write with behavioral ransomware defense engine
     const defenseEval = evaluateProposedFileOperation({
       operation: 'write',
@@ -1015,6 +1025,15 @@ export function safelyDeleteWorkspaceFile(params: {
     const relPath = path.relative(canonicalRoot, resolved);
     if (isSensitiveTarget(relPath)) {
       return { success: false, error: 'Access denied: Deleting sensitive credentials or system configs is prohibited' };
+    }
+
+    const nwFileGate = gateFileWriteWithNightwatch({
+      targetPath: relPath,
+      operation: 'delete',
+      customBaseDir: customRoot ? path.join(customRoot, '.sovereign_state') : undefined
+    });
+    if (!nwFileGate.allowed) {
+      return { success: false, error: nwFileGate.reason || 'Blocked by Nightwatch file_write freeze' };
     }
 
     // Evaluate proposed deletion with behavioral ransomware defense engine
@@ -3523,6 +3542,8 @@ export const ALLOWED_COMPANION_CHAT_TOOLS = [
   'larua_manage_followup',
   'larua_email_manage',
   'larua_sms_manage',
+  'larua_telegram_manage',
+  'larua_telegram_send',
   'larua_evaluate_judgment',
   'larua_plan_logistics',
   'larua_manage_logistics'
@@ -3808,25 +3829,26 @@ export const ASSISTANT_CAPABILITY_TOOL_DECLARATIONS = [
   {
     name: 'larua_sms_manage',
     description:
-      'Send SMS texts (via paired Android companion phone bridge or Twilio gateway), check carrier/companion delivery status, inspect SMS conversation history, pair Android companion, and manage contacts. Enforces pre-action judgment and never fabricates SMS delivery.',
+      'Send SMS or Telegram messages (via Telegram Bot API, paired Android companion phone bridge, or Twilio gateway), check delivery status, poll Telegram updates, inspect messaging history, pair Android companion, and manage contacts. Enforces pre-action judgment and never fabricates delivery.',
     parameters: {
       type: 'OBJECT',
       properties: {
         action: {
           type: 'STRING',
-          description: 'One of: status, send, check_delivery, history, contacts, save_contact, android_pair, android_devices.'
+          description: 'One of: status, send, check_delivery, history, contacts, save_contact, telegram_poll, android_pair, android_devices.'
         },
-        to: { type: 'STRING', description: 'Phone number (E.164 or 10-digit US), contact name, or "owner".' },
-        body: { type: 'STRING', description: 'SMS text content (for send).' },
-        provider: { type: 'STRING', description: 'Optional provider: "android" (phone companion) or "twilio" (cloud gateway). Defaults to auto-selection.' },
+        to: { type: 'STRING', description: 'Phone number (E.164 or 10-digit US), Telegram chat ID (e.g. tg:123456), contact name, or "owner".' },
+        body: { type: 'STRING', description: 'Message text content (for send).' },
+        provider: { type: 'STRING', description: 'Optional provider: "telegram" (Telegram Bot API), "android" (phone companion), or "twilio" (cloud gateway). Defaults to auto-selection.' },
         recordId: { type: 'STRING', description: 'Message record ID or Twilio SID (for check_delivery).' },
-        participant: { type: 'STRING', description: 'Filter phone number or contact name (for history/contacts).' },
+        participant: { type: 'STRING', description: 'Filter phone number, Telegram chat ID, or contact name (for history/contacts).' },
         name: { type: 'STRING', description: 'Contact or device name (for save_contact or android_pair).' },
         phone: { type: 'STRING', description: 'Contact or device phone number (for save_contact or android_pair).' },
+        telegramChatId: { type: 'STRING', description: 'Contact Telegram chat ID or @username (for save_contact).' },
         email: { type: 'STRING', description: 'Contact email (for save_contact).' },
         relationship: { type: 'STRING', description: 'Contact relationship label (for save_contact).' },
-        isUrgent: { type: 'BOOLEAN', description: 'Whether outbound SMS is urgent.' },
-        idempotencyKey: { type: 'STRING', description: 'Optional idempotency key to prevent duplicate SMS sends across retries.' }
+        isUrgent: { type: 'BOOLEAN', description: 'Whether outbound message is urgent.' },
+        idempotencyKey: { type: 'STRING', description: 'Optional idempotency key to prevent duplicate sends across retries.' }
       },
       required: ['action']
     }
@@ -3851,6 +3873,32 @@ export const ASSISTANT_CAPABILITY_TOOL_DECLARATIONS = [
         confidence: { type: 'NUMBER', description: 'Confidence between 0 and 1.' }
       },
       required: ['actionType']
+    }
+  }
+];
+
+export const TELEGRAM_TOOL_DECLARATIONS = [
+  {
+    name: 'larua_telegram_manage',
+    description:
+      'Send or receive messages via the Telegram Bot transport (allowlisted numeric chat_id boundary enforced). Outbound sends always require explicit user approval.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          description: 'One of: status, send, poll, history.'
+        },
+        to: {
+          type: 'STRING',
+          description: 'Allowlisted numeric Telegram chat ID (e.g. tg:123456789), saved Telegram contact, or "owner".'
+        },
+        body: { type: 'STRING', description: 'Telegram message text (for send).' },
+        participant: { type: 'STRING', description: 'Optional filter for history.' },
+        isUrgent: { type: 'BOOLEAN', description: 'Whether outbound message is urgent.' },
+        idempotencyKey: { type: 'STRING', description: 'Optional idempotency key to prevent duplicate sends.' }
+      },
+      required: ['action']
     }
   }
 ];
@@ -4610,7 +4658,32 @@ export async function dispatchCompanionChatTool(
 
         if (action === 'status') {
           const st = comms.getCommunicationProviderStatus(customBaseDir);
-          return { success: true, data: { ...st.sms, androidCompanion: st.androidCompanion, gasRelay: st.gasRelay } };
+          return {
+            success: true,
+            data: { ...st.sms, telegram: st.telegram, androidCompanion: st.androidCompanion, gasRelay: st.gasRelay }
+          };
+        }
+        if (action === 'telegram_poll') {
+          const { pollTelegramUpdates } = await import('./telegram_bridge.js');
+          const pollRes = await pollTelegramUpdates({
+            customBaseDir,
+            onMessage: (msg) => {
+              comms.recordInboundSms(
+                {
+                  from: msg.chatId,
+                  senderName: msg.senderName,
+                  body: msg.text,
+                  messageSid: String(msg.messageId),
+                  provider: 'telegram_bot',
+                  executionPath: 'telegram_bot'
+                },
+                customBaseDir
+              );
+            }
+          });
+          return pollRes.ok
+            ? { success: true, data: pollRes }
+            : { success: false, error: pollRes.error || 'Telegram poll failed', data: pollRes };
         }
         if (action === 'android_pair') {
           const { generatePairingSession } = await import('./android_companion_bridge.js');
@@ -4650,6 +4723,7 @@ export async function dispatchCompanionChatTool(
             {
               name: typeof args.name === 'string' ? args.name : undefined,
               phone: typeof args.phone === 'string' ? args.phone : undefined,
+              telegramChatId: typeof args.telegramChatId === 'string' ? args.telegramChatId : undefined,
               email: typeof args.email === 'string' ? args.email : undefined,
               relationship: typeof args.relationship === 'string' ? args.relationship : undefined
             },
@@ -4663,7 +4737,13 @@ export async function dispatchCompanionChatTool(
         }
         if (action === 'send') {
           const preferredProvider =
-            args.provider === 'android' ? 'android' : args.provider === 'twilio' ? 'twilio' : undefined;
+            args.provider === 'telegram'
+              ? 'telegram'
+              : args.provider === 'android'
+              ? 'android'
+              : args.provider === 'twilio'
+              ? 'twilio'
+              : undefined;
           const res = await comms.sendSmsMessage({
             to: String(args.to || ''),
             body: String(args.body || ''),
@@ -4678,7 +4758,77 @@ export async function dispatchCompanionChatTool(
         return {
           success: false,
           error:
-            'INVALID_ARGUMENTS: action must be status, send, check_delivery, history, contacts, save_contact, android_pair, or android_devices'
+            'INVALID_ARGUMENTS: action must be status, send, check_delivery, history, contacts, save_contact, telegram_poll, android_pair, or android_devices'
+        };
+      }
+
+      case 'larua_telegram_manage':
+      case 'larua_telegram_send': {
+        const action =
+          toolName === 'larua_telegram_send'
+            ? 'send'
+            : typeof args.action === 'string'
+            ? args.action.trim()
+            : '';
+        const comms = await import('./communications_engine.js');
+        const { getTelegramBotStatus, pollTelegramUpdates } = await import('./telegram_bridge.js');
+        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const idempotencyKey = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : undefined;
+
+        if (action === 'status') {
+          return { success: true, data: getTelegramBotStatus(customBaseDir) };
+        }
+        if (action === 'history') {
+          const hist = comms.getCommunicationHistory({
+            channel: 'sms',
+            participant: typeof args.participant === 'string' ? args.participant : undefined,
+            limit: 25,
+            customBaseDir
+          });
+          return {
+            success: true,
+            data: {
+              ...hist,
+              messages: hist.messages.filter((m) => m.provider === 'telegram_bot' || m.executionPath === 'telegram_bot')
+            }
+          };
+        }
+        if (action === 'poll') {
+          const pollRes = await pollTelegramUpdates({
+            customBaseDir,
+            onMessage: (msg) => {
+              comms.recordInboundSms(
+                {
+                  from: msg.chatId,
+                  senderName: msg.senderName,
+                  body: msg.text,
+                  messageSid: String(msg.messageId),
+                  provider: 'telegram_bot',
+                  executionPath: 'telegram_bot'
+                },
+                customBaseDir
+              );
+            }
+          });
+          return pollRes.ok
+            ? { success: true, data: pollRes }
+            : { success: false, error: pollRes.error || 'Telegram poll failed', data: pollRes };
+        }
+        if (action === 'send') {
+          const res = await comms.sendSmsMessage({
+            to: String(args.to || 'owner'),
+            body: String(args.body || ''),
+            preferredProvider: 'telegram',
+            authorizedByUser: options?.authorizedByUser,
+            isUrgent: Boolean(args.isUrgent),
+            idempotencyKey,
+            customBaseDir
+          });
+          return res.success ? { success: true, data: res } : { success: false, error: res.error, data: res };
+        }
+        return {
+          success: false,
+          error: 'INVALID_ARGUMENTS: action must be status, send, poll, or history'
         };
       }
 

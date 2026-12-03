@@ -905,7 +905,9 @@ export async function executeNextBoundedTaskStep(
         const isOutboundCommStep =
           (nextStep.toolName === 'larua_email_manage' &&
             ['send', 'reply', 'draft'].includes(String(effectiveArgs.action || ''))) ||
-          (nextStep.toolName === 'larua_sms_manage' && String(effectiveArgs.action || '') === 'send');
+          ((nextStep.toolName === 'larua_sms_manage' || nextStep.toolName === 'larua_telegram_manage') &&
+            String(effectiveArgs.action || '') === 'send') ||
+          nextStep.toolName === 'larua_telegram_send';
         if (isOutboundCommStep && !effectiveArgs.idempotencyKey) {
           effectiveArgs.idempotencyKey = `bt_${task.id}_${nextStep.id}`;
         }
@@ -977,7 +979,9 @@ export async function executeNextBoundedTaskStep(
           : nextStep.toolName === 'larua_email_manage' &&
             ['send', 'reply'].includes(String(nextStep.toolArgs?.action || ''))
           ? 'email_send'
-          : nextStep.toolName === 'larua_sms_manage' && String(nextStep.toolArgs?.action || '') === 'send'
+          : ((nextStep.toolName === 'larua_sms_manage' || nextStep.toolName === 'larua_telegram_manage') &&
+              String(nextStep.toolArgs?.action || '') === 'send') ||
+            nextStep.toolName === 'larua_telegram_send'
           ? 'sms_send'
           : 'tool_exec',
       actor: leaseOwner,

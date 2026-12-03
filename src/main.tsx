@@ -5,6 +5,7 @@ import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
 
 import { getInMemorySessionId, setInMemorySessionId } from './lib/authSession';
+import { initPushSubscription } from './lib/pushNotifications';
 
 interface AuthSessionDetail {
   authenticated: boolean;
@@ -112,6 +113,7 @@ if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').then(registration => {
       console.log('[Larua Frontend] Service Worker registered:', registration.scope);
+      void initPushSubscription(registration);
     }).catch(error => {
       console.error('[Larua Frontend] Service Worker registration failed:', error);
     });

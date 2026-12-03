@@ -16,8 +16,12 @@ export const GMAIL_OAUTH_SCOPES = [
   'https://www.googleapis.com/auth/gmail.modify'
 ] as const;
 
-// Google OAuth access tokens are kept strictly in memory for the current tab lifetime
+// Google OAuth access tokens are kept strictly in memory for the current tab lifetime.
+// Note: Preview environments use ephemeral origins and forbid server-side OAuth redirect flows/client secrets,
+// so silent expiry checks surface when re-authorization via popup is needed.
+const GOOGLE_TOKEN_APPROX_TTL_MS = 55 * 60 * 1000;
 let cachedAccessToken: string | null = null;
+let cachedTokenAcquiredAt = 0;
 const tokenListeners = new Set<(token: string | null) => void>();
 
 function notifyTokenChange() {
@@ -40,6 +44,7 @@ export function initGoogleAuth(
   const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
     if (!user && hasResolvedInitialAuth) {
       cachedAccessToken = null;
+      cachedTokenAcquiredAt = 0;
       notifyTokenChange();
     }
     hasResolvedInitialAuth = true;
@@ -67,14 +72,17 @@ export async function googleSignIn(): Promise<{ user: User; accessToken: string 
   const credential = GoogleAuthProvider.credentialFromResult(result);
   cachedAccessToken = credential?.accessToken ?? null;
   if (!cachedAccessToken) {
+    cachedTokenAcquiredAt = 0;
     throw new Error('Google sign-in completed without returning a Gmail OAuth access token.');
   }
+  cachedTokenAcquiredAt = Date.now();
   notifyTokenChange();
   return { user: result.user, accessToken: cachedAccessToken };
 }
 
 export async function googleSignOut(): Promise<void> {
   cachedAccessToken = null;
+  cachedTokenAcquiredAt = 0;
   notifyTokenChange();
   await signOut(auth);
 }
@@ -83,8 +91,19 @@ export function getGoogleAccessToken(): string | null {
   return cachedAccessToken;
 }
 
+export function getGoogleTokenRemainingMs(nowMs = Date.now()): number {
+  if (!cachedAccessToken || !cachedTokenAcquiredAt) return 0;
+  return Math.max(0, GOOGLE_TOKEN_APPROX_TTL_MS - Math.max(0, nowMs - cachedTokenAcquiredAt));
+}
+
+export function isGoogleTokenNearExpiry(thresholdMs = 5 * 60 * 1000, nowMs = Date.now()): boolean {
+  if (!cachedAccessToken) return true;
+  return getGoogleTokenRemainingMs(nowMs) <= thresholdMs;
+}
+
 export function clearGoogleAccessToken(): void {
   cachedAccessToken = null;
+  cachedTokenAcquiredAt = 0;
   notifyTokenChange();
 }
 
