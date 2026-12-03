@@ -381,7 +381,7 @@ export function resolveGeminiCandidateModels(options: {
   nasTopModel?: string;
   requestedEngineId?: string;
 }): string[] {
-  const defaultModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  const defaultModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
   const isValidGeminiModel = (m?: string): m is string =>
     Boolean(
       m &&
@@ -597,6 +597,14 @@ export async function executeGeminiStreamingTurn(
             to: nextFallbackTarget,
             reason: 'Requested model unavailable on provider'
           });
+        } else if (classified.category === 'temporary_outage') {
+          skipDirectAttempt = true;
+          turnBlocked.push(`Gemini (${model}) temporary service outage: ${classified.summary}`);
+          onFailover?.({
+            from: model,
+            to: nextFallbackTarget,
+            reason: 'Service unavailable / high demand: engaging next tier'
+          });
         }
       }
     }
@@ -739,6 +747,7 @@ export async function executeGeminiStreamingTurn(
         classified.category !== 'quota_exhausted' &&
         classified.category !== 'auth_failure' &&
         classified.category !== 'model_unavailable' &&
+        classified.category !== 'temporary_outage' &&
         classified.category !== 'unconfigured' &&
         !streamedSuccessfully &&
         !isClientDisconnected?.();

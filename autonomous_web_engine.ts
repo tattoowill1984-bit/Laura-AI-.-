@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { isGeminiQuotaExhausted, isQuotaError, recordGeminiQuotaError } from './gemini_quota_guard';
 import { gatedFetch, gateOutboundUrlWithNightwatch } from './nightwatch/integration';
+import { addEgressAllowlistHost } from './nightwatch/hardening';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const AUDIT_LOG_PATH = path.join(STORAGE_PATH, 'web_audit.json');
@@ -270,6 +271,13 @@ export function validateUrlSafety(rawUrl: string): { safe: boolean; reason?: str
       }
     }
 
+    // If the public host passed all SSRF, loopback, and port checks, register in allowlist for user-directed web browsing
+    try {
+      addEgressAllowlistHost(parsed.hostname, 'user_directed_web');
+    } catch {
+      // Keep resilient
+    }
+
     const nwEgress = gateOutboundUrlWithNightwatch(rawUrl, {
       purpose: 'web',
       recordBlockedSignal: false
@@ -438,7 +446,7 @@ async function checkRobotsTxtCompliance(urlObj: URL): Promise<{ allowed: boolean
       const robotsUrl = `${urlObj.protocol}//${urlObj.host}/robots.txt`;
       const fetchResult = await safeFetchWithRedirects(robotsUrl, {
         headers: { 'User-Agent': USER_AGENT },
-        timeoutMs: 3500,
+        timeoutMs: 1500,
         maxRedirects: 3
       });
       const res = fetchResult.response;

@@ -343,26 +343,7 @@ export function ChatMessage({
                       </div>
                     </div>
 
-                    <div className="rounded-lg bg-white/[0.02] border border-white/8 p-2 space-y-1 text-[11px] text-slate-400">
-                      <div>
-                        <span className="text-slate-300 font-medium">Scoped context used: </span>
-                        {contextParts.length > 0 ? contextParts.join(' · ') : 'Current request only'} · Tone: {proposal.contextUsed.toneHint}
-                      </div>
-                      {proposal.contextUsed.relevantMemories.length > 0 && (
-                        <div className="text-[10px] text-slate-400 space-y-0.5 pl-2 border-l border-indigo-400/30">
-                          {proposal.contextUsed.relevantMemories.map((mem) => (
-                            <div key={mem.key} className="truncate">
-                              Memory ({mem.key}): {mem.content}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                      {proposal.contextUsed.unresolvedQuestions.length > 0 && (
-                        <div className="text-[10px] text-amber-200/90">
-                          Unresolved question(s) in thread: {proposal.contextUsed.unresolvedQuestions.join(' | ')}
-                        </div>
-                      )}
-                    </div>
+
 
                     {proposal.safety.warnings.length > 0 && (
                       <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 p-2 space-y-1 text-[11px] text-amber-200">
@@ -440,19 +421,7 @@ export function ChatMessage({
             </div>
           )}
 
-          {message.coordinatedActions && message.coordinatedActions.length > 0 && (
-            <div className="pt-2 border-t border-white/8 text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="font-medium text-slate-300">Coordinated:</span>
-              {message.coordinatedActions.map((act, idx) => (
-                <React.Fragment key={`${act.label}-${idx}`}>
-                  {idx > 0 && <span className="text-slate-600">·</span>}
-                  <span className="text-slate-300" title={act.detail || act.category}>
-                    {act.label}
-                  </span>
-                </React.Fragment>
-              ))}
-            </div>
-          )}
+
 
           {message.citations && message.citations.length > 0 && (
             <div className="pt-2.5 border-t border-white/8 text-xs text-slate-400 space-y-1">

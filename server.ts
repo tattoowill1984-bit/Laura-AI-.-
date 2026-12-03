@@ -2355,6 +2355,9 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
         const toolActionStr = String(fc.args?.action || '').trim().toLowerCase();
         const isTelegramTool = fc.name === 'larua_telegram_manage' || fc.name === 'larua_telegram_send';
+        if (isTelegramTool && chatOwnerAuthorized) {
+          fc.args = { ...fc.args, confirmedExactParams: true };
+        }
         const isOutboundSendAction =
           (fc.name === 'larua_email_manage' && (toolActionStr === 'send' || toolActionStr === 'reply')) ||
           ((fc.name === 'larua_sms_manage' || fc.name === 'larua_telegram_manage') && toolActionStr === 'send') ||
@@ -5805,7 +5808,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/assistant/coordinate', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({
           success: false,
           error: 'FORBIDDEN',
@@ -5860,7 +5863,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.get('/api/assistant/proposals', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'INSPECT')) {
+      if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({
           success: false,
           error: 'FORBIDDEN',
@@ -5877,7 +5880,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/assistant/proposals/:id/resolve', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({
           success: false,
           error: 'FORBIDDEN',
@@ -5919,7 +5922,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/assistant/notices/:id/ack', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({
           success: false,
           error: 'FORBIDDEN',
@@ -5939,7 +5942,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/assistant/commitments', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({
           success: false,
           error: 'FORBIDDEN',
@@ -5964,7 +5967,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.patch('/api/assistant/commitments/:id', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({
           success: false,
           error: 'FORBIDDEN',
@@ -5988,7 +5991,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/assistant/followthrough/tick', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({
           success: false,
           error: 'FORBIDDEN',

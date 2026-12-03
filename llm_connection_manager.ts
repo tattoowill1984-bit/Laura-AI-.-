@@ -1193,6 +1193,14 @@ export async function runConnectionHealthCheck(options: {
           `Endpoint reachable (${targetBase})`,
           Date.now() - t0
         );
+      } else if (probe.status === 401 || (targetBase === 'https://api.openai.com/v1' && probe.status === 401)) {
+        updateEngineHealth(
+          engineId,
+          modelName,
+          'unconfigured',
+          `OpenAI API key invalid or unauthenticated (HTTP 401)`,
+          Date.now() - t0
+        );
       } else {
         updateEngineHealth(
           engineId,

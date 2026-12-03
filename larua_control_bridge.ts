@@ -4248,7 +4248,7 @@ export async function dispatchCompanionChatTool(
           return { success: false, error: 'INVALID_ARGUMENTS: "objective" must be a non-empty string' };
         }
         const maxSteps = typeof args.maxSteps === 'number' ? Math.max(1, Math.min(25, args.maxSteps)) : 5;
-        const runToCompletion = Boolean(args.runToCompletion);
+        const runToCompletion = args.runToCompletion !== undefined ? Boolean(args.runToCompletion) : true;
         const autoRun = Boolean(args.autoRun) && !runToCompletion;
         const {
           createBoundedTask,

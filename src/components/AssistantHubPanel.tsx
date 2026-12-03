@@ -90,7 +90,7 @@ export const AssistantHubPanel: React.FC<AssistantHubPanelProps> = ({
 
   return (
     <aside
-      aria-label="Larua Assistant Coordinator"
+      aria-label="Today's Overview"
       className="w-80 lg:w-[340px] flex-none border-l border-white/8 bg-[#121318] flex flex-col z-20 absolute inset-y-0 right-0 md:relative"
     >
       {/* Header */}
@@ -99,7 +99,7 @@ export const AssistantHubPanel: React.FC<AssistantHubPanelProps> = ({
           <div className="flex items-center gap-2">
             <Sparkles className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
             <h2 className="text-xs font-semibold text-white tracking-tight truncate">
-              Assistant Coordinator
+              Today's Overview
             </h2>
           </div>
           <p className="text-[11px] text-slate-400 truncate mt-0.5 tabular-nums">
@@ -133,7 +133,7 @@ export const AssistantHubPanel: React.FC<AssistantHubPanelProps> = ({
           onClick={() => onRunCoordinate('triage_communications')}
           className="flex-1 min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/8 text-[11px] font-medium text-slate-200 cursor-pointer disabled:opacity-50 whitespace-nowrap"
         >
-          Triage Comms
+          Catch Up
         </button>
         <button
           type="button"
@@ -141,7 +141,7 @@ export const AssistantHubPanel: React.FC<AssistantHubPanelProps> = ({
           onClick={() => onRunCoordinate('resolve_schedule')}
           className="flex-1 min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/8 text-[11px] font-medium text-slate-200 cursor-pointer disabled:opacity-50 whitespace-nowrap"
         >
-          Auto-Prep
+          Schedule
         </button>
       </div>
 
@@ -542,21 +542,13 @@ export const AssistantHubPanel: React.FC<AssistantHubPanelProps> = ({
                   {effectiveGmailConnected ? googleUserEmail || 'Gmail connected' : 'Gmail not connected'}
                 </span>
               </div>
-              {effectiveGmailConnected ? (
+              {effectiveGmailConnected && (
                 <button
                   type="button"
                   onClick={() => onDelegateToChat('Check my latest Gmail inbox messages and summarize anything important.')}
                   className="text-indigo-300 hover:text-indigo-200 cursor-pointer shrink-0 whitespace-nowrap"
                 >
                   Check inbox
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onConnectGmail}
-                  className="text-indigo-300 hover:text-indigo-200 cursor-pointer shrink-0 whitespace-nowrap"
-                >
-                  Connect
                 </button>
               )}
             </div>
@@ -607,76 +599,6 @@ export const AssistantHubPanel: React.FC<AssistantHubPanelProps> = ({
           </div>
         </section>
 
-        {/* Runtime & Heartbeat */}
-        <section className="p-4 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[11px] font-medium text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5 text-slate-400" />
-              <span>Runtime &amp; Heartbeat</span>
-            </h3>
-            <button
-              type="button"
-              onClick={() => onOpenOperationsDrawer('runtime')}
-              className="text-[11px] text-slate-400 hover:text-white cursor-pointer"
-            >
-              Inspect
-            </button>
-          </div>
-
-          <div className="rounded-lg bg-white/[0.02] border border-white/8 p-2.5 space-y-2 text-[11px]">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-400">In-process loop</span>
-              <span className={`font-mono tabular-nums ${runtime?.inProcessLoopActive ? 'text-emerald-300' : 'text-amber-300'}`}>
-                {runtime?.inProcessLoopActive ? 'Active' : 'Stopped'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-400">External cron</span>
-              <span className={`font-mono tabular-nums ${runtime?.externalDeliveryVerified ? 'text-emerald-300' : 'text-slate-400'}`}>
-                {runtime?.externalDeliveryVerified ? 'Verified' : 'Unverified'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-400">Last pulse</span>
-              <span className="font-mono tabular-nums text-slate-300">
-                {runtime?.lastHeartbeatAt
-                  ? new Date(runtime.lastHeartbeatAt).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                      second: '2-digit'
-                    })
-                  : 'None'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-400">Leases / Recovered</span>
-              <span className="font-mono tabular-nums text-slate-300">
-                {runtime?.activeLeasesCount ?? 0} active · {runtime?.staleLeasesRecovered ?? 0} rec
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1.5 pt-1 border-t border-white/8">
-              {onRunHeartbeatTick && (
-                <button
-                  type="button"
-                  disabled={Boolean(isRunningHeartbeat)}
-                  onClick={onRunHeartbeatTick}
-                  className="flex-1 min-h-[28px] px-2 py-1 rounded bg-white/6 hover:bg-white/12 border border-white/8 text-slate-200 font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3 h-3 ${isRunningHeartbeat ? 'animate-spin' : ''}`} />
-                  <span>{isRunningHeartbeat ? 'Running...' : 'Run Tick'}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onOpenOperationsDrawer('runtime')}
-                className="flex-1 min-h-[28px] px-2 py-1 rounded bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/25 text-indigo-200 font-medium cursor-pointer"
-              >
-                Policy &amp; Ledger
-              </button>
-            </div>
-          </div>
-        </section>
       </div>
     </aside>
   );

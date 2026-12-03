@@ -1178,7 +1178,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
             }`}
           >
             <ListChecks className="w-3.5 h-3.5" />
-            <span>Bounded Tasks</span>
+            <span>Tasks</span>
             <span className="font-mono text-[10px] opacity-80">({tasks.length})</span>
           </button>
 
@@ -1192,7 +1192,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
             }`}
           >
             <CalendarClock className="w-3.5 h-3.5" />
-            <span>Logistics</span>
+            <span>Plans</span>
             <span className="font-mono text-[10px] opacity-80">
               ({logisticsPlans.filter((p) => p.status === 'active').length}
               {logisticsBrief && logisticsBrief.conflictsCount > 0
@@ -1228,7 +1228,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
             }`}
           >
             <Mail className="w-3.5 h-3.5" />
-            <span>Email &amp; SMS</span>
+            <span>Channels</span>
           </button>
 
           <button
@@ -1241,7 +1241,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
             }`}
           >
             <FileCheck2 className="w-3.5 h-3.5" />
-            <span>Action Receipts</span>
+            <span>Activity History</span>
             <span className="font-mono text-[10px] opacity-80">({receipts.length})</span>
           </button>
 
@@ -1255,7 +1255,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
             }`}
           >
             <ShieldAlert className="w-3.5 h-3.5" />
-            <span>Second Opinion</span>
+            <span>Review</span>
           </button>
 
           <button
@@ -1268,7 +1268,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
             }`}
           >
             <Activity className="w-3.5 h-3.5" />
-            <span>Runtime &amp; Policy</span>
+            <span>System Status</span>
           </button>
         </div>
       </div>

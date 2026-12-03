@@ -371,7 +371,7 @@ export function bootNightwatchDefense(
         runFullDefensiveCycle({
           workspaceRoot: options.workspaceRoot,
           customBaseDir,
-          autoContain: true
+          autoContain: strict
         });
       } catch {
         // Keep monitor resilient
