@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import type { ReminderItem } from './src/types.js';
 import { gatedFetch } from './nightwatch/integration.js';
+import { recordActionReceipt } from './action_receipts.js';
+import { formatInTimezone, getEffectiveUserTemporalProfile } from './temporal_context.js';
 
 const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const TELEGRAM_STATE_FILE = 'telegram_state.json';
@@ -9,6 +12,9 @@ const TELEGRAM_STATE_FILE = 'telegram_state.json';
 export interface TelegramStateData {
   lastUpdateId: number;
   processedUpdateIds: number[];
+  deliveredReminderIds?: string[];
+  webhookUrl?: string;
+  webhookConfiguredAt?: string;
   lastPollAt?: string;
   lastError?: string;
   updatedAt: string;
@@ -25,6 +31,8 @@ export interface TelegramConfigStatus {
   inboundReady: boolean;
   preferTelegram: boolean;
   pollingActive: boolean;
+  webhookConfigured: boolean;
+  webhookUrl?: string;
   lastUpdateId: number;
   lastPollAt?: string;
   lastError?: string;
@@ -59,6 +67,7 @@ export function loadTelegramState(customBaseDir?: string): TelegramStateData {
     return {
       lastUpdateId: 0,
       processedUpdateIds: [],
+      deliveredReminderIds: [],
       updatedAt: new Date().toISOString()
     };
   }
@@ -69,6 +78,12 @@ export function loadTelegramState(customBaseDir?: string): TelegramStateData {
       processedUpdateIds: Array.isArray(parsed?.processedUpdateIds)
         ? parsed.processedUpdateIds.slice(-200)
         : [],
+      deliveredReminderIds: Array.isArray(parsed?.deliveredReminderIds)
+        ? parsed.deliveredReminderIds.map((x: any) => String(x)).slice(-200)
+        : [],
+      webhookUrl: typeof parsed?.webhookUrl === 'string' ? parsed.webhookUrl : undefined,
+      webhookConfiguredAt:
+        typeof parsed?.webhookConfiguredAt === 'string' ? parsed.webhookConfiguredAt : undefined,
       lastPollAt: typeof parsed?.lastPollAt === 'string' ? parsed.lastPollAt : undefined,
       lastError: typeof parsed?.lastError === 'string' ? parsed.lastError : undefined,
       updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
@@ -77,6 +92,7 @@ export function loadTelegramState(customBaseDir?: string): TelegramStateData {
     return {
       lastUpdateId: 0,
       processedUpdateIds: [],
+      deliveredReminderIds: [],
       updatedAt: new Date().toISOString()
     };
   }
@@ -88,6 +104,11 @@ export function saveTelegramState(state: TelegramStateData, customBaseDir?: stri
   const safe: TelegramStateData = {
     lastUpdateId: state.lastUpdateId,
     processedUpdateIds: state.processedUpdateIds.slice(-200),
+    deliveredReminderIds: Array.isArray(state.deliveredReminderIds)
+      ? state.deliveredReminderIds.slice(-200)
+      : [],
+    ...(state.webhookUrl ? { webhookUrl: state.webhookUrl } : {}),
+    ...(state.webhookConfiguredAt ? { webhookConfiguredAt: state.webhookConfiguredAt } : {}),
     ...(state.lastPollAt ? { lastPollAt: state.lastPollAt } : {}),
     ...(state.lastError ? { lastError: state.lastError } : {}),
     updatedAt: new Date().toISOString()
@@ -166,6 +187,8 @@ export function getTelegramBotStatus(customBaseDir?: string): TelegramConfigStat
     inboundReady: Boolean(token) && allowed.length > 0,
     preferTelegram: process.env.LARUA_PREFER_TELEGRAM === 'true',
     pollingActive: Boolean(telegramPollTimer),
+    webhookConfigured: Boolean(state.webhookUrl),
+    webhookUrl: state.webhookUrl,
     lastUpdateId: state.lastUpdateId,
     lastPollAt: state.lastPollAt,
     lastError: state.lastError
@@ -457,4 +480,272 @@ export function stopTelegramPollingLoop(): void {
     clearInterval(telegramPollTimer);
     telegramPollTimer = null;
   }
+}
+
+export function getTelegramWebhookSecret(): string {
+  const explicit = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim().replace(/[^A-Za-z0-9_-]/g, '');
+  if (explicit.length >= 16) {
+    return explicit.slice(0, 128);
+  }
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!botToken) return '';
+  return crypto
+    .createHmac('sha256', botToken)
+    .update('larua-telegram-webhook-secret-v1')
+    .digest('base64url')
+    .slice(0, 40);
+}
+
+export function verifyTelegramWebhookRequestSecret(providedHeader?: string): boolean {
+  const expected = getTelegramWebhookSecret();
+  const actual = typeof providedHeader === 'string' ? providedHeader.trim() : '';
+  if (!expected || !actual) return false;
+  const expBuf = Buffer.from(expected, 'utf8');
+  const actBuf = Buffer.from(actual, 'utf8');
+  if (expBuf.length !== actBuf.length) return false;
+  return crypto.timingSafeEqual(expBuf, actBuf);
+}
+
+export async function processTelegramWebhookUpdate(
+  updatePayload: any,
+  options: {
+    customBaseDir?: string;
+    onMessage?: (msg: TelegramInboundMessage) => void | Promise<void>;
+  } = {}
+): Promise<{
+  ok: boolean;
+  accepted: boolean;
+  ignoredUnauthorized?: boolean;
+  duplicate?: boolean;
+  inbound?: TelegramInboundMessage;
+  error?: string;
+}> {
+  if (!isTelegramConfigured()) {
+    return { ok: false, accepted: false, error: 'TELEGRAM_BOT_TOKEN is not configured.' };
+  }
+  if (getAllowedTelegramChatIds().length === 0) {
+    return {
+      ok: false,
+      accepted: false,
+      error:
+        'Telegram webhook rejected (fail-closed): set a numeric chat_id in TELEGRAM_ALLOWED_CHAT_IDS or TELEGRAM_DEFAULT_CHAT_ID.'
+    };
+  }
+
+  const updateId = typeof updatePayload?.update_id === 'number' ? updatePayload.update_id : 0;
+  const msg = updatePayload?.message || updatePayload?.edited_message;
+  const text = typeof msg?.text === 'string' ? msg.text.trim() : '';
+  const chatId = msg?.chat?.id !== undefined ? String(msg.chat.id).trim() : '';
+
+  if (!updateId || !text || !chatId) {
+    return { ok: true, accepted: false };
+  }
+
+  const state = loadTelegramState(options.customBaseDir);
+  const processedSet = new Set(state.processedUpdateIds);
+  if (processedSet.has(updateId)) {
+    return { ok: true, accepted: false, duplicate: true };
+  }
+
+  processedSet.add(updateId);
+  if (updateId > state.lastUpdateId) {
+    state.lastUpdateId = updateId;
+  }
+  state.processedUpdateIds = Array.from(processedSet).slice(-200);
+  state.lastPollAt = new Date().toISOString();
+
+  // Fail-closed numeric chat-ID allowlist check before any storage or reasoning sees the message
+  if (!isTelegramChatIdAllowed(chatId)) {
+    saveTelegramState(state, options.customBaseDir);
+    return { ok: true, accepted: false, ignoredUnauthorized: true };
+  }
+
+  saveTelegramState(state, options.customBaseDir);
+
+  const first = typeof msg?.from?.first_name === 'string' ? msg.from.first_name.trim() : '';
+  const last = typeof msg?.from?.last_name === 'string' ? msg.from.last_name.trim() : '';
+  const username = typeof msg?.from?.username === 'string' ? msg.from.username.trim() : undefined;
+  const senderName =
+    [first, last].filter(Boolean).join(' ') ||
+    (username ? `@${username}` : `Telegram ${chatId}`);
+
+  const inbound: TelegramInboundMessage = {
+    updateId,
+    messageId: typeof msg?.message_id === 'number' ? msg.message_id : updateId,
+    chatId,
+    fromUserId: msg?.from?.id !== undefined ? String(msg.from.id) : undefined,
+    senderName,
+    username,
+    text,
+    dateUnix: typeof msg?.date === 'number' ? msg.date : Math.floor(Date.now() / 1000)
+  };
+
+  if (options.onMessage) {
+    await Promise.resolve(options.onMessage(inbound));
+  }
+
+  return { ok: true, accepted: true, inbound };
+}
+
+export async function registerTelegramWebhook(options: {
+  webhookUrl: string;
+  fetchImpl?: typeof fetch;
+  customBaseDir?: string;
+}): Promise<{
+  ok: boolean;
+  webhookUrl?: string;
+  error?: string;
+}> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!botToken) {
+    return { ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured.' };
+  }
+  if (getAllowedTelegramChatIds().length === 0) {
+    return {
+      ok: false,
+      error:
+        'Telegram security boundary: set a numeric TELEGRAM_DEFAULT_CHAT_ID or TELEGRAM_ALLOWED_CHAT_IDS before registering webhook.'
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL((options.webhookUrl || '').trim());
+  } catch {
+    return { ok: false, error: 'Invalid webhook URL.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    parsed.protocol !== 'https:' ||
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return { ok: false, error: 'Telegram webhook URL must be a public https:// endpoint.' };
+  }
+
+  const secretToken = getTelegramWebhookSecret();
+  const apiUrl = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/setWebhook`;
+  try {
+    const res = await gatedFetch(
+      apiUrl,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: parsed.toString(),
+          secret_token: secretToken,
+          allowed_updates: ['message', 'edited_message']
+        })
+      },
+      {
+        purpose: 'comms',
+        customBaseDir: options.customBaseDir,
+        fetchFn: options.fetchImpl,
+        timeoutMs: 10000
+      }
+    );
+    const data: any = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        error: data?.description || `Telegram setWebhook returned HTTP ${res.status}`
+      };
+    }
+
+    const state = loadTelegramState(options.customBaseDir);
+    state.webhookUrl = parsed.toString();
+    state.webhookConfiguredAt = new Date().toISOString();
+    delete state.lastError;
+    saveTelegramState(state, options.customBaseDir);
+
+    return { ok: true, webhookUrl: parsed.toString() };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Telegram setWebhook failed' };
+  }
+}
+
+export async function dispatchReminderTelegramNotifications(
+  reminders: ReminderItem[],
+  options: {
+    fetchImpl?: typeof fetch;
+    customBaseDir?: string;
+  } = {}
+): Promise<{
+  attempted: number;
+  sent: number;
+  skipped: number;
+  errors: string[];
+}> {
+  if (!Array.isArray(reminders) || reminders.length === 0) {
+    return { attempted: 0, sent: 0, skipped: 0, errors: [] };
+  }
+  if (!isTelegramConfigured()) {
+    return { attempted: 0, sent: 0, skipped: reminders.length, errors: [] };
+  }
+  const allowedChats = getAllowedTelegramChatIds();
+  if (allowedChats.length === 0) {
+    return { attempted: 0, sent: 0, skipped: reminders.length, errors: [] };
+  }
+
+  const targetChatId =
+    normalizeTelegramTarget(process.env.TELEGRAM_DEFAULT_CHAT_ID || '') || allowedChats[0];
+  if (!targetChatId || !isTelegramChatIdAllowed(targetChatId)) {
+    return { attempted: 0, sent: 0, skipped: reminders.length, errors: [] };
+  }
+
+  const state = loadTelegramState(options.customBaseDir);
+  const deliveredSet = new Set(state.deliveredReminderIds || []);
+  const profile = getEffectiveUserTemporalProfile({ customBaseDir: options.customBaseDir });
+
+  let attempted = 0;
+  let sent = 0;
+  let skipped = 0;
+  const errors: string[] = [];
+
+  for (const r of reminders) {
+    if (!r || !r.id || deliveredSet.has(r.id)) {
+      skipped++;
+      continue;
+    }
+    attempted++;
+    const dueMs = Date.parse(r.dueAt);
+    const whenFormatted = Number.isNaN(dueMs)
+      ? r.dueAt
+      : formatInTimezone(dueMs, r.timezone || profile.timezone, profile.utcOffsetMinutes);
+    const text = `⏰ Larua Reminder: ${r.title}\nScheduled for: ${whenFormatted}`;
+    const res = await sendTelegramBotMessage({
+      chatId: targetChatId,
+      text,
+      fetchImpl: options.fetchImpl,
+      customBaseDir: options.customBaseDir
+    });
+    if (res.ok) {
+      sent++;
+      deliveredSet.add(r.id);
+      recordActionReceipt({
+        actionType: 'sms_send',
+        actor: 'reminder-monitor',
+        capabilityUsed: 'telegram_bridge.dispatchReminderTelegramNotifications',
+        riskLevel: 'low',
+        reversible: false,
+        rawInput: { reminderId: r.id, title: r.title },
+        summary: `Sent Telegram reminder "${r.title}" to allowlisted chat ${maskChatId(targetChatId) || 'owner'}`,
+        outcome: 'executed',
+        changedTarget: '.sovereign_state/telegram_state.json',
+        provenance: 'Reminder due trigger -> Telegram Bot HTTPS API'
+      });
+    } else if (res.error) {
+      errors.push(res.error);
+    }
+  }
+
+  if (sent > 0) {
+    state.deliveredReminderIds = Array.from(deliveredSet).slice(-200);
+    saveTelegramState(state, options.customBaseDir);
+  }
+
+  return { attempted, sent, skipped, errors };
 }

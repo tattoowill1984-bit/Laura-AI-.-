@@ -145,9 +145,12 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   // SMS, Android Companion & Contact state
   const [smsTo, setSmsTo] = useState('');
   const [smsBody, setSmsBody] = useState('');
-  const [smsProvider, setSmsProvider] = useState<'auto' | 'android' | 'twilio'>('auto');
+  const [smsProvider, setSmsProvider] = useState<'auto' | 'telegram' | 'android' | 'twilio'>('auto');
   const [isSendingSms, setIsSendingSms] = useState(false);
   const [smsFeedback, setSmsFeedback] = useState<string | null>(null);
+  const [isPollingTelegram, setIsPollingTelegram] = useState(false);
+  const [isRegisteringWebhook, setIsRegisteringWebhook] = useState(false);
+  const [telegramFeedback, setTelegramFeedback] = useState<string | null>(null);
   const [pairingDeviceName, setPairingDeviceName] = useState('');
   const [pairingPhone, setPairingPhone] = useState('');
   const [isPairingAndroid, setIsPairingAndroid] = useState(false);
@@ -260,6 +263,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
         setCommsStatus({
           gmail: sData.gmail,
           sms: sData.sms,
+          telegram: sData.telegram,
           androidCompanion: sData.androidCompanion,
           gasRelay: sData.gasRelay
         });
@@ -750,7 +754,8 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
           attachments:
             channel === 'email' && emailAttachments.length > 0
               ? emailAttachments.map((a) => a.filename)
-              : undefined
+              : undefined,
+          ...(channel === 'sms' && chosenProvider ? { provider: chosenProvider } : {})
         })
       });
       const data = await res.json();
@@ -906,6 +911,59 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       });
       await loadCommsOverview();
     } catch {}
+  };
+
+  const handlePollTelegram = async () => {
+    if (isPollingTelegram) return;
+    setIsPollingTelegram(true);
+    setTelegramFeedback(null);
+    try {
+      const res = await fetch('/api/comms/telegram/poll', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Telegram poll blocked or unconfigured');
+      }
+      const receivedCount = Array.isArray(data.received) ? data.received.length : 0;
+      const ignoredCount = typeof data.ignoredUnauthorized === 'number' ? data.ignoredUnauthorized : 0;
+      setTelegramFeedback(
+        receivedCount > 0
+          ? `Synced ${receivedCount} new Telegram message${receivedCount === 1 ? '' : 's'}.${ignoredCount > 0 ? ` (${ignoredCount} non-allowlisted ignored)` : ''}`
+          : `No new Telegram messages.${ignoredCount > 0 ? ` (${ignoredCount} non-allowlisted ignored)` : ''}`
+      );
+      await loadCommsOverview();
+    } catch (err: any) {
+      setTelegramFeedback(err?.message || 'Unable to poll Telegram');
+    } finally {
+      setIsPollingTelegram(false);
+    }
+  };
+
+  const handleRegisterTelegramWebhook = async () => {
+    if (isRegisteringWebhook) return;
+    setIsRegisteringWebhook(true);
+    setTelegramFeedback(null);
+    try {
+      const res = await fetch('/api/comms/telegram/webhook/register', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({})
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Unable to register HTTPS webhook');
+      }
+      setTelegramFeedback(`Telegram HTTPS webhook registered: ${data.webhookUrl || 'active'}`);
+      await loadCommsOverview();
+    } catch (err: any) {
+      setTelegramFeedback(err?.message || 'Unable to register Telegram webhook');
+    } finally {
+      setIsRegisteringWebhook(false);
+    }
   };
 
   const handleGenerateAndroidPin = async (e: React.FormEvent) => {
@@ -2106,15 +2164,86 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                 )}
               </div>
 
-              {/* SMS Messaging Form */}
+              {/* Telegram Bot Status & Secrets Setup */}
+              <div className="pt-2.5 border-t border-white/10 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-medium text-slate-100 flex items-center gap-1.5">
+                    <Send className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Telegram Bot</span>
+                  </div>
+                  <span
+                    className={`font-mono text-[10px] px-2 py-0.5 rounded border ${
+                      commsStatus?.telegram?.inboundReady
+                        ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                        : commsStatus?.telegram?.hasBotToken
+                        ? 'bg-amber-500/15 border-amber-500/30 text-amber-200'
+                        : 'bg-white/5 border-white/10 text-slate-400'
+                    }`}
+                  >
+                    {commsStatus?.telegram?.inboundReady
+                      ? `Ready (${commsStatus.telegram.allowedChatIdsCount} Allowlisted)`
+                      : commsStatus?.telegram?.hasBotToken
+                      ? 'Needs Numeric Chat ID'
+                      : 'Not Configured in Secrets'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Telegram uses <span className="text-slate-200 font-medium">HTTPS</span> (no WebSockets needed) and automatically delivers due reminders + two-way replies. Set{' '}
+                  <code className="font-mono text-slate-200">TELEGRAM_BOT_TOKEN</code> and numeric{' '}
+                  <code className="font-mono text-slate-200">TELEGRAM_DEFAULT_CHAT_ID</code> (from <code className="font-mono text-slate-300">@userinfobot</code>) in{' '}
+                  <span className="text-slate-200 font-medium">Cloud Run → Edit &amp; deploy new revision → Variables &amp; Secrets</span> (or AI Studio Secrets), then send{' '}
+                  <code className="font-mono text-slate-300">/start</code> to your bot.
+                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+                  <span>
+                    Allowlist:{' '}
+                    <span className="text-slate-200">
+                      {commsStatus?.telegram?.allowlistConfigured
+                        ? `${commsStatus.telegram.allowedChatIdsCount} numeric ID (${commsStatus.telegram.defaultChatIdMasked || 'set'})`
+                        : 'Required (fail-closed)'}
+                    </span>
+                    {commsStatus?.telegram?.webhookConfigured
+                      ? ' · HTTPS Webhook active'
+                      : commsStatus?.telegram?.pollingActive
+                      ? ' · HTTPS Polling active'
+                      : ''}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleRegisterTelegramWebhook}
+                      disabled={isRegisteringWebhook || !commsStatus?.telegram?.inboundReady}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-200 disabled:opacity-40 cursor-pointer"
+                    >
+                      <span>{isRegisteringWebhook ? 'Syncing...' : 'Sync HTTPS Webhook'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handlePollTelegram}
+                      disabled={isPollingTelegram || !commsStatus?.telegram?.inboundReady}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-200 disabled:opacity-40 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isPollingTelegram ? 'animate-spin' : ''}`} />
+                      <span>{isPollingTelegram ? 'Checking...' : 'Check Telegram'}</span>
+                    </button>
+                  </div>
+                </div>
+                {commsStatus?.telegram?.lastError && (
+                  <div className="text-[10px] text-amber-300">{commsStatus.telegram.lastError}</div>
+                )}
+                {telegramFeedback && <div className="text-[11px] text-sky-300">{telegramFeedback}</div>}
+              </div>
+
+              {/* SMS & Direct Messaging Form */}
               <div className="pt-2.5 border-t border-white/10 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-medium text-slate-100 flex items-center gap-1.5">
                     <MessageSquare className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>SMS Messaging</span>
+                    <span>Direct Messaging (Telegram / SMS)</span>
                   </div>
                   <span
                     className={`font-mono text-[10px] px-2 py-0.5 rounded border ${
+                      commsStatus?.telegram?.inboundReady ||
                       (commsStatus?.androidCompanion?.pairedDevicesCount || 0) > 0 ||
                       commsStatus?.sms?.configured ||
                       commsStatus?.gasRelay?.configured
@@ -2122,7 +2251,9 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                         : 'bg-amber-500/15 border-amber-500/30 text-amber-200'
                     }`}
                   >
-                    {(commsStatus?.androidCompanion?.pairedDevicesCount || 0) > 0 && commsStatus?.sms?.configured
+                    {commsStatus?.telegram?.inboundReady
+                      ? 'Telegram Ready'
+                      : (commsStatus?.androidCompanion?.pairedDevicesCount || 0) > 0 && commsStatus?.sms?.configured
                       ? 'Android + Twilio Ready'
                       : (commsStatus?.androidCompanion?.pairedDevicesCount || 0) > 0
                       ? 'Android Companion Ready'
@@ -2130,11 +2261,11 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                       ? `Twilio ${commsStatus.sms.fromNumberMasked || 'Ready'}`
                       : commsStatus?.gasRelay?.configured
                       ? 'GAS Relay Ready'
-                      : 'SMS Gateway Unconfigured'}
+                      : 'Gateway Unconfigured'}
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Auto-routes through your paired Google Messages Android phone when connected, with optional Twilio or GAS relay fallback.
+                  Routes through Telegram Bot, paired Android phone, Twilio, or GAS relay with explicit send approval.
                 </p>
                 <form onSubmit={handleSendSms} className="space-y-1.5">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
@@ -2142,15 +2273,16 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                       type="text"
                       value={smsTo}
                       onChange={(e) => setSmsTo(e.target.value)}
-                      placeholder="Phone (+1...) or contact name"
+                      placeholder="Chat ID, phone (+1...), or contact"
                       className="sm:col-span-2 bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
                     />
                     <select
                       value={smsProvider}
-                      onChange={(e) => setSmsProvider(e.target.value as 'auto' | 'android' | 'twilio')}
+                      onChange={(e) => setSmsProvider(e.target.value as 'auto' | 'telegram' | 'android' | 'twilio')}
                       className="bg-[#18181F] border border-white/10 rounded-lg px-2 py-1.5 text-xs text-slate-200"
                     >
                       <option value="auto">Auto Route</option>
+                      <option value="telegram">Telegram Bot</option>
                       <option value="android">Android Phone</option>
                       <option value="twilio">Twilio SMS</option>
                     </select>
@@ -2159,7 +2291,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                     rows={2}
                     value={smsBody}
                     onChange={(e) => setSmsBody(e.target.value)}
-                    placeholder="Write SMS message..."
+                    placeholder="Write message..."
                     className="w-full bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
                   />
                   <button
@@ -2168,7 +2300,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                     className="flex items-center gap-1.5 px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    <span>{isLoadingCommsPreview ? 'Preparing Review...' : 'Review & Send SMS'}</span>
+                    <span>{isLoadingCommsPreview ? 'Preparing Review...' : 'Review & Send'}</span>
                   </button>
                 </form>
                 {smsFeedback && <div className="text-[11px] text-cyan-300">{smsFeedback}</div>}

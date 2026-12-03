@@ -232,7 +232,14 @@ import {
   getTelegramBotStatus,
   pollTelegramUpdates,
   startTelegramPollingLoop,
-  stopTelegramPollingLoop
+  stopTelegramPollingLoop,
+  dispatchReminderTelegramNotifications,
+  processTelegramWebhookUpdate,
+  registerTelegramWebhook,
+  verifyTelegramWebhookRequestSecret,
+  sendTelegramBotMessage,
+  isTelegramChatIdAllowed,
+  type TelegramInboundMessage
 } from './telegram_bridge';
 import {
   loadBoundedTasks,
@@ -298,7 +305,8 @@ import {
   getDefaultLocalTimezone,
   saveUserTemporalProfile,
   getEffectiveUserTemporalProfile,
-  formatCompactAge
+  formatCompactAge,
+  formatInTimezone
 } from './temporal_context';
 import {
   evaluateAndRecordTurnReflection,
@@ -450,6 +458,123 @@ function getActiveBackgroundGoogleToken(): string | null {
   return latestToken;
 }
 
+// Shared two-way Telegram handler for both HTTPS webhooks and polling fallback
+async function handleInboundTelegramMessage(msg: TelegramInboundMessage): Promise<void> {
+  if (!isTelegramChatIdAllowed(msg.chatId)) return;
+  try {
+    recordInboundSms({
+      from: msg.chatId,
+      senderName: msg.senderName,
+      body: msg.text,
+      messageSid: String(msg.messageId),
+      provider: 'telegram_bot',
+      executionPath: 'telegram_bot'
+    });
+  } catch {}
+
+  const trimmed = msg.text.trim();
+  const lower = trimmed.toLowerCase();
+  const profile = getEffectiveUserTemporalProfile();
+
+  try {
+    if (lower === '/start' || lower === '/help') {
+      await sendTelegramBotMessage({
+        chatId: msg.chatId,
+        text: [
+          'Larua Assistant is connected over HTTPS.',
+          'Try:',
+          '• "Remind me in 15 minutes to check the stove"',
+          '• "Remind me tomorrow at 9am to call Alex"',
+          '• /reminders — see upcoming reminders',
+          '• Or ask me anything directly here.'
+        ].join('\n')
+      });
+      return;
+    }
+
+    if (lower === '/reminders' || lower === 'reminders') {
+      const active = listReminders().filter((r) => r.status === 'pending' || r.status === 'triggered');
+      if (active.length === 0) {
+        await sendTelegramBotMessage({
+          chatId: msg.chatId,
+          text: 'You have no pending reminders right now. Send "Remind me ..." anytime to set one.'
+        });
+        return;
+      }
+      const lines = active.slice(0, 10).map((r) => {
+        const dueMs = Date.parse(r.dueAt);
+        const formatted = Number.isNaN(dueMs)
+          ? r.dueAt
+          : formatInTimezone(dueMs, r.timezone || profile.timezone, profile.utcOffsetMinutes);
+        const tag = r.status === 'triggered' ? '⏰ DUE' : '•';
+        return `${tag} ${r.title} (${formatted})`;
+      });
+      await sendTelegramBotMessage({
+        chatId: msg.chatId,
+        text: `Your active reminders:\n${lines.join('\n')}`
+      });
+      return;
+    }
+
+    const parsedReminder = parseNaturalLanguageReminder(
+      trimmed,
+      profile.timezone,
+      Date.now(),
+      profile.utcOffsetMinutes
+    );
+    if (parsedReminder) {
+      const { reminder } = createReminder({
+        title: parsedReminder.title,
+        dueAt: parsedReminder.dueAt,
+        timezone: parsedReminder.timezone,
+        sourceText: trimmed
+      });
+      const dueMs = Date.parse(reminder.dueAt);
+      const whenStr = Number.isNaN(dueMs)
+        ? reminder.dueAt
+        : formatInTimezone(dueMs, reminder.timezone || profile.timezone, profile.utcOffsetMinutes);
+      await sendTelegramBotMessage({
+        chatId: msg.chatId,
+        text: `⏰ Reminder set: "${reminder.title}"\nScheduled for: ${whenStr}\nI'll message you right here on Telegram when it's due.`
+      });
+      return;
+    }
+
+    const activeReminders = listReminders()
+      .filter((r) => r.status === 'pending' || r.status === 'triggered')
+      .slice(0, 8)
+      .map((r) => `- ${r.title} (${r.status}, due ${r.dueAt})`)
+      .join('\n');
+    const nowLocal = formatInTimezone(Date.now(), profile.timezone, profile.utcOffsetMinutes);
+
+    const turn = await executeSwappableReasoningTurn({
+      prompt: trimmed,
+      geminiClient: getGenAI(),
+      systemInstructionOverride: [
+        'You are Larua AI responding directly to the owner over Telegram.',
+        `Current local time (${profile.timezone}): ${nowLocal}.`,
+        activeReminders ? `Active reminders:\n${activeReminders}` : 'Active reminders: none.',
+        'Be concise, helpful, practical, and honest about what actions were or were not taken.'
+      ].join('\n\n')
+    });
+
+    const replyText = (turn.responseText || '').trim();
+    if (replyText) {
+      await sendTelegramBotMessage({
+        chatId: msg.chatId,
+        text: replyText.slice(0, 3800)
+      });
+    }
+  } catch (err: any) {
+    try {
+      await sendTelegramBotMessage({
+        chatId: msg.chatId,
+        text: `Received your message, but ran into an error: ${err?.message || 'unexpected error'}`
+      });
+    } catch {}
+  }
+}
+
 // Initialize storage & run first self-heal cycle
 initStorage();
 if (process.env.NODE_ENV !== 'test') {
@@ -466,9 +591,11 @@ if (process.env.NODE_ENV !== 'test') {
     targetId: 'chat_sessions',
     reason: 'Startup catch-up conversation review'
   });
-  // Dispatch Web Push notifications automatically whenever a reminder transitions to triggered
+
+  // Dispatch Web Push AND Telegram notifications automatically whenever a reminder transitions to triggered
   registerReminderTriggeredListener((triggered) => {
     void dispatchReminderPushNotifications(triggered);
+    void dispatchReminderTelegramNotifications(triggered);
   });
 
   // Immediately catch missed/overdue reminders across server restarts
@@ -485,21 +612,28 @@ if (process.env.NODE_ENV !== 'test') {
     getGoogleAccessToken: () => getActiveBackgroundGoogleToken()
   });
 
-  // Start Telegram Bot inbound long-polling when TELEGRAM_BOT_TOKEN is configured
-  startTelegramPollingLoop({
-    onMessage: (msg) => {
-      try {
-        recordInboundSms({
-          from: msg.chatId,
-          senderName: msg.senderName,
-          body: msg.text,
-          messageSid: String(msg.messageId),
-          provider: 'telegram_bot',
-          executionPath: 'telegram_bot'
+  // Register HTTPS Telegram webhook automatically when APP_URL is public HTTPS, and keep polling active when not using webhook
+  const tgStatusAtBoot = getTelegramBotStatus();
+  const appUrlRaw = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (tgStatusAtBoot.inboundReady && appUrlRaw.startsWith('https://')) {
+    void registerTelegramWebhook({
+      webhookUrl: `${appUrlRaw}/api/comms/telegram/webhook`
+    }).then((wh) => {
+      if (!wh.ok) {
+        startTelegramPollingLoop({
+          onMessage: (msg) => {
+            void handleInboundTelegramMessage(msg);
+          }
         });
-      } catch {}
-    }
-  });
+      }
+    });
+  } else {
+    startTelegramPollingLoop({
+      onMessage: (msg) => {
+        void handleInboundTelegramMessage(msg);
+      }
+    });
+  }
 
   // Automatic model discovery, health check, LLM auto-connect, and situational observation on boot
   autoBootstrapConnectedLlm({ geminiClient: getGenAI() })
@@ -6573,21 +6707,64 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
     }
     try {
+      const inboundMessages: TelegramInboundMessage[] = [];
       const pollRes = await pollTelegramUpdates({
         onMessage: (msg) => {
-          recordInboundSms({
-            from: msg.chatId,
-            senderName: msg.senderName,
-            body: msg.text,
-            messageSid: String(msg.messageId),
-            provider: 'telegram_bot',
-            executionPath: 'telegram_bot'
-          });
+          inboundMessages.push(msg);
         }
       });
+      for (const inbound of inboundMessages) {
+        await handleInboundTelegramMessage(inbound);
+      }
       res.status(pollRes.ok ? 200 : 400).json({ success: pollRes.ok, ...pollRes });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Telegram poll failed' });
+    }
+  });
+
+  app.post('/api/comms/telegram/webhook', async (req, res) => {
+    const providedSecret =
+      typeof req.headers['x-telegram-bot-api-secret-token'] === 'string'
+        ? req.headers['x-telegram-bot-api-secret-token']
+        : undefined;
+    if (!verifyTelegramWebhookRequestSecret(providedSecret)) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN_WEBHOOK_SECRET' });
+    }
+    try {
+      const result = await processTelegramWebhookUpdate(req.body, {
+        onMessage: handleInboundTelegramMessage
+      });
+      return res.status(result.ok ? 200 : 400).json(result);
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Telegram webhook failed' });
+    }
+  });
+
+  app.post('/api/comms/telegram/webhook/register', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const explicitUrl = typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl.trim() : '';
+      const envAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+      const fwdHost = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0].trim() : '';
+      const reqHost = fwdHost || req.get('host') || '';
+      const fallbackUrl = envAppUrl
+        ? `${envAppUrl}/api/comms/telegram/webhook`
+        : reqHost && !reqHost.includes('localhost') && !reqHost.includes('127.0.0.1')
+        ? `https://${reqHost}/api/comms/telegram/webhook`
+        : '';
+      const targetUrl = explicitUrl || fallbackUrl;
+      if (!targetUrl) {
+        return res.status(400).json({
+          success: false,
+          error: 'Could not determine public HTTPS URL for Telegram webhook.'
+        });
+      }
+      const reg = await registerTelegramWebhook({ webhookUrl: targetUrl });
+      res.status(reg.ok ? 200 : 400).json({ success: reg.ok, ...reg, telegram: getTelegramBotStatus() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to register Telegram webhook' });
     }
   });
 

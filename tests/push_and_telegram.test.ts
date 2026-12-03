@@ -25,12 +25,17 @@ import {
   runReminderMonitorTick
 } from '../reminders_engine.js';
 import {
+  dispatchReminderTelegramNotifications,
   getTelegramBotStatus,
+  getTelegramWebhookSecret,
   isTelegramChatIdAllowed,
   pollTelegramUpdates,
+  processTelegramWebhookUpdate,
+  registerTelegramWebhook,
   sendTelegramBotMessage,
   startTelegramPollingLoop,
-  stopTelegramPollingLoop
+  stopTelegramPollingLoop,
+  verifyTelegramWebhookRequestSecret
 } from '../telegram_bridge.js';
 import {
   getCommunicationHistory,
@@ -65,6 +70,7 @@ describe('Web Push VAPID & Telegram Bot Transport', () => {
       'TELEGRAM_BOT_TOKEN',
       'TELEGRAM_DEFAULT_CHAT_ID',
       'TELEGRAM_ALLOWED_CHAT_IDS',
+      'TELEGRAM_WEBHOOK_SECRET',
       'LARUA_PREFER_TELEGRAM',
       'VAPID_PUBLIC_KEY',
       'VAPID_PRIVATE_KEY',
@@ -448,5 +454,153 @@ describe('Web Push VAPID & Telegram Bot Transport', () => {
     assert.equal(status.telegram?.allowlistConfigured, true);
     assert.equal(status.telegram?.allowlistEnforced, true);
     assert.equal(getTelegramBotStatus(tmpBaseDir).lastUpdateId, 102);
+  });
+
+  it('dispatches due reminders to allowlisted Telegram chat with deduplication', async () => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456:fake-test-token-for-unit-test';
+    process.env.TELEGRAM_DEFAULT_CHAT_ID = '99887766';
+
+    const sentPayloads: Array<{ chat_id: string; text: string }> = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      sentPayloads.push(body);
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id: 888, chat: { id: 99887766 } } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    let hookDone: Promise<unknown> | null = null;
+    const unregister = registerReminderTriggeredListener((triggered, dir) => {
+      hookDone = dispatchReminderTelegramNotifications(triggered, {
+        customBaseDir: dir,
+        fetchImpl: mockFetch
+      });
+    });
+
+    try {
+      const pastIso = new Date(Date.now() - 30_000).toISOString();
+      const { reminder } = createReminder({
+        title: 'Take evening meds',
+        dueAt: pastIso,
+        timezone: 'America/Los_Angeles',
+        customBaseDir: tmpBaseDir
+      });
+      const tick = runReminderMonitorTick(Date.now(), tmpBaseDir);
+      assert.equal(tick.newlyTriggered.length, 1);
+      assert.ok(hookDone);
+      const summary: any = await hookDone;
+      assert.equal(summary.attempted, 1);
+      assert.equal(summary.sent, 1);
+      assert.equal(sentPayloads.length, 1);
+      assert.equal(sentPayloads[0].chat_id, '99887766');
+      assert.ok(sentPayloads[0].text.includes('Take evening meds'));
+
+      // Re-dispatching same triggered reminder ID must deduplicate
+      const secondTry = await dispatchReminderTelegramNotifications([reminder], {
+        customBaseDir: tmpBaseDir,
+        fetchImpl: mockFetch
+      });
+      assert.equal(secondTry.sent, 0);
+      assert.equal(secondTry.skipped, 1);
+      assert.equal(sentPayloads.length, 1);
+    } finally {
+      unregister();
+    }
+  });
+
+  it('verifies HTTPS webhook secret, rejects un-allowlisted chats, and registers HTTPS webhooks', async () => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456:fake-test-token-for-unit-test';
+    process.env.TELEGRAM_DEFAULT_CHAT_ID = '99887766';
+
+    const secret = getTelegramWebhookSecret();
+    assert.ok(secret.length >= 16);
+    assert.equal(verifyTelegramWebhookRequestSecret(secret), true);
+    assert.equal(verifyTelegramWebhookRequestSecret('wrong-secret'), false);
+
+    // Non-allowlisted chat via webhook is ignored before onMessage runs
+    let deliveredCount = 0;
+    const unauthorizedRes = await processTelegramWebhookUpdate(
+      {
+        update_id: 501,
+        message: {
+          message_id: 51,
+          chat: { id: 11111111 },
+          from: { id: 11111111, first_name: 'Stranger' },
+          text: 'Remind me to do something bad',
+          date: 1700000100
+        }
+      },
+      {
+        customBaseDir: tmpBaseDir,
+        onMessage: () => {
+          deliveredCount++;
+        }
+      }
+    );
+    assert.equal(unauthorizedRes.ok, true);
+    assert.equal(unauthorizedRes.accepted, false);
+    assert.equal(unauthorizedRes.ignoredUnauthorized, true);
+    assert.equal(deliveredCount, 0);
+
+    // Allowlisted owner chat via webhook passes once and deduplicates duplicate update_id
+    const ownerMsgs: string[] = [];
+    const ownerUpdate = {
+      update_id: 502,
+      message: {
+        message_id: 52,
+        chat: { id: 99887766 },
+        from: { id: 99887766, first_name: 'Will' },
+        text: 'Remind me in 5 minutes to stretch',
+        date: 1700000120
+      }
+    };
+    const okRes = await processTelegramWebhookUpdate(ownerUpdate, {
+      customBaseDir: tmpBaseDir,
+      onMessage: (m) => {
+        ownerMsgs.push(m.text);
+      }
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.accepted, true);
+    assert.deepEqual(ownerMsgs, ['Remind me in 5 minutes to stretch']);
+
+    const dupRes = await processTelegramWebhookUpdate(ownerUpdate, {
+      customBaseDir: tmpBaseDir,
+      onMessage: (m) => {
+        ownerMsgs.push(m.text);
+      }
+    });
+    assert.equal(dupRes.duplicate, true);
+    assert.equal(ownerMsgs.length, 1);
+
+    // Reject http:// or localhost webhook URLs
+    const badWh = await registerTelegramWebhook({
+      webhookUrl: 'http://localhost:3000/api/comms/telegram/webhook',
+      customBaseDir: tmpBaseDir
+    });
+    assert.equal(badWh.ok, false);
+
+    // Register public https:// webhook with secret_token over HTTPS
+    const whCalls: Array<{ url: string; body: any }> = [];
+    const whFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      whCalls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+      return new Response(JSON.stringify({ ok: true, result: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    };
+    const goodWh = await registerTelegramWebhook({
+      webhookUrl: 'https://larua.example.com/api/comms/telegram/webhook',
+      fetchImpl: whFetch,
+      customBaseDir: tmpBaseDir
+    });
+    assert.equal(goodWh.ok, true);
+    assert.equal(whCalls.length, 1);
+    assert.ok(whCalls[0].url.includes('/setWebhook'));
+    assert.equal(whCalls[0].body.url, 'https://larua.example.com/api/comms/telegram/webhook');
+    assert.equal(whCalls[0].body.secret_token, secret);
+    assert.equal(getTelegramBotStatus(tmpBaseDir).webhookConfigured, true);
   });
 });

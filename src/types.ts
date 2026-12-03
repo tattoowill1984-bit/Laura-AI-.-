@@ -2189,6 +2189,8 @@ export interface CommunicationProviderStatus {
     inboundReady: boolean;
     preferTelegram: boolean;
     pollingActive: boolean;
+    webhookConfigured?: boolean;
+    webhookUrl?: string;
     lastUpdateId: number;
     lastPollAt?: string;
     lastError?: string;
