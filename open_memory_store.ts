@@ -22,6 +22,8 @@ import {
   renderManifestPromptBlock
 } from './identity_manifest.js';
 import { recordActionReceipt } from './action_receipts.js';
+import { setWorkingMemory } from './unified_memory_service.js';
+import { withCenturyMemory, nowUtcTs } from './century_memory.js';
 
 const DEFAULT_PORTABLE_DIR = path.resolve(process.cwd(), '.sovereign_state', 'portable_memory');
 
@@ -359,6 +361,11 @@ export function updateWorkingWindow(
     updatedAt: new Date().toISOString()
   };
   safeWriteAtomic(p.workingFile, JSON.stringify(next, null, 2));
+  try {
+    setWorkingMemory('open_working_window', next);
+  } catch {
+    // ignore
+  }
   return next;
 }
 
@@ -760,6 +767,33 @@ export function upsertSemanticKnowledgeNote(
   }
 
   safeWriteAtomic(p.knowledgeGraphFile, JSON.stringify(graph, null, 2));
+
+  try {
+    withCenturyMemory(customBaseDir, (century) => {
+      const recId = `PORTABLE-${node.key}-${Date.now().toString(36)}`;
+      century.ingestRecord(recId, 'semantic', node.summary, input.provenance || 'portable_open_store', nowUtcTs(), 'verified', null);
+      century.upsertBelief(
+        node.key,
+        node.summary,
+        recId,
+        node.confidence,
+        input.revisionReason || 'Portable semantic note upsert',
+        { trustState: 'verified' }
+      );
+      if (input.relatedToKey?.trim()) {
+        century.addEdge({
+          sourceId: node.key,
+          targetId: input.relatedToKey.trim(),
+          relation: input.relation || 'relates_to',
+          weight: 0.9,
+          evidenceRecordId: recId
+        });
+      }
+    });
+  } catch {
+    // ignore
+  }
+
   return node;
 }
 

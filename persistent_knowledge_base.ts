@@ -18,6 +18,7 @@ import {
   KnowledgeBaseSearchResult,
   KnowledgeBaseStats
 } from './src/types.js';
+import { remember, setWorkingMemory } from './unified_memory_service.js';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const KB_FILE_PATH = path.join(STORAGE_PATH, 'knowledge_base.json');
@@ -449,6 +450,11 @@ export function saveWorkingMemory(state: WorkingMemoryState): void {
   } catch (err) {
     console.warn('[KnowledgeBase] Notice saving working memory:', err);
   }
+  try {
+    setWorkingMemory('working_memory', state);
+  } catch {
+    // ignore
+  }
 }
 
 export function updateWorkingMemory(updates: Partial<WorkingMemoryState>): WorkingMemoryState {
@@ -662,6 +668,28 @@ export function addKnowledgeFact(fact: Omit<KnowledgeFactItem, 'id' | 'category'
 
   store.items.unshift(newItem);
   saveKnowledgeBase(store);
+  try {
+    remember({
+      recordId: `KB-${newItem.id}`,
+      content: newItem.statement,
+      layer: 'semantic',
+      origin: 'persistent_knowledge_base.addKnowledgeFact',
+      topic: newItem.key,
+      confidence: newItem.confidence,
+      links:
+        newItem.subject && newItem.predicate && newItem.object
+          ? [
+              {
+                targetId: String(newItem.object),
+                relation: String(newItem.predicate),
+                weight: 1.0
+              }
+            ]
+          : undefined
+    });
+  } catch {
+    // ignore
+  }
   return newItem;
 }
 
@@ -679,6 +707,18 @@ export function addKnowledgeConcept(concept: Omit<KnowledgeConceptItem, 'id' | '
 
   store.items.unshift(newItem);
   saveKnowledgeBase(store);
+  try {
+    remember({
+      recordId: `KB-${newItem.id}`,
+      content: `${newItem.name}: ${newItem.definition}`,
+      layer: 'semantic',
+      origin: 'persistent_knowledge_base.addKnowledgeConcept',
+      topic: newItem.name,
+      confidence: newItem.confidence
+    });
+  } catch {
+    // ignore
+  }
   return newItem;
 }
 
@@ -696,6 +736,19 @@ export function addKnowledgeExperience(exp: Omit<KnowledgeExperienceItem, 'id' |
 
   store.items.unshift(newItem);
   saveKnowledgeBase(store);
+  try {
+    const lessons = Array.isArray(newItem.lessonsLearned) ? newItem.lessonsLearned.join('; ') : '';
+    remember({
+      recordId: `KB-${newItem.id}`,
+      content: `${newItem.title} (${newItem.outcome}) — ${newItem.context}${lessons ? ` -> ${lessons}` : ''}`,
+      layer: 'episodic',
+      origin: 'persistent_knowledge_base.addKnowledgeExperience',
+      topic: newItem.title,
+      confidence: newItem.confidence
+    });
+  } catch {
+    // ignore
+  }
   return newItem;
 }
 
@@ -712,6 +765,18 @@ export function addKnowledgeProcedure(proc: Omit<KnowledgeProcedureItem, 'id' | 
 
   store.items.unshift(newItem);
   saveKnowledgeBase(store);
+  try {
+    const stepsText = Array.isArray(newItem.steps) ? newItem.steps.map(s => s.instruction).join('; ') : '';
+    remember({
+      recordId: `KB-${newItem.id}`,
+      content: `${newItem.name} (${newItem.goal}): ${stepsText}`,
+      layer: 'procedural',
+      origin: 'persistent_knowledge_base.addKnowledgeProcedure',
+      topic: newItem.name
+    });
+  } catch {
+    // ignore
+  }
   return newItem;
 }
 
@@ -744,6 +809,19 @@ export function setUserPreferenceMemory(key: string, traitOrPreference: string):
   }
 
   saveKnowledgeBase(store);
+  try {
+    remember({
+      recordId: `KB-${item.id}-${Date.now().toString(36)}`,
+      content: traitOrPreference,
+      layer: 'foundational',
+      origin: 'persistent_knowledge_base.setUserPreferenceMemory',
+      topic: key,
+      confidence: 1.0,
+      trustState: 'verified'
+    });
+  } catch {
+    // ignore
+  }
   return item;
 }
 

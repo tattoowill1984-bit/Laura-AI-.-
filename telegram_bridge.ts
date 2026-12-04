@@ -128,8 +128,58 @@ export function isStrictNumericTelegramChatId(raw: string): boolean {
   return /^-?\d{5,20}$/.test((raw || '').trim());
 }
 
-export function getAllowedTelegramChatIds(): string[] {
+export interface TelegramConfigData {
+  botToken?: string;
+  defaultChatId?: string;
+  allowedChatIds?: string[];
+  updatedAt?: string;
+}
+
+export function loadTelegramConfig(customBaseDir?: string): TelegramConfigData {
+  const baseDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
+  const filePath = path.join(baseDir, 'telegram_config.json');
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+export function saveTelegramConfig(config: TelegramConfigData, customBaseDir?: string): void {
+  const baseDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
+  ensureDir(baseDir);
+  const filePath = path.join(baseDir, 'telegram_config.json');
+  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmp, JSON.stringify({ ...config, updatedAt: new Date().toISOString() }, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+
+export function getEffectiveTelegramBotToken(customBaseDir?: string): string {
+  const cfg = loadTelegramConfig(customBaseDir);
+  if (cfg.botToken && cfg.botToken.trim()) return cfg.botToken.trim();
+  return (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+}
+
+export function getEffectiveTelegramDefaultChatId(customBaseDir?: string): string {
+  const cfg = loadTelegramConfig(customBaseDir);
+  if (cfg.defaultChatId && cfg.defaultChatId.trim()) return cfg.defaultChatId.trim();
+  return (process.env.TELEGRAM_DEFAULT_CHAT_ID || '').trim();
+}
+
+export function getAllowedTelegramChatIds(customBaseDir?: string): string[] {
   const list = new Set<string>();
+  const cfg = loadTelegramConfig(customBaseDir);
+  if (cfg.defaultChatId && isStrictNumericTelegramChatId(cfg.defaultChatId)) {
+    list.add(normalizeTelegramTarget(cfg.defaultChatId)!);
+  }
+  if (Array.isArray(cfg.allowedChatIds)) {
+    for (const id of cfg.allowedChatIds) {
+      const clean = normalizeTelegramTarget(id);
+      if (clean && isStrictNumericTelegramChatId(clean)) list.add(clean);
+    }
+  }
+
   const def = normalizeTelegramTarget(process.env.TELEGRAM_DEFAULT_CHAT_ID || '') || '';
   if (isStrictNumericTelegramChatId(def)) list.add(def);
   const extra = (process.env.TELEGRAM_ALLOWED_CHAT_IDS || '')
@@ -140,10 +190,10 @@ export function getAllowedTelegramChatIds(): string[] {
   return Array.from(list);
 }
 
-export function isTelegramChatIdAllowed(chatId: string): boolean {
+export function isTelegramChatIdAllowed(chatId: string, customBaseDir?: string): boolean {
   const clean = normalizeTelegramTarget(chatId) || (chatId || '').trim();
   if (!isStrictNumericTelegramChatId(clean)) return false;
-  const allowed = getAllowedTelegramChatIds();
+  const allowed = getAllowedTelegramChatIds(customBaseDir);
   if (allowed.length === 0) return false;
   return allowed.includes(clean);
 }
@@ -164,17 +214,17 @@ export function normalizeTelegramTarget(raw: string): string | null {
   return null;
 }
 
-export function isTelegramConfigured(): boolean {
-  return Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim());
+export function isTelegramConfigured(customBaseDir?: string): boolean {
+  return Boolean(getEffectiveTelegramBotToken(customBaseDir));
 }
 
 let telegramPollTimer: ReturnType<typeof setInterval> | null = null;
 let telegramPollInFlight = false;
 
 export function getTelegramBotStatus(customBaseDir?: string): TelegramConfigStatus {
-  const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-  const defChat = (process.env.TELEGRAM_DEFAULT_CHAT_ID || '').trim();
-  const allowed = getAllowedTelegramChatIds();
+  const token = getEffectiveTelegramBotToken(customBaseDir);
+  const defChat = getEffectiveTelegramDefaultChatId(customBaseDir);
+  const allowed = getAllowedTelegramChatIds(customBaseDir);
   const state = loadTelegramState(customBaseDir);
   return {
     configured: Boolean(token),
@@ -208,12 +258,12 @@ export async function sendTelegramBotMessage(options: {
   error?: string;
   networkError?: boolean;
 }> {
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const botToken = getEffectiveTelegramBotToken(options.customBaseDir);
   if (!botToken) {
     return { ok: false, status: 400, error: 'TELEGRAM_BOT_TOKEN is not configured on the server.' };
   }
 
-  const allowedChats = getAllowedTelegramChatIds();
+  const allowedChats = getAllowedTelegramChatIds(options.customBaseDir);
   if (allowedChats.length === 0) {
     return {
       ok: false,
@@ -225,7 +275,7 @@ export async function sendTelegramBotMessage(options: {
 
   const targetChatId =
     normalizeTelegramTarget(options.chatId || '') ||
-    (process.env.TELEGRAM_DEFAULT_CHAT_ID || '').trim();
+    getEffectiveTelegramDefaultChatId(options.customBaseDir);
 
   if (!targetChatId) {
     return {
@@ -235,7 +285,7 @@ export async function sendTelegramBotMessage(options: {
     };
   }
 
-  if (!isTelegramChatIdAllowed(targetChatId)) {
+  if (!isTelegramChatIdAllowed(targetChatId, options.customBaseDir)) {
     return {
       ok: false,
       status: 403,

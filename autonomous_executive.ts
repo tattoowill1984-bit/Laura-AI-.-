@@ -63,6 +63,7 @@ import {
   runProactiveInboundTriage,
   syncGmailInboxBackground
 } from './communications_engine.js';
+import { setWorkingMemory } from './unified_memory_service.js';
 import {
   buildSituationalDecisionContext,
   getEffectiveUserTemporalProfile
@@ -681,6 +682,27 @@ export async function executeAutonomousBackgroundPulse(
       actionsTaken.push(
         `Situational orientation (${effectiveTemporal.timezone}, ${situationalContext.dayPhase.replace('_', ' ')}): ${situationalContext.situationalSummary}`
       );
+    }
+
+    if (!options.customBaseDir) {
+      try {
+        setWorkingMemory(
+          'situational_orientation',
+          {
+            cycleNumber,
+            timezone: effectiveTemporal.timezone,
+            dayPhase: situationalContext.dayPhase,
+            overdueCount: situationalContext.overdueItems.length,
+            unansweredInboundCount: situationalContext.unansweredInbound.length,
+            imminentCount: situationalContext.imminentItems.length,
+            summary: situationalContext.situationalSummary,
+            updatedAt: new Date(nowMs).toISOString()
+          },
+          120_000
+        );
+      } catch {
+        // non-fatal
+      }
     }
 
     if (!options.skipLeaseRecovery) {

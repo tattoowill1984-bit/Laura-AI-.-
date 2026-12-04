@@ -26,7 +26,8 @@ import {
   buildScopedCommunicationContext
 } from './communications_engine.js';
 import { getAndroidBridgeStatus } from './android_companion_bridge.js';
-import { searchMemories, recordUnifiedMemory } from './larua_memory_engine.js';
+import { searchMemories, recordUnifiedMemory, searchUnifiedAndCenturyMemories } from './larua_memory_engine.js';
+import { remember } from './unified_memory_service.js';
 import { loadFollowUpStore, createCommitment } from './assistant_followup_engine.js';
 import { getEffectiveUserTemporalProfile } from './temporal_context.js';
 
@@ -375,6 +376,18 @@ export async function executeCoordinatedGoal(
         tags: ['coordinated'],
         customBaseDir
       });
+      try {
+        remember({
+          recordId: `COORD-${rec.item.id}`,
+          content: input.rememberFact.trim(),
+          layer: 'semantic',
+          origin: context.source || 'assistant_coordinator',
+          topic: memKey,
+          trustState: 'verified'
+        });
+      } catch {
+        // ignore
+      }
       savedMemory = { key: rec.item.key, content: rec.item.content };
       coordinatedActions.push({
         label: 'Saved memory',
@@ -388,13 +401,22 @@ export async function executeCoordinatedGoal(
 
   if (goal) {
     try {
-      const memHits = searchMemories({ query: goal, status: 'active', limit: 4 });
-      if (memHits.length > 0) {
-        memoriesFound = memHits.map((h) => ({ key: h.item.key, content: h.item.content }));
+      const memHits = searchUnifiedAndCenturyMemories({ query: goal, limit: 4, customBaseDir });
+      const hitsCombined: Array<{ key: string; content: string }> = [];
+      for (const h of memHits.results) {
+        hitsCombined.push({ key: h.item.key, content: h.item.content });
+      }
+      for (const ch of memHits.centuryHits) {
+        if (!hitsCombined.some((c) => c.key === ch.topic || c.content === ch.content)) {
+          hitsCombined.push({ key: ch.topic || ch.id, content: ch.content });
+        }
+      }
+      if (hitsCombined.length > 0) {
+        memoriesFound = hitsCombined.slice(0, 4);
         coordinatedActions.push({
-          label: `Checked ${memHits.length} related memory item(s)`,
+          label: `Checked ${memoriesFound.length} related memory item(s)`,
           category: 'memory',
-          detail: memHits[0].item.content.slice(0, 80)
+          detail: memoriesFound[0].content.slice(0, 80)
         });
       }
     } catch {

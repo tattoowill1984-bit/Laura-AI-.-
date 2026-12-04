@@ -351,6 +351,50 @@ export interface CenturyRecord {
   contentHash: string;
   quarantinedAt: string | null;
   encrypted: boolean;
+  subjectId?: string | null;
+}
+
+export interface MemoryEdge {
+  edgeId: string;
+  sourceId: string;
+  targetId: string;
+  relation: string;
+  weight: number;
+  evidenceRecordId?: string | null;
+  createdAt: string;
+}
+
+export interface WorkingContextEntry<T = any> {
+  scopeKey: string;
+  payload: T;
+  updatedAt: string;
+  expiresAt: string | null;
+}
+
+export interface HybridSearchOptions {
+  k?: number;
+  layers?: LayerName[];
+  subjectId?: string | null;
+  since?: string;
+  until?: string;
+  minScore?: number;
+  modelVersion?: string;
+  includeBeliefs?: boolean;
+  includeEdges?: boolean;
+}
+
+export interface HybridSearchResultItem {
+  recordId: string;
+  content: string;
+  layer: LayerName;
+  origin: string;
+  trustState: string;
+  createdAt: string;
+  lexicalScore: number;
+  vectorScore: number;
+  hybridScore: number;
+  beliefs?: CenturyBelief[];
+  edges?: MemoryEdge[];
 }
 
 export interface CenturySummary {
@@ -805,6 +849,31 @@ CREATE TABLE IF NOT EXISTS idx(
   vec_json TEXT NOT NULL,
   PRIMARY KEY(item_id, model_version)
 );
+CREATE TABLE IF NOT EXISTS memory_edges(
+  edge_id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  relation TEXT NOT NULL,
+  weight REAL DEFAULT 1.0,
+  evidence_record_id TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_edges_source ON memory_edges(source_id);
+CREATE INDEX IF NOT EXISTS idx_memory_edges_target ON memory_edges(target_id);
+
+CREATE TABLE IF NOT EXISTS working_context(
+  scope_key TEXT PRIMARY KEY,
+  payload_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  expires_at TEXT
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
+  record_id UNINDEXED,
+  content,
+  tokenize='porter'
+);
+
 CREATE TABLE IF NOT EXISTS purge_gate(open INTEGER NOT NULL);
 INSERT INTO purge_gate SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM purge_gate);
 
@@ -902,6 +971,13 @@ export class CenturyMemorySystem {
     }
     this.db.prepare("INSERT OR IGNORE INTO meta(k, v) VALUES('active_model', 'hash-v1')").run();
     this.embedders.set('hash-v1', makeHashEmbedder());
+    try {
+      this.db.prepare(
+        "INSERT OR IGNORE INTO records_fts(record_id, content) SELECT record_id, content FROM canonical_records WHERE encrypted = 0"
+      ).run();
+    } catch {
+      // ignore backfill errors
+    }
   }
 
   close(): void {
@@ -1068,6 +1144,11 @@ export class CenturyMemorySystem {
         this.addDep(subjectId, 'record', recordId);
       } else {
         this.indexItem(recordId, 'record', content);
+        try {
+          this.db.prepare('INSERT OR REPLACE INTO records_fts(record_id, content) VALUES(?, ?)').run(recordId, content);
+        } catch {
+          // ignore FTS insert errors
+        }
       }
 
       this.audit(normalizedAt, 'system', 'ingest', {
@@ -1971,6 +2052,11 @@ export class CenturyMemorySystem {
         this.db.prepare('UPDATE purge_gate SET open=0').run();
       }
       this.db.prepare('DELETE FROM idx WHERE item_id=?').run(recordId);
+      try {
+        this.db.prepare('DELETE FROM records_fts WHERE record_id=?').run(recordId);
+      } catch {
+        // ignore
+      }
       this.db
         .prepare('INSERT INTO tombstones VALUES(?,?,?,?,?,?,?)')
         .run(tid, st.layer, reasonClass, pv, st.decision_id, canon(signers), normalizedAt);
@@ -2341,6 +2427,393 @@ export class CenturyMemorySystem {
       recentReceipts: this.db.prepare('SELECT * FROM deletion_receipts ORDER BY recorded_at DESC LIMIT 20').all() as any,
       recentQuarantine: this.db.prepare('SELECT * FROM quarantine ORDER BY at DESC LIMIT 20').all() as any
     };
+  }
+
+  // ------------------------------------------------------------------ Graph Edges (Understand)
+  addEdge(edge: {
+    edgeId?: string;
+    sourceId: string;
+    targetId: string;
+    relation: string;
+    weight?: number;
+    evidenceRecordId?: string | null;
+    createdAt?: string;
+  }): MemoryEdge {
+    const edgeId = edge.edgeId || `edge_${crypto.randomBytes(8).toString('hex')}`;
+    const createdAt = ts(edge.createdAt || nowUtcTs());
+    const weight = typeof edge.weight === 'number' ? edge.weight : 1.0;
+    const evidenceRecordId = edge.evidenceRecordId || null;
+
+    this.withTx(() => {
+      this.db
+        .prepare(
+          'INSERT OR REPLACE INTO memory_edges(edge_id, source_id, target_id, relation, weight, evidence_record_id, created_at) VALUES(?,?,?,?,?,?,?)'
+        )
+        .run(edgeId, edge.sourceId, edge.targetId, edge.relation, weight, evidenceRecordId, createdAt);
+    });
+
+    return {
+      edgeId,
+      sourceId: edge.sourceId,
+      targetId: edge.targetId,
+      relation: edge.relation,
+      weight,
+      evidenceRecordId: evidenceRecordId || undefined,
+      createdAt
+    };
+  }
+
+  getEdges(entityId: string, direction: 'source' | 'target' | 'both' = 'both'): MemoryEdge[] {
+    let sql = '';
+    let params: string[] = [];
+    if (direction === 'source') {
+      sql = 'SELECT * FROM memory_edges WHERE source_id=? ORDER BY created_at DESC';
+      params = [entityId];
+    } else if (direction === 'target') {
+      sql = 'SELECT * FROM memory_edges WHERE target_id=? ORDER BY created_at DESC';
+      params = [entityId];
+    } else {
+      sql = 'SELECT * FROM memory_edges WHERE source_id=? OR target_id=? ORDER BY created_at DESC';
+      params = [entityId, entityId];
+    }
+    const rows = this.db.prepare(sql).all(...params) as Array<{
+      edge_id: string;
+      source_id: string;
+      target_id: string;
+      relation: string;
+      weight: number;
+      evidence_record_id: string | null;
+      created_at: string;
+    }>;
+
+    return rows.map((r) => ({
+      edgeId: r.edge_id,
+      sourceId: r.source_id,
+      targetId: r.target_id,
+      relation: r.relation,
+      weight: Number(r.weight),
+      evidenceRecordId: r.evidence_record_id || undefined,
+      createdAt: r.created_at
+    }));
+  }
+
+  removeEdge(edgeId: string): boolean {
+    return this.withTx(() => {
+      const res = this.db.prepare('DELETE FROM memory_edges WHERE edge_id=?').run(edgeId);
+      return res.changes > 0;
+    });
+  }
+
+  listAllEdges(limit = 200): MemoryEdge[] {
+    const rows = this.db.prepare('SELECT * FROM memory_edges ORDER BY created_at DESC LIMIT ?').all(limit) as Array<{
+      edge_id: string;
+      source_id: string;
+      target_id: string;
+      relation: string;
+      weight: number;
+      evidence_record_id: string | null;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      edgeId: r.edge_id,
+      sourceId: r.source_id,
+      targetId: r.target_id,
+      relation: r.relation,
+      weight: Number(r.weight),
+      evidenceRecordId: r.evidence_record_id || undefined,
+      createdAt: r.created_at
+    }));
+  }
+
+  // ------------------------------------------------------------------ Fast Working Memory Context
+  setWorkingContext(scopeKey: string, payload: unknown, ttlMs?: number): WorkingContextEntry {
+    const updatedAt = nowUtcTs();
+    const expiresAt = typeof ttlMs === 'number' ? new Date(Date.now() + ttlMs).toISOString() : null;
+    const payloadJson = JSON.stringify(payload);
+
+    this.withTx(() => {
+      this.db
+        .prepare(
+          'INSERT INTO working_context(scope_key, payload_json, updated_at, expires_at) VALUES(?,?,?,?) ON CONFLICT(scope_key) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at, expires_at=excluded.expires_at'
+        )
+        .run(scopeKey, payloadJson, updatedAt, expiresAt);
+    });
+
+    return {
+      scopeKey,
+      payload,
+      updatedAt,
+      expiresAt
+    };
+  }
+
+  getWorkingContext<T = unknown>(scopeKey: string): T | null {
+    const row = this.db.prepare('SELECT payload_json, expires_at FROM working_context WHERE scope_key=?').get(scopeKey) as
+      | { payload_json: string; expires_at: string | null }
+      | undefined;
+    if (!row) return null;
+
+    if (row.expires_at) {
+      const expMs = Date.parse(row.expires_at);
+      if (!Number.isNaN(expMs) && Date.now() > expMs) {
+        this.deleteWorkingContext(scopeKey);
+        return null;
+      }
+    }
+
+    try {
+      return JSON.parse(row.payload_json) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  deleteWorkingContext(scopeKey: string): boolean {
+    return this.withTx(() => {
+      const res = this.db.prepare('DELETE FROM working_context WHERE scope_key=?').run(scopeKey);
+      return res.changes > 0;
+    });
+  }
+
+  listWorkingContexts(prefix?: string): WorkingContextEntry[] {
+    const nowIso = new Date().toISOString();
+    try {
+      this.withTx(() => {
+        this.db.prepare('DELETE FROM working_context WHERE expires_at IS NOT NULL AND expires_at < ?').run(nowIso);
+      });
+    } catch {
+      // ignore
+    }
+
+    let sql = 'SELECT scope_key, payload_json, updated_at, expires_at FROM working_context';
+    const params: string[] = [];
+    if (prefix) {
+      sql += ' WHERE scope_key LIKE ?';
+      params.push(`${prefix}%`);
+    }
+    sql += ' ORDER BY updated_at DESC';
+
+    const rows = this.db.prepare(sql).all(...params) as Array<{
+      scope_key: string;
+      payload_json: string;
+      updated_at: string;
+      expires_at: string | null;
+    }>;
+
+    return rows.map((r) => {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(r.payload_json);
+      } catch {
+        payload = r.payload_json;
+      }
+      return {
+        scopeKey: r.scope_key,
+        payload,
+        updatedAt: r.updated_at,
+        expiresAt: r.expires_at
+      };
+    });
+  }
+
+  // ------------------------------------------------------------------ Hybrid Search (FTS5 + Vector + Recency)
+  searchHybrid(query: string, options: HybridSearchOptions = {}): HybridSearchResultItem[] {
+    const k = options.k && options.k > 0 ? options.k : 5;
+    const trimmed = (query || '').trim();
+
+    // 1. Lexical retrieval via SQLite FTS5 Porter stemmer
+    const lexicalScores = new Map<string, number>();
+    if (trimmed.length > 0) {
+      const tokens = trimmed
+        .toLowerCase()
+        .replace(/[^a-z0-9_\s]/g, ' ')
+        .trim()
+        .split(/\s+/)
+        .filter((t) => t.length > 1);
+
+      if (tokens.length > 0) {
+        const ftsQuery = tokens.map((t) => `"${t}"*`).join(' OR ');
+        try {
+          const ftsRows = this.db
+            .prepare(
+              'SELECT record_id, bm25(records_fts) AS rank FROM records_fts WHERE records_fts MATCH ? LIMIT 100'
+            )
+            .all(ftsQuery) as Array<{ record_id: string; rank: number }>;
+
+          if (ftsRows.length > 0) {
+            const ranks = ftsRows.map((r) => r.rank);
+            const minRank = Math.min(...ranks);
+            const maxRank = Math.max(...ranks);
+            const spread = Math.abs(minRank - maxRank) || 1;
+            for (const r of ftsRows) {
+              const norm = Math.max(0.1, Math.min(1.0, 1.0 - ((r.rank - minRank) / spread) * 0.7));
+              lexicalScores.set(r.record_id, norm);
+            }
+          }
+        } catch {
+          // Fall back to LIKE if FTS fails
+          try {
+            const likeRows = this.db
+              .prepare('SELECT record_id FROM canonical_records WHERE encrypted = 0 AND content LIKE ? LIMIT 50')
+              .all(`%${trimmed}%`) as Array<{ record_id: string }>;
+            for (const r of likeRows) {
+              lexicalScores.set(r.record_id, 0.7);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    // 2. Vector retrieval via cosine similarity over idx table
+    const vectorScores = new Map<string, number>();
+    if (trimmed.length > 0) {
+      const version = options.modelVersion || this.activeModel();
+      const embedder = this.embedders.get(version);
+      if (embedder) {
+        try {
+          const qv = embedder(trimmed);
+          const rows = this.db
+            .prepare('SELECT item_id, kind, vec_json FROM idx WHERE model_version=?')
+            .all(version) as Array<{ item_id: string; kind: string; vec_json: string }>;
+
+          for (const r of rows) {
+            if (this.quarantinedAt(r.item_id)) continue;
+            if (r.kind === 'record' && !this.available(r.item_id)) continue;
+            try {
+              const vec = JSON.parse(r.vec_json) as number[];
+              let dot = 0;
+              const len = Math.min(qv.length, vec.length);
+              for (let i = 0; i < len; i++) {
+                dot += qv[i] * vec[i];
+              }
+              if (dot > 0.05) {
+                vectorScores.set(r.item_id, Math.max(0, Math.min(1, dot)));
+              }
+            } catch {
+              // ignore parse errors
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // 3. Pool candidates
+    const candidateIds = new Set<string>([
+      ...Array.from(lexicalScores.keys()),
+      ...Array.from(vectorScores.keys())
+    ]);
+    if (candidateIds.size === 0) {
+      const recent = this.db
+        .prepare('SELECT record_id FROM canonical_records ORDER BY created_at DESC LIMIT ?')
+        .all(k * 2) as Array<{ record_id: string }>;
+      for (const r of recent) {
+        candidateIds.add(r.record_id);
+      }
+    }
+
+    const LAYER_WEIGHTS: Record<string, number> = {
+      foundational: 1.2,
+      semantic: 1.15,
+      procedural: 1.1,
+      historical: 1.0,
+      episodic: 0.95,
+      working: 0.9
+    };
+
+    const results: HybridSearchResultItem[] = [];
+
+    for (const recordId of Array.from(candidateIds)) {
+      if (this.quarantinedAt(recordId)) continue;
+      if (!this.available(recordId)) continue;
+
+      const rec = this.readRecord(recordId);
+      if (!rec) continue;
+
+      const recLayer = (LAYERS.includes(rec.layer as LayerName) ? rec.layer : 'working') as LayerName;
+      if (options.layers && options.layers.length > 0 && !options.layers.includes(recLayer)) {
+        continue;
+      }
+      if (options.subjectId && rec.subjectId !== options.subjectId) {
+        continue;
+      }
+      if (options.since && rec.createdAt < options.since) {
+        continue;
+      }
+      if (options.until && rec.createdAt > options.until) {
+        continue;
+      }
+
+      const lex = lexicalScores.get(recordId) || 0;
+      const vec = vectorScores.get(recordId) || 0;
+      const rawScore = lex > 0 && vec > 0 ? lex * 0.45 + vec * 0.55 : Math.max(lex, vec, 0.2);
+
+      const layerWeight = LAYER_WEIGHTS[recLayer] || 1.0;
+      const ageHours = (Date.now() - new Date(rec.createdAt).getTime()) / (1000 * 3600);
+      const recencyBoost = ageHours < 24 ? 1.15 : ageHours < 168 ? 1.08 : 1.0;
+
+      const hybridScore = Number((rawScore * layerWeight * recencyBoost).toFixed(4));
+      if (options.minScore !== undefined && hybridScore < options.minScore) {
+        continue;
+      }
+
+      const item: HybridSearchResultItem = {
+        recordId: rec.recordId,
+        content: rec.content,
+        layer: recLayer,
+        origin: rec.origin,
+        trustState: rec.trustState,
+        createdAt: rec.createdAt,
+        lexicalScore: Number(lex.toFixed(4)),
+        vectorScore: Number(vec.toFixed(4)),
+        hybridScore
+      };
+
+      if (options.includeBeliefs) {
+        try {
+          const beliefs = this.db
+            .prepare('SELECT * FROM beliefs WHERE (source_id=? OR topic LIKE ?) AND tx_to IS NULL ORDER BY tx_from DESC LIMIT 5')
+            .all(rec.recordId, `%${trimmed.slice(0, 30)}%`) as any[];
+          item.beliefs = beliefs.map((b) => ({
+            beliefId: b.belief_id,
+            topic: b.topic,
+            conclusion: b.conclusion,
+            encrypted: Boolean(b.encrypted),
+            subjectId: b.subject_id,
+            validFrom: b.valid_from,
+            validTo: b.valid_to,
+            txFrom: b.tx_from,
+            txTo: b.tx_to,
+            sourceId: b.source_id,
+            confidence: Number(b.confidence),
+            modelVersion: b.model_version,
+            revisionReason: b.revision_reason,
+            trustState: b.trust_state,
+            supersedes: b.supersedes,
+            quarantinedAt: this.quarantinedAt(b.belief_id),
+            sourceAvailable: this.available(b.source_id)
+          }));
+        } catch {
+          // ignore
+        }
+      }
+
+      if (options.includeEdges) {
+        item.edges = this.getEdges(rec.recordId);
+      }
+
+      results.push(item);
+    }
+
+    results.sort((a, b) => {
+      if (b.hybridScore !== a.hybridScore) return b.hybridScore - a.hybridScore;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+
+    return results.slice(0, k);
   }
 }
 

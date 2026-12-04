@@ -388,6 +388,13 @@ import {
   type StewardApproval
 } from './century_memory';
 import {
+  getUnifiedMemoryService,
+  remember,
+  understand,
+  reconcile,
+  retrieve
+} from './unified_memory_service';
+import {
   runtimeBus,
   emitRuntimeEvent,
   enqueueRuntimeWork,
@@ -1111,6 +1118,13 @@ async function startServer() {
   const nwBoot = bootNightwatchDefense();
   if (nwBoot.frozenOnBoot) {
     console.warn('[Nightwatch] Integrity compromise detected at boot — capability freeze activated.');
+  }
+
+  // Authoritatively seed/migrate legacy memory files into Century Memory on boot
+  try {
+    getUnifiedMemoryService().migrateLegacyMemoryFiles();
+  } catch (err) {
+    console.warn('[Server] Notice running Unified Memory startup migration:', err);
   }
   const portArgIndex = process.argv.indexOf('--port');
   const cliPort = portArgIndex !== -1 && process.argv[portArgIndex + 1] ? parseInt(process.argv[portArgIndex + 1], 10) : null;
@@ -5419,6 +5433,107 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     }
   });
 
+  // --------------------------------------------------------------------------
+  // Unified Memory Service Endpoints (Authoritative Facade)
+  // --------------------------------------------------------------------------
+  app.post('/api/memory/unified/remember', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'Unified remember requires OPERATE authorization.' });
+      }
+      const { content, layer, origin, subjectRef, topic, confidence, trustState, links, metadata } = req.body || {};
+      if (!content || typeof content !== 'string') {
+        return res.status(400).json({ success: false, error: 'content is required' });
+      }
+      const result = remember({
+        content,
+        layer,
+        origin,
+        subjectRef,
+        topic,
+        confidence,
+        trustState,
+        links,
+        metadata
+      });
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Remember failed' });
+    }
+  });
+
+  app.get('/api/memory/unified/understand/:id', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'Unified understand requires INSPECT authorization.' });
+      }
+      const { id } = req.params;
+      if (!id) {
+        return res.status(400).json({ success: false, error: 'id is required' });
+      }
+      const result = understand(id);
+      res.json({ success: true, result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Understand failed' });
+    }
+  });
+
+  app.post('/api/memory/unified/reconcile', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'Unified reconcile requires OPERATE authorization.' });
+      }
+      const { topic, conclusion, evidenceRecordId, supersedesBeliefId, confidence, subjectRef, revisionReason } = req.body || {};
+      if (!topic || !conclusion || !evidenceRecordId) {
+        return res.status(400).json({ success: false, error: 'topic, conclusion, and evidenceRecordId are required' });
+      }
+      const result = reconcile(topic, conclusion, evidenceRecordId, {
+        supersedesBeliefId,
+        confidence,
+        subjectRef,
+        revisionReason
+      });
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Reconcile failed' });
+    }
+  });
+
+  app.get('/api/memory/unified/retrieve', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'Unified retrieve requires INSPECT authorization.' });
+      }
+      const query = String(req.query.q || '');
+      const k = req.query.k ? parseInt(String(req.query.k), 10) : 5;
+      const layers = req.query.layers ? String(req.query.layers).split(',') as LayerName[] : undefined;
+      const includeBeliefs = req.query.includeBeliefs === 'true';
+      const includeEdges = req.query.includeEdges === 'true';
+
+      const results = retrieve(query, {
+        k,
+        layers,
+        includeBeliefs,
+        includeEdges
+      });
+      res.json({ success: true, count: results.length, results });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Retrieve failed' });
+    }
+  });
+
+  app.post('/api/memory/unified/migrate', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'Unified migration requires OPERATE authorization.' });
+      }
+      const summary = getUnifiedMemoryService().migrateLegacyMemoryFiles();
+      res.json({ success: true, ...summary });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Migration failed' });
+    }
+  });
+
   // 5. Tool Execution Endpoint
   app.post('/api/mind/tool-exec', async (req, res) => {
     try {
@@ -5986,6 +6101,29 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       res.json({ success: true, commitment: updated, briefing: getAssistantBriefingSnapshot() });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to update commitment' });
+    }
+  });
+
+  app.post('/api/comms/telegram/configure', async (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Configuring Telegram requires OPERATE authorization.'
+        });
+      }
+      const { botToken, defaultChatId, allowedChatIds } = req.body || {};
+      const { saveTelegramConfig, getTelegramBotStatus } = await import('./telegram_bridge.js');
+      saveTelegramConfig({
+        botToken: typeof botToken === 'string' ? botToken.trim() : undefined,
+        defaultChatId: typeof defaultChatId === 'string' ? defaultChatId.trim() : undefined,
+        allowedChatIds: Array.isArray(allowedChatIds) ? allowedChatIds.map(String) : undefined
+      });
+      const status = getTelegramBotStatus();
+      res.json({ success: true, telegram: status });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to configure Telegram' });
     }
   });
 

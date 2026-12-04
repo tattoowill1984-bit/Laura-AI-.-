@@ -660,6 +660,7 @@ export function searchUnifiedAndCenturyMemories(options: {
   query?: string;
   types?: MemoryType[];
   limit?: number;
+  nowMs?: number;
   customBaseDir?: string;
   includeCentury?: boolean;
 } = {}): { results: MemorySearchResult[]; centuryHits: Array<{ id: string; kind: 'record' | 'belief'; topic?: string; content: string; confidence: number; source: string }> } {
@@ -668,7 +669,9 @@ export function searchUnifiedAndCenturyMemories(options: {
   const results = searchMemories({
     query,
     types: options.types,
-    limit
+    status: 'active',
+    limit,
+    nowMs: options.nowMs
   });
 
   const centuryHits: Array<{ id: string; kind: 'record' | 'belief'; topic?: string; content: string; confidence: number; source: string }> = [];
@@ -727,44 +730,41 @@ export function searchUnifiedAndCenturyMemories(options: {
           }
         }
 
-        // 2. Also query Century derived vector index for canonical records
+        // 2. Also query Century Hybrid Index (FTS5 BM25 + Vector + Layer/Recency Boost)
         if (query.trim().length > 0) {
-          const ids = century.searchIndex(query, Math.min(8, limit));
-          for (const cid of ids) {
-            const rec = century.readRecord(cid);
-            if (rec && !rec.encrypted && !rec.quarantinedAt) {
-              centuryHits.push({
-                id: rec.recordId,
-                kind: 'record',
-                content: rec.content,
-                confidence: rec.trustState === 'verified' ? 1.0 : 0.85,
-                source: rec.origin
-              });
-              if (!seenContent.has(rec.content.toLowerCase())) {
-                seenContent.add(rec.content.toLowerCase());
-                results.push({
-                  item: {
-                    id: rec.recordId,
-                    type: rec.trustState === 'verified' ? 'VERIFIED_FACT' : 'PROJECT_DECISION',
-                    key: rec.recordId,
-                    content: rec.content,
-                    confidence: rec.trustState === 'verified' ? 1.0 : 0.85,
-                    provenance: {
-                      source: `Century Record (${rec.origin})`,
-                      sourceType: 'system'
-                    },
-                    tags: ['century_record', rec.layer],
-                    version: 1,
-                    status: 'active',
-                    createdAt: rec.createdAt,
-                    updatedAt: rec.createdAt,
-                    accessCount: 1
+          const hybridHits = century.searchHybrid(query, { k: Math.min(8, limit) });
+          for (const rec of hybridHits) {
+            centuryHits.push({
+              id: rec.recordId,
+              kind: 'record',
+              content: rec.content,
+              confidence: rec.trustState === 'verified' ? 1.0 : 0.85,
+              source: rec.origin
+            });
+            if (!seenContent.has(rec.content.toLowerCase())) {
+              seenContent.add(rec.content.toLowerCase());
+              results.push({
+                item: {
+                  id: rec.recordId,
+                  type: rec.trustState === 'verified' ? 'VERIFIED_FACT' : 'PROJECT_DECISION',
+                  key: rec.recordId,
+                  content: rec.content,
+                  confidence: rec.trustState === 'verified' ? 1.0 : 0.85,
+                  provenance: {
+                    source: `Century Record (${rec.origin})`,
+                    sourceType: 'system'
                   },
-                  relevanceScore: 72,
-                  matchedTokens: queryTokens,
-                  matchExplanation: `Century Memory (${rec.layer}) index match`
-                });
-              }
+                  tags: ['century_record', rec.layer],
+                  version: 1,
+                  status: 'active',
+                  createdAt: rec.createdAt,
+                  updatedAt: rec.createdAt,
+                  accessCount: 1
+                },
+                relevanceScore: Math.min(99, Math.round(70 + rec.hybridScore * 20)),
+                matchedTokens: queryTokens,
+                matchExplanation: `Century Memory (${rec.layer}) hybrid match (score ${rec.hybridScore})`
+              });
             }
           }
         }
@@ -1338,11 +1338,11 @@ export function importMemoryVault(
  * strictly distinguishing Verified Facts, User Statements, Project Decisions, and Inferences.
  */
 export function getMemoryPromptContext(userPrompt: string, maxItems: number = 6, nowMs: number = Date.now()): string {
-  const matches = searchMemories({
+  const { results: matches } = searchUnifiedAndCenturyMemories({
     query: userPrompt,
-    status: 'active',
     limit: maxItems,
-    nowMs
+    nowMs,
+    includeCentury: process.env.NODE_ENV !== 'test'
   });
 
   if (matches.length === 0) {

@@ -1,0 +1,542 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  CenturyMemorySystem,
+  CenturyRecord,
+  CenturyBelief,
+  MemoryEdge,
+  WorkingContextEntry,
+  HybridSearchOptions,
+  HybridSearchResultItem,
+  LayerName,
+  withCenturyMemory,
+  getCenturyMemorySystem,
+  ts
+} from './century_memory.js';
+import { recordActionReceipt } from './action_receipts.js';
+
+// ----------------------------------------------------------------------------
+// Types & Interfaces
+// ----------------------------------------------------------------------------
+
+export interface RememberLink {
+  targetId: string;
+  relation: string;
+  weight?: number;
+}
+
+export interface RememberInput {
+  recordId?: string;
+  content: string;
+  layer?: LayerName;
+  origin?: string;
+  subjectRef?: string | null;
+  topic?: string;
+  confidence?: number;
+  trustState?: 'unverified' | 'provisional' | 'verified' | 'attested' | 'deprecated';
+  links?: RememberLink[];
+  supersedesBeliefId?: string;
+  metadata?: Record<string, unknown>;
+  createdAt?: string;
+}
+
+export interface RememberResult {
+  recordId: string;
+  beliefId?: string;
+  layer: LayerName;
+  edgesCreated: number;
+  createdAt: string;
+  receiptId?: string;
+}
+
+export interface UnderstandResult {
+  id: string;
+  record: CenturyRecord | null;
+  trace: Record<string, unknown> | null;
+  edges: MemoryEdge[];
+  beliefs: CenturyBelief[];
+  workingContext?: unknown;
+}
+
+export interface ReconcileOptions {
+  supersedesBeliefId?: string;
+  confidence?: number;
+  subjectRef?: string | null;
+  revisionReason?: string;
+  customBaseDir?: string;
+}
+
+export interface ReconcileResult {
+  beliefId: string;
+  topic: string;
+  conclusion: string;
+  supersededId?: string | null;
+  txFrom: string;
+  receiptId?: string;
+}
+
+export interface MigrationSummary {
+  migratedUnified: number;
+  migratedLongTerm: number;
+  migratedKnowledgeBase: number;
+  migratedEdges: number;
+  migratedWorkingContext: number;
+  totalMigrated: number;
+  receiptId?: string;
+}
+
+function nowUtcIso(): string {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+// ----------------------------------------------------------------------------
+// Unified Memory Service Class
+// ----------------------------------------------------------------------------
+
+export class UnifiedMemoryService {
+  private customBaseDir?: string;
+
+  constructor(customBaseDir?: string) {
+    this.customBaseDir = customBaseDir;
+  }
+
+  private withMem<T>(fn: (mem: CenturyMemorySystem) => T): T {
+    return withCenturyMemory(this.customBaseDir, fn);
+  }
+
+  // --------------------------------------------------------------------------
+  // 1. Authoritative REMEMBER
+  // --------------------------------------------------------------------------
+  remember(input: RememberInput): RememberResult {
+    const rawContent = (input.content || '').trim();
+    if (!rawContent) {
+      throw new Error('remember requires non-empty content');
+    }
+
+    const createdAt = ts(input.createdAt || nowUtcIso());
+    const layer: LayerName = input.layer === 'foundational' ? 'semantic' : (input.layer || 'semantic');
+    const origin = input.origin || 'user_interaction';
+    const trustState = input.trustState || 'verified';
+    const recordId = input.recordId || `rec_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+    return this.withMem((mem) => {
+      // Ingest canonical record into Century Memory
+      mem.ingestRecord(recordId, layer, rawContent, origin, createdAt, trustState, input.subjectRef || null);
+
+      let beliefId: string | undefined;
+      if (input.topic) {
+        const confidence = typeof input.confidence === 'number' ? input.confidence : 0.95;
+        const revisionReason = input.metadata?.reason ? String(input.metadata.reason) : 'Unified remember assertion';
+        beliefId = mem.upsertBelief(
+          input.topic,
+          rawContent,
+          recordId,
+          confidence,
+          revisionReason,
+          {
+            validFrom: createdAt,
+            txFrom: createdAt,
+            trustState
+          }
+        );
+      }
+
+      let edgesCreated = 0;
+      if (input.links && Array.isArray(input.links)) {
+        for (const link of input.links) {
+          if (link.targetId && link.relation) {
+            mem.addEdge({
+              sourceId: recordId,
+              targetId: link.targetId,
+              relation: link.relation,
+              weight: link.weight ?? 1.0,
+              evidenceRecordId: recordId,
+              createdAt
+            });
+            edgesCreated++;
+          }
+        }
+      }
+
+      const receipt = recordActionReceipt({
+        actionType: 'memory_write',
+        actor: origin,
+        capabilityUsed: 'unified_memory.remember',
+        riskLevel: 'low',
+        reversible: true,
+        rawInput: { recordId, layer, topic: input.topic, edgesCreated },
+        summary: `Stored memory record ${recordId} in ${layer} layer${input.topic ? ` with belief [${input.topic}]` : ''}`,
+        outcome: 'executed',
+        changedTarget: '.sovereign_state/century_memory.db',
+        provenance: 'Unified Memory Engine'
+      });
+
+      return {
+        recordId,
+        beliefId,
+        layer,
+        edgesCreated,
+        createdAt,
+        receiptId: receipt.id
+      };
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // 2. Authoritative UNDERSTAND
+  // --------------------------------------------------------------------------
+  understand(entityOrRecordId: string): UnderstandResult {
+    const id = (entityOrRecordId || '').trim();
+    if (!id) {
+      throw new Error('understand requires a valid identifier');
+    }
+
+    return this.withMem((mem) => {
+      const record = mem.readRecord(id);
+      const trace = mem.trace(id);
+      const edges = mem.getEdges(id);
+
+      // Find relevant beliefs connected as source or topic
+      let beliefs: CenturyBelief[] = [];
+      try {
+        const activeBelief = mem.latestActiveBelief(id);
+        if (activeBelief) {
+          beliefs.push(activeBelief);
+        }
+      } catch {
+        // ignore
+      }
+
+      // Also check working context with matching key
+      const working = mem.getWorkingContext(id) || undefined;
+
+      return {
+        id,
+        record,
+        trace,
+        edges,
+        beliefs,
+        workingContext: working
+      };
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // 3. Authoritative RECONCILE
+  // --------------------------------------------------------------------------
+  reconcile(
+    topic: string,
+    conclusion: string,
+    evidenceRecordId: string,
+    options: ReconcileOptions = {}
+  ): ReconcileResult {
+    const cleanTopic = (topic || '').trim();
+    if (!cleanTopic) {
+      throw new Error('reconcile requires a non-empty topic');
+    }
+
+    const now = nowUtcIso();
+    const confidence = typeof options.confidence === 'number' ? options.confidence : 0.95;
+    const revisionReason = options.revisionReason || 'Unified reconciliation';
+
+    return this.withMem((mem) => {
+      const existing = mem.latestActiveBelief(cleanTopic);
+      const supersedes = existing ? existing.beliefId : null;
+
+      const beliefId = mem.upsertBelief(
+        cleanTopic,
+        conclusion,
+        evidenceRecordId,
+        confidence,
+        revisionReason,
+        {
+          txFrom: ts(now),
+          validFrom: ts(now),
+          trustState: 'verified'
+        }
+      );
+
+      const receipt = recordActionReceipt({
+        actionType: 'memory_write',
+        actor: 'unified_memory_service',
+        capabilityUsed: 'unified_memory.reconcile',
+        riskLevel: 'low',
+        reversible: true,
+        rawInput: { topic: cleanTopic, conclusion, supersedes, beliefId },
+        summary: `Reconciled belief [${cleanTopic}] (beliefId: ${beliefId}${supersedes ? `, superseded ${supersedes}` : ''})`,
+        outcome: 'executed',
+        changedTarget: '.sovereign_state/century_memory.db',
+        provenance: 'Unified Memory Reconcile'
+      });
+
+      return {
+        beliefId,
+        topic: cleanTopic,
+        conclusion,
+        supersededId: supersedes,
+        txFrom: ts(now),
+        receiptId: receipt.id
+      };
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // 4. Authoritative RETRIEVE
+  // --------------------------------------------------------------------------
+  retrieve(query: string, options: HybridSearchOptions = {}): HybridSearchResultItem[] {
+    return this.withMem((mem) => mem.searchHybrid(query, options));
+  }
+
+  // --------------------------------------------------------------------------
+  // Fast Working Memory Operations
+  // --------------------------------------------------------------------------
+  setWorkingContext(scopeKey: string, payload: unknown, ttlMs?: number): WorkingContextEntry {
+    return this.withMem((mem) => mem.setWorkingContext(scopeKey, payload, ttlMs));
+  }
+
+  getWorkingContext<T = unknown>(scopeKey: string): T | null {
+    return this.withMem((mem) => mem.getWorkingContext<T>(scopeKey));
+  }
+
+  deleteWorkingContext(scopeKey: string): boolean {
+    return this.withMem((mem) => mem.deleteWorkingContext(scopeKey));
+  }
+
+  listWorkingContexts(prefix?: string): WorkingContextEntry[] {
+    return this.withMem((mem) => mem.listWorkingContexts(prefix));
+  }
+
+  // --------------------------------------------------------------------------
+  // One-time Migration / Seeding from Legacy Files
+  // --------------------------------------------------------------------------
+  migrateLegacyMemoryFiles(): MigrationSummary {
+    const baseDir = this.customBaseDir || path.resolve(process.cwd(), '.sovereign_state');
+    let migratedUnified = 0;
+    let migratedLongTerm = 0;
+    let migratedKnowledgeBase = 0;
+    let migratedEdges = 0;
+    let migratedWorkingContext = 0;
+
+    return this.withMem((mem) => {
+      // 1. Migrate unified_memory.json
+      const uPath = path.join(baseDir, 'unified_memory.json');
+      if (fs.existsSync(uPath)) {
+        try {
+          const uData = JSON.parse(fs.readFileSync(uPath, 'utf8'));
+          const items = Array.isArray(uData.items) ? uData.items : [];
+          for (const item of items) {
+            if (!item.id || !item.content) continue;
+            const recId = `UMEM-${item.id}`;
+            // Check if already in canonical_records
+            const existing = mem.readRecord(recId);
+            if (!existing) {
+              const layer: LayerName =
+                item.type === 'USER_PREFERENCE' || item.type === 'DIRECTIVE'
+                  ? 'semantic'
+                  : item.type === 'VERIFIED_FACT'
+                  ? 'semantic'
+                  : item.type === 'CONVERSATION_CONTEXT'
+                  ? 'episodic'
+                  : 'semantic';
+              const crAt = item.createdAt ? ts(item.createdAt) : ts(nowUtcIso());
+              mem.ingestRecord(recId, layer, item.content, 'migration_unified_memory', crAt, 'verified', null);
+
+              if (item.key) {
+                mem.upsertBelief(
+                  item.key,
+                  item.content,
+                  recId,
+                  typeof item.confidence === 'number' ? item.confidence : 1.0,
+                  'Migrated from legacy unified_memory.json',
+                  { validFrom: crAt, txFrom: crAt, trustState: 'verified' }
+                );
+              }
+              migratedUnified++;
+            }
+          }
+        } catch (err) {
+          console.warn('[UnifiedMemoryService] Notice migrating unified_memory.json:', err);
+        }
+      }
+
+      // 2. Migrate long_term_memory.json
+      const ltmPath = path.join(baseDir, 'long_term_memory.json');
+      if (fs.existsSync(ltmPath)) {
+        try {
+          const ltmData = JSON.parse(fs.readFileSync(ltmPath, 'utf8'));
+          const items = Array.isArray(ltmData) ? ltmData : [];
+          for (const item of items) {
+            if (!item.id || !item.content) continue;
+            const recId = `LTM-${item.id}`;
+            const existing = mem.readRecord(recId);
+            if (!existing) {
+              const layer: LayerName = 'semantic';
+              const crAt = item.createdAt ? ts(item.createdAt) : ts(nowUtcIso());
+              mem.ingestRecord(recId, layer, item.content, 'migration_long_term_memory', crAt, 'verified', null);
+
+              if (item.key) {
+                mem.upsertBelief(
+                  item.key,
+                  item.content,
+                  recId,
+                  typeof item.confidence === 'number' ? item.confidence : 0.95,
+                  'Migrated from legacy long_term_memory.json',
+                  { validFrom: crAt, txFrom: crAt, trustState: 'verified' }
+                );
+              }
+              migratedLongTerm++;
+            }
+          }
+        } catch (err) {
+          console.warn('[UnifiedMemoryService] Notice migrating long_term_memory.json:', err);
+        }
+      }
+
+      // 3. Migrate knowledge_base.json
+      const kbPath = path.join(baseDir, 'knowledge_base.json');
+      if (fs.existsSync(kbPath)) {
+        try {
+          const kbData = JSON.parse(fs.readFileSync(kbPath, 'utf8'));
+          const items = Array.isArray(kbData.items) ? kbData.items : [];
+          for (const item of items) {
+            const statement = item.statement || item.content;
+            if (!item.id || !statement) continue;
+            const recId = `KB-${item.id}`;
+            const existing = mem.readRecord(recId);
+            if (!existing) {
+              const layer: LayerName =
+                item.category === 'concept'
+                  ? 'semantic'
+                  : item.category === 'procedure'
+                  ? 'procedural'
+                  : item.category === 'experience'
+                  ? 'episodic'
+                  : 'semantic';
+              const crAt = item.createdAt ? ts(item.createdAt) : ts(nowUtcIso());
+              mem.ingestRecord(recId, layer, statement, 'migration_knowledge_base', crAt, 'verified', null);
+
+              if (item.key) {
+                mem.upsertBelief(
+                  item.key,
+                  statement,
+                  recId,
+                  typeof item.confidence === 'number' ? item.confidence : 1.0,
+                  'Migrated from legacy knowledge_base.json',
+                  { validFrom: crAt, txFrom: crAt, trustState: 'verified' }
+                );
+              }
+
+              // Extract entity relationships
+              if (item.subject && item.predicate && item.object) {
+                mem.addEdge({
+                  sourceId: String(item.subject),
+                  targetId: String(item.object),
+                  relation: String(item.predicate),
+                  weight: 1.0,
+                  evidenceRecordId: recId,
+                  createdAt: crAt
+                });
+                migratedEdges++;
+              }
+              migratedKnowledgeBase++;
+            }
+          }
+        } catch (err) {
+          console.warn('[UnifiedMemoryService] Notice migrating knowledge_base.json:', err);
+        }
+      }
+
+      // 4. Migrate working_memory.json
+      const wmPath = path.join(baseDir, 'working_memory.json');
+      if (fs.existsSync(wmPath)) {
+        try {
+          const wm = JSON.parse(fs.readFileSync(wmPath, 'utf8'));
+          mem.setWorkingContext('working_memory', wm);
+          migratedWorkingContext++;
+        } catch (err) {
+          console.warn('[UnifiedMemoryService] Notice migrating working_memory.json:', err);
+        }
+      }
+
+      const totalMigrated = migratedUnified + migratedLongTerm + migratedKnowledgeBase;
+
+      const receipt = recordActionReceipt({
+        actionType: 'memory_write',
+        actor: 'migration_daemon',
+        capabilityUsed: 'unified_memory.migrateLegacyMemoryFiles',
+        riskLevel: 'low',
+        reversible: false,
+        rawInput: { migratedUnified, migratedLongTerm, migratedKnowledgeBase, migratedEdges, migratedWorkingContext },
+        summary: `Migrated ${totalMigrated} legacy memories and ${migratedEdges} edges into Century Memory`,
+        outcome: 'executed',
+        changedTarget: '.sovereign_state/century_memory.db',
+        provenance: 'Unified Memory Migration'
+      });
+
+      return {
+        migratedUnified,
+        migratedLongTerm,
+        migratedKnowledgeBase,
+        migratedEdges,
+        migratedWorkingContext,
+        totalMigrated,
+        receiptId: receipt.id
+      };
+    });
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Singleton Accessor
+// ----------------------------------------------------------------------------
+
+let serviceInstance: UnifiedMemoryService | null = null;
+
+export function getUnifiedMemoryService(customBaseDir?: string): UnifiedMemoryService {
+  if (customBaseDir) {
+    return new UnifiedMemoryService(customBaseDir);
+  }
+  if (!serviceInstance) {
+    serviceInstance = new UnifiedMemoryService();
+  }
+  return serviceInstance;
+}
+
+// Global facade functions for direct ergonomic import across codebase
+export function remember(input: RememberInput): RememberResult {
+  return getUnifiedMemoryService().remember(input);
+}
+
+export function understand(entityOrRecordId: string): UnderstandResult {
+  return getUnifiedMemoryService().understand(entityOrRecordId);
+}
+
+export function reconcile(
+  topic: string,
+  conclusion: string,
+  evidenceRecordId: string,
+  options?: ReconcileOptions
+): ReconcileResult {
+  return getUnifiedMemoryService().reconcile(topic, conclusion, evidenceRecordId, options);
+}
+
+export function retrieve(query: string, options?: HybridSearchOptions): HybridSearchResultItem[] {
+  return getUnifiedMemoryService().retrieve(query, options);
+}
+
+export function setWorkingMemory(scopeKey: string, payload: unknown, ttlMs?: number): WorkingContextEntry {
+  return getUnifiedMemoryService().setWorkingContext(scopeKey, payload, ttlMs);
+}
+
+export function getWorkingMemory<T = unknown>(scopeKey: string): T | null {
+  return getUnifiedMemoryService().getWorkingContext<T>(scopeKey);
+}
+
+export function deleteWorkingMemory(scopeKey: string): boolean {
+  return getUnifiedMemoryService().deleteWorkingContext(scopeKey);
+}
+
+export function listWorkingMemory(prefix?: string): WorkingContextEntry[] {
+  return getUnifiedMemoryService().listWorkingContexts(prefix);
+}

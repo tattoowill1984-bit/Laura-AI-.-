@@ -1,6 +1,8 @@
 // sovereign_spine.ts - Operational Data, Autonomous Consciousness & Governance
 import fs from 'fs';
 import path from 'path';
+import { remember } from './unified_memory_service.js';
+import { withCenturyMemory, nowUtcTs } from './century_memory.js';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 
@@ -225,6 +227,23 @@ export function recordMemory(category: SovereignMemoryItem['category'], key: str
 
   saveLongTermMemory(memories);
   appendToLedger('MEMORY_CONSOLIDATED', { key, category, contentLength: content.length });
+
+  // Authoritative sync to Unified Century Memory
+  try {
+    const layer = category === 'directive' || category === 'user_model' ? 'foundational' : 'semantic';
+    remember({
+      recordId: `LTM-${item.id}-${Date.now().toString(36)}`,
+      content,
+      layer,
+      origin: 'sovereign_spine.recordMemory',
+      topic: key,
+      confidence,
+      trustState: 'verified'
+    });
+  } catch {
+    // Preserve local operation if Century Memory is in test isolation
+  }
+
   return item;
 }
 
@@ -237,6 +256,18 @@ export function forgetMemory(idOrKey: string): boolean {
     saveLongTermMemory(filtered);
     appendToLedger('MEMORY_DELETED', { target: idOrKey });
     addThought(`Removed memory from long-term vault: "${idOrKey}"`, 'reflection');
+
+    try {
+      withCenturyMemory(undefined, (century) => {
+        const activeBelief = century.latestActiveBelief(lower);
+        if (activeBelief && !activeBelief.quarantinedAt) {
+          century.quarantineRecord(activeBelief.sourceId, nowUtcTs(), `Spine forgetMemory on ${idOrKey}`, 'sovereign_spine');
+        }
+      });
+    } catch {
+      // ignore
+    }
+
     return true;
   }
   return false;

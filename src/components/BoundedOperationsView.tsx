@@ -151,6 +151,39 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   const [isPollingTelegram, setIsPollingTelegram] = useState(false);
   const [isRegisteringWebhook, setIsRegisteringWebhook] = useState(false);
   const [telegramFeedback, setTelegramFeedback] = useState<string | null>(null);
+  const [telegramTokenInput, setTelegramTokenInput] = useState('');
+  const [telegramChatIdInput, setTelegramChatIdInput] = useState('');
+  const [isSavingTelegram, setIsSavingTelegram] = useState(false);
+
+  const handleSaveTelegramConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!telegramTokenInput.trim() && !telegramChatIdInput.trim()) return;
+    setIsSavingTelegram(true);
+    setTelegramFeedback(null);
+    try {
+      const res = await fetch('/api/comms/telegram/configure', {
+        method: 'POST',
+        headers: getLaruaAuthHeaders({'Content-Type': 'application/json'}),
+        body: JSON.stringify({
+          botToken: telegramTokenInput.trim() || undefined,
+          defaultChatId: telegramChatIdInput.trim() || undefined
+        })
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        setTelegramFeedback('Telegram successfully configured and activated!');
+        setTelegramTokenInput('');
+        setTelegramChatIdInput('');
+        await loadCommsOverview();
+      } else {
+        setTelegramFeedback(data?.error || 'Failed to save Telegram configuration.');
+      }
+    } catch {
+      setTelegramFeedback('Network error while saving Telegram config.');
+    } finally {
+      setIsSavingTelegram(false);
+    }
+  };
   const [pairingDeviceName, setPairingDeviceName] = useState('');
   const [pairingPhone, setPairingPhone] = useState('');
   const [isPairingAndroid, setIsPairingAndroid] = useState(false);
@@ -2228,6 +2261,32 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                     </button>
                   </div>
                 </div>
+                <form onSubmit={handleSaveTelegramConfig} className="space-y-1.5 pt-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    <input
+                      type="password"
+                      value={telegramTokenInput}
+                      onChange={(e) => setTelegramTokenInput(e.target.value)}
+                      placeholder="Telegram Bot Token (123456:ABC...)"
+                      className="bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                    />
+                    <input
+                      type="text"
+                      value={telegramChatIdInput}
+                      onChange={(e) => setTelegramChatIdInput(e.target.value)}
+                      placeholder="Numeric Chat ID (e.g. 123456789)"
+                      className="bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={isSavingTelegram || (!telegramTokenInput.trim() && !telegramChatIdInput.trim())}
+                    className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
+                  >
+                    <span>{isSavingTelegram ? 'Saving...' : 'Save & Activate Telegram'}</span>
+                  </button>
+                </form>
+
                 {commsStatus?.telegram?.lastError && (
                   <div className="text-[10px] text-amber-300">{commsStatus.telegram.lastError}</div>
                 )}
