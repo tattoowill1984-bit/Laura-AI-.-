@@ -26,6 +26,7 @@ import {
   VideoAnalysisResult,
   PageMediaAnalysisResult
 } from '../types';
+import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 
 const SAMPLE_IMAGES = [
   {
@@ -105,7 +106,8 @@ export function VisualMultimodalGateway() {
     try {
       const res = await fetch('/api/web/visual-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           imageUrl: targetUrl,
           customPrompt: (overridePrompt || imagePrompt).trim() || undefined
@@ -136,7 +138,8 @@ export function VisualMultimodalGateway() {
     try {
       const res = await fetch('/api/web/visual-video', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           videoUrl: targetUrl,
           customPrompt: (overridePrompt || videoPrompt).trim() || undefined
@@ -167,7 +170,8 @@ export function VisualMultimodalGateway() {
     try {
       const res = await fetch('/api/web/visual-page-media', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           pageUrl: targetUrl,
           mediaType: mediaTypeFilter,

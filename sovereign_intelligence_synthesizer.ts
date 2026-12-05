@@ -25,6 +25,7 @@ import { dispatchCompanionChatTool } from './larua_control_bridge.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { buildPersistentIdentityContinuitySnapshot } from './assistant_continuity_snapshot.js';
 import { buildScopedCommunicationContext } from './communications_engine.js';
+import { extractDocumentAttachment } from './document_analyzer.js';
 import type { ActionReceipt } from './src/types.js';
 
 export interface SovereignBrowseSummary {
@@ -406,6 +407,78 @@ function matchDeterministicToolIntent(prompt: string): DeterministicRouteMatch |
   return null;
 }
 
+function safeEvaluateArithmeticTokens(expr: string): number | null {
+  let pos = 0;
+  const skipWs = () => {
+    while (pos < expr.length && /\s/.test(expr[pos])) pos++;
+  };
+  const parseExpr = (): number | null => {
+    let left = parseTerm();
+    if (left === null) return null;
+    while (true) {
+      skipWs();
+      const ch = expr[pos];
+      if (ch !== '+' && ch !== '-') break;
+      pos++;
+      const right = parseTerm();
+      if (right === null) return null;
+      left = ch === '+' ? left + right : left - right;
+    }
+    return left;
+  };
+  const parseTerm = (): number | null => {
+    let left = parseFactor();
+    if (left === null) return null;
+    while (true) {
+      skipWs();
+      const ch = expr[pos];
+      if (ch !== '*' && ch !== '/' && ch !== '%') break;
+      pos++;
+      const right = parseFactor();
+      if (right === null) return null;
+      if (ch === '*') left = left * right;
+      else if (ch === '/') {
+        if (right === 0) return null;
+        left = left / right;
+      } else {
+        if (right === 0) return null;
+        left = left % right;
+      }
+    }
+    return left;
+  };
+  const parseFactor = (): number | null => {
+    skipWs();
+    const ch = expr[pos];
+    if (ch === '+' || ch === '-') {
+      pos++;
+      const inner = parseFactor();
+      if (inner === null) return null;
+      return ch === '-' ? -inner : inner;
+    }
+    if (ch === '(') {
+      pos++;
+      const inner = parseExpr();
+      skipWs();
+      if (inner === null || expr[pos] !== ')') return null;
+      pos++;
+      return inner;
+    }
+    const numMatch = expr.slice(pos).match(/^(?:\d+\.?\d*|\.\d+)/);
+    if (!numMatch) return null;
+    pos += numMatch[0].length;
+    const val = Number(numMatch[0]);
+    return Number.isFinite(val) ? val : null;
+  };
+
+  const result = parseExpr();
+  skipWs();
+  if (result === null || pos !== expr.length || !Number.isFinite(result)) {
+    return null;
+  }
+  return result;
+}
+
 function tryEvaluateSimpleArithmetic(text: string): string | null {
   const cleaned = text
     .replace(/^(what is|calculate|compute|solve|eval)\s+/i, '')
@@ -415,14 +488,9 @@ function tryEvaluateSimpleArithmetic(text: string): string | null {
     return null;
   }
   if (cleaned.length > 64) return null;
-  try {
-    const fn = new Function(`"use strict"; return (${cleaned});`);
-    const result = fn();
-    if (typeof result === 'number' && Number.isFinite(result)) {
-      return `${cleaned} = **${result}**`;
-    }
-  } catch {
-    return null;
+  const result = safeEvaluateArithmeticTokens(cleaned);
+  if (typeof result === 'number' && Number.isFinite(result)) {
+    return `${cleaned} = **${result}**`;
   }
   return null;
 }
@@ -432,30 +500,57 @@ function summarizeAttachmentsOffline(attachments: SovereignAttachmentSummary[]):
   for (const att of attachments) {
     const name = att.name || 'attached file';
     const mime = (att.mimeType || 'application/octet-stream').toLowerCase();
-    const isTextLike =
-      mime.startsWith('text/') ||
-      mime.includes('json') ||
-      mime.includes('xml') ||
-      mime.includes('javascript') ||
-      /\.(txt|md|markdown|json|csv|ts|tsx|js|jsx|py|html|css|log|yml|yaml|sql|sh)$/i.test(name);
 
-    if (isTextLike && att.data) {
-      try {
-        const cleanB64 = att.data.includes('base64,') ? att.data.split('base64,')[1] : att.data;
-        const decoded = Buffer.from(cleanB64, 'base64').toString('utf8');
-        const lines = decoded.split(/\r?\n/);
-        const nonEmpty = lines.filter((l) => l.trim().length > 0);
-        const previewLines = lines.slice(0, 14).join('\n').slice(0, 1200);
+    if (!att.data) {
+      parts.push(`**${name}** (${mime}) was referenced, though no file content payload was attached.`);
+      continue;
+    }
+
+    const doc = extractDocumentAttachment(
+      {
+        name,
+        mimeType: mime,
+        dataBase64: att.data,
+        size: att.size
+      },
+      { maxChars: 2400 }
+    );
+
+    if (doc.kind === 'pdf' || doc.kind === 'docx') {
+      const metaBits = [
+        doc.metadata.pageCount ? `${doc.metadata.pageCount} page(s)` : '',
+        doc.metadata.wordCount ? `${doc.metadata.wordCount} words` : '',
+        doc.metadata.documentTitle ? `Title: ${doc.metadata.documentTitle}` : ''
+      ]
+        .filter(Boolean)
+        .join(', ');
+      if (doc.textExtracted && doc.extractedText) {
         parts.push(
-          `**${name}** (${lines.length} lines, ${nonEmpty.length} non-empty):\n\`\`\`\n${previewLines}${decoded.length > 1200 || lines.length > 14 ? '\n...' : ''}\n\`\`\``
+          `**${doc.name}** (${doc.kind.toUpperCase()}${metaBits ? ` — ${metaBits}` : ''}):\n\`\`\`\n${doc.extractedText}\n\`\`\``
         );
-      } catch {
-        parts.push(`**${name}** (${mime}) was received, though its text encoding could not be decoded cleanly.`);
+      } else {
+        parts.push(
+          `**${doc.name}** (${doc.kind.toUpperCase()}${metaBits ? ` — ${metaBits}` : ''}): ${doc.metadata.note || 'No extractable text layer was found.'}`
+        );
       }
-    } else {
-      const sizeKb = att.size ? `${Math.max(1, Math.round(att.size / 1024))} KB` : 'unknown size';
+      continue;
+    }
+
+    if (doc.textExtracted && doc.extractedText) {
+      const extra = [
+        doc.metadata.lineCount ? `${doc.metadata.lineCount} lines` : '',
+        doc.metadata.headers?.length ? `columns: ${doc.metadata.headers.slice(0, 8).join(', ')}` : '',
+        doc.metadata.jsonTopKeys?.length ? `keys: ${doc.metadata.jsonTopKeys.slice(0, 8).join(', ')}` : ''
+      ]
+        .filter(Boolean)
+        .join(', ');
       parts.push(
-        `I received **${name}** (${mime}, ${sizeKb}). Right now I can inspect plain text, Markdown, JSON, CSV, and code directly—if you paste the key text excerpt here, I can analyze it right away.`
+        `**${doc.name}** (${extra || doc.mimeType}):\n\`\`\`\n${doc.extractedText}\n\`\`\``
+      );
+    } else {
+      const sizeKb = doc.sizeBytes ? `${Math.max(1, Math.round(doc.sizeBytes / 1024))} KB` : 'unknown size';
+      parts.push(
+        `I received **${doc.name}** (${doc.mimeType}, ${sizeKb}). ${doc.metadata.note || 'Visual pixel/audio bytes require multimodal Gemini vision/audio for direct media inspection.'}`
       );
     }
   }

@@ -28,6 +28,48 @@ interface ChatMessageProps {
   onCancelOutboundSend?: (messageId: string, proposalId: string) => void;
 }
 
+const SAFE_RASTER_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'image/bmp'
+]);
+
+function isSafeRasterMime(mime?: string): boolean {
+  if (!mime) return false;
+  return SAFE_RASTER_IMAGE_MIMES.has(mime.split(';')[0].trim().toLowerCase());
+}
+
+function sanitizeSafeUrl(rawUrl?: string, allowMailto = false): string | undefined {
+  if (!rawUrl || typeof rawUrl !== 'string') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed, 'https://localhost');
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol === 'http:' || protocol === 'https:') {
+      return trimmed;
+    }
+    if (allowMailto && protocol === 'mailto:') {
+      return trimmed;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function sanitizeMarkdownImageSrc(rawSrc?: string): string | undefined {
+  if (!rawSrc || typeof rawSrc !== 'string') return undefined;
+  const trimmed = rawSrc.trim();
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif|bmp);base64,[a-zA-Z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  return sanitizeSafeUrl(trimmed, false);
+}
+
 function extractReactText(node: React.ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') {
     return String(node);
@@ -120,10 +162,10 @@ export function ChatMessage({
             <div className="flex flex-wrap gap-2 mt-2">
               {message.attachments.map((att, i) => {
                 const mime = att?.mimeType || '';
-                return mime.startsWith('image/') && att.data ? (
+                return isSafeRasterMime(mime) && att.data ? (
                   <img
                     key={i}
-                    src={`data:${mime};base64,${att.data}`}
+                    src={`data:${mime.split(';')[0].trim().toLowerCase()};base64,${att.data}`}
                     className="max-w-[200px] max-h-[200px] object-cover rounded-lg border border-white/15"
                     alt={att.name || 'Attached image'}
                   />
@@ -248,6 +290,28 @@ export function ChatMessage({
                       >
                         {children}
                       </code>
+                    );
+                  },
+                  a({ href, children }) {
+                    const safeHref = sanitizeSafeUrl(href, true);
+                    if (!safeHref) {
+                      return <span className="text-slate-300 underline decoration-dotted">{children}</span>;
+                    }
+                    return (
+                      <a href={safeHref} target="_blank" rel="noopener noreferrer">
+                        {children}
+                      </a>
+                    );
+                  },
+                  img({ src, alt }) {
+                    const safeSrc = sanitizeMarkdownImageSrc(src);
+                    if (!safeSrc) return null;
+                    return (
+                      <img
+                        src={safeSrc}
+                        alt={alt || 'Image'}
+                        className="max-w-full rounded-lg border border-white/10"
+                      />
                     );
                   }
                 }}
@@ -427,18 +491,28 @@ export function ChatMessage({
             <div className="pt-2.5 border-t border-white/8 text-xs text-slate-400 space-y-1">
               <span className="block font-medium text-slate-300">Sources</span>
               <div className="flex flex-wrap gap-3">
-                {message.citations.map((cite, idx) => (
-                  <a
-                    key={idx}
-                    href={cite.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 underline underline-offset-2"
-                  >
-                    <span className="truncate max-w-[220px]">{cite.title}</span>
-                    <ExternalLink className="w-3 h-3 shrink-0" />
-                  </a>
-                ))}
+                {message.citations.map((cite, idx) => {
+                  const safeUrl = sanitizeSafeUrl(cite.url, false);
+                  if (!safeUrl) {
+                    return (
+                      <span key={idx} className="inline-flex items-center gap-1 text-slate-400">
+                        <span className="truncate max-w-[220px]">{cite.title}</span>
+                      </span>
+                    );
+                  }
+                  return (
+                    <a
+                      key={idx}
+                      href={safeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 underline underline-offset-2"
+                    >
+                      <span className="truncate max-w-[220px]">{cite.title}</span>
+                      <ExternalLink className="w-3 h-3 shrink-0" />
+                    </a>
+                  );
+                })}
               </div>
             </div>
           )}

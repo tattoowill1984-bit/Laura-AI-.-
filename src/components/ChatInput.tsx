@@ -61,10 +61,21 @@ function getEffectiveMimeType(file: File): string {
     case 'wav': return 'audio/wav';
     case 'mp4': return 'video/mp4';
     case 'webm': return 'video/webm';
-    case 'doc': case 'docx': return 'application/msword';
+    case 'doc': return 'application/msword';
+    case 'docx': return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    case 'svg': return 'image/svg+xml';
     default: return file.type || 'text/plain';
   }
 }
+
+const SAFE_RASTER_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'image/bmp'
+]);
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -303,7 +314,8 @@ export function ChatInput({
             setFileError(`Could not encode "${file.name}".`);
             return;
           }
-          const previewUrl = mimeType.startsWith('image/') ? result : undefined;
+          const normalizedMime = mimeType.split(';')[0].trim().toLowerCase();
+          const previewUrl = SAFE_RASTER_IMAGE_MIMES.has(normalizedMime) ? result : undefined;
           setAttachments((prev) => {
             const next = [
               ...prev,
@@ -461,7 +473,7 @@ export function ChatInput({
                 key={i}
                 className="rounded-xl border border-white/12 bg-[#111319] flex items-center pr-2 pl-2 py-1.5 gap-2 max-w-[220px]"
               >
-                {att.mimeType.startsWith('image/') ? (
+                {att.preview ? (
                   <img src={att.preview} alt={att.name} className="h-7 w-7 object-cover rounded" />
                 ) : att.mimeType.includes('code') ||
                   att.mimeType.includes('json') ||

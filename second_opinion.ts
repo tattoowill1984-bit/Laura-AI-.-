@@ -4,6 +4,7 @@ import { sanitizeMemoryContent } from './larua_memory_engine.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { isGeminiQuotaExhausted, isQuotaError, recordGeminiQuotaError } from './gemini_quota_guard.js';
 import { callOpenAiCompatibleEngine, hasValidOpenAiCompatibleProvider } from './swappable_engine.js';
+import { gatedFetch } from './nightwatch/integration.js';
 
 export interface SecondOpinionRequest {
   question: string;
@@ -65,20 +66,23 @@ export async function requestScopedSecondOpinion(
         }
       ];
 
-      const res = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${openAiKey.trim()}`
+      const res = await gatedFetch(
+        'https://api.openai.com/v1/chat/completions',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${openAiKey.trim()}`
+          },
+          body: JSON.stringify({
+            model: 'gpt-4o-mini',
+            messages,
+            temperature: 0.3,
+            max_tokens: 800
+          })
         },
-        body: JSON.stringify({
-          model: 'gpt-4o-mini',
-          messages,
-          temperature: 0.3,
-          max_tokens: 800
-        }),
-        signal: AbortSignal.timeout(15000)
-      });
+        { purpose: 'external_llm', timeoutMs: 15000 }
+      );
 
       if (res.ok) {
         const json: any = await res.json();

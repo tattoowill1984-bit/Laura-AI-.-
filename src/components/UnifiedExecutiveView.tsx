@@ -58,7 +58,10 @@ export const UnifiedExecutiveView: React.FC<UnifiedExecutiveViewProps> = ({ onNa
 
   const fetchState = useCallback(async () => {
     try {
-      const res = await fetch('/api/executive/state');
+      const res = await fetch('/api/executive/state', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.success && data.state) {
@@ -78,7 +81,7 @@ export const UnifiedExecutiveView: React.FC<UnifiedExecutiveViewProps> = ({ onNa
     // Subscribe to real-time executive updates via SSE
     let eventSource: EventSource | null = null;
     try {
-      eventSource = new EventSource('/api/executive/stream');
+      eventSource = new EventSource('/api/executive/stream', { withCredentials: true });
       eventSource.onmessage = (event) => {
         try {
           const payload = JSON.parse(event.data);

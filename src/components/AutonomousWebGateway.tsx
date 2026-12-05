@@ -51,7 +51,10 @@ export function AutonomousWebGateway() {
   const fetchGatewayStatus = async () => {
     setIsLoadingStatus(true);
     try {
-      const res = await fetch('/api/web/status');
+      const res = await fetch('/api/web/status', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.status) {
@@ -68,7 +71,10 @@ export function AutonomousWebGateway() {
   const fetchAuditLogs = async () => {
     setIsLoadingAudit(true);
     try {
-      const res = await fetch('/api/web/audit?limit=30');
+      const res = await fetch('/api/web/audit?limit=30', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.logs)) {
@@ -103,7 +109,8 @@ export function AutonomousWebGateway() {
     try {
       const res = await fetch('/api/web/browse', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ url: browseUrl.trim() })
       });
 
@@ -133,7 +140,8 @@ export function AutonomousWebGateway() {
     try {
       const res = await fetch('/api/web/search', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ query: searchQuery.trim(), limit: 6 })
       });
 

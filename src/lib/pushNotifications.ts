@@ -1,3 +1,5 @@
+import { getLaruaAuthHeaders } from './fetchWithRetry';
+
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
   const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
@@ -44,7 +46,7 @@ export async function syncPushSubscription(
 
     const keyRes = await fetch('/api/push/vapid-public-key', {
       credentials: 'include',
-      headers: { 'X-Requested-With': 'LaruaUI' }
+      headers: getLaruaAuthHeaders()
     });
     if (!keyRes.ok) {
       return false;
@@ -71,10 +73,7 @@ export async function syncPushSubscription(
     const saveRes = await fetch('/api/push/subscribe', {
       method: 'POST',
       credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'LaruaUI'
-      },
+      headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         subscription: subJson
       })

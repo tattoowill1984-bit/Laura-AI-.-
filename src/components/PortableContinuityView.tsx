@@ -141,7 +141,10 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
 
   const loadManifest = useCallback(async () => {
     try {
-      const res = await fetch('/api/identity/manifest');
+      const res = await fetch('/api/identity/manifest', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.manifest) setManifest(data.manifest);
@@ -154,7 +157,10 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
 
   const loadPortableMemory = useCallback(async () => {
     try {
-      const res = await fetch('/api/memory/portable');
+      const res = await fetch('/api/memory/portable', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.overview) setOverview(data.overview);
@@ -175,7 +181,10 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
 
   const loadEngines = useCallback(async () => {
     try {
-      const res = await fetch('/api/engines');
+      const res = await fetch('/api/engines', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.engines)) setEngines(data.engines);
@@ -189,7 +198,10 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
 
   const loadCenturyOverview = useCallback(async () => {
     try {
-      const res = await fetch('/api/memory/century/overview');
+      const res = await fetch('/api/memory/century/overview', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.overview) setCenturyOverview(data.overview);
@@ -261,7 +273,10 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
 
   const handleRetrieveSlice = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch(`/api/memory/portable/retrieve?q=${encodeURIComponent(retrievalQuery)}`);
+    const res = await fetch(`/api/memory/portable/retrieve?q=${encodeURIComponent(retrievalQuery)}`, {
+      credentials: 'include',
+      headers: getLaruaAuthHeaders()
+    });
     if (res.ok) {
       const data = await res.json();
       if (data.slice) setRetrievalSlice(data.slice);
@@ -358,7 +373,8 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
     try {
       const res = await fetch('/api/engines/discover', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({})
       });
       const data = await res.json();
@@ -380,7 +396,8 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
     try {
       const res = await fetch('/api/engines/health-check', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({})
       });
       const data = await res.json();
@@ -405,7 +422,8 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
     try {
       const res = await fetch('/api/engines/evaluate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ candidateId })
       });
       const data = await res.json();

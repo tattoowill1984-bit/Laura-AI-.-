@@ -22,7 +22,8 @@ import {
   ArrowRight,
   Sparkles,
   Copy,
-  Check
+  Check,
+  Upload
 } from 'lucide-react';
 import {
   KnowledgeBaseItem,
@@ -111,7 +112,9 @@ export function PersistentKnowledgeBaseView({ onNavigateToAgenticLayers }: Persi
   const fetchOverview = useCallback(async () => {
     setIsLoading(true);
     try {
-      const res = await fetch('/api/knowledge-base/overview');
+      const res = await fetch('/api/knowledge-base/overview', {
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.success) {
@@ -130,7 +133,10 @@ export function PersistentKnowledgeBaseView({ onNavigateToAgenticLayers }: Persi
   const searchKnowledge = useCallback(async (query: string, category: string) => {
     try {
       const catParam = category === 'working_mem' || category === 'authority_eval' ? 'all' : category;
-      const res = await fetch(`/api/knowledge-base/query?q=${encodeURIComponent(query)}&category=${catParam}&limit=50`);
+      const res = await fetch(
+        `/api/knowledge-base/query?q=${encodeURIComponent(query)}&category=${catParam}&limit=50`,
+        { headers: getLaruaAuthHeaders() }
+      );
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.results)) {
@@ -272,6 +278,82 @@ export function PersistentKnowledgeBaseView({ onNavigateToAgenticLayers }: Persi
       }
     } catch (err: any) {
       setActionError(err?.message || 'Document ingestion failed');
+    } finally {
+      setIsIngesting(false);
+    }
+  };
+
+  const handleUploadAndIngestFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.currentTarget.value = '';
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      setActionError(`"${file.name}" exceeds the 10 MB upload limit.`);
+      return;
+    }
+
+    setIsIngesting(true);
+    setIngestResult(null);
+    setActionError(null);
+    setIngestTitle(file.name.replace(/\.[^.]+$/, '') || file.name);
+    setIngestOrigin(`Uploaded file: ${file.name}`);
+
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => reject(new Error(`Could not read "${file.name}".`));
+        reader.readAsDataURL(file);
+      });
+      const base64Data = dataUrl.includes(',') ? dataUrl.split(',')[1] || '' : '';
+      if (!base64Data) {
+        throw new Error(`Could not encode "${file.name}".`);
+      }
+
+      const ext = file.name.split('.').pop()?.toLowerCase() || '';
+      const inferredMime =
+        file.type && file.type !== 'application/octet-stream'
+          ? file.type
+          : ext === 'pdf'
+          ? 'application/pdf'
+          : ext === 'docx'
+          ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          : 'text/plain';
+
+      const res = await fetch('/api/files/analyze', {
+        method: 'POST',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          files: [{ name: file.name, mimeType: inferredMime, data: base64Data, size: file.size }],
+          domain: ingestDomain || 'Uploaded Documents',
+          ingestToKnowledgeBase: true
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setActionError(data?.error || `File analysis rejected (HTTP ${res.status}).`);
+        return;
+      }
+
+      const firstFile = Array.isArray(data.files) ? data.files[0] : null;
+      if (firstFile?.extractedPreview) {
+        setIngestText(firstFile.extractedPreview);
+      }
+      if (firstFile?.ingestion) {
+        setIngestResult(firstFile.ingestion);
+        await fetchOverview();
+      } else if (data.analysisText) {
+        setIngestResult({
+          summary: data.analysisText,
+          totalItemsCreated: 0,
+          factsCreated: 0,
+          conceptsCreated: 0,
+          proceduresCreated: 0,
+          directivesCreated: 0
+        });
+      }
+    } catch (err: any) {
+      setActionError(err?.message || 'File upload & ingestion failed');
     } finally {
       setIsIngesting(false);
     }
@@ -1229,6 +1311,17 @@ Never execute destructive database operations without verifiable backup confirma
                 >
                   Zero-Trust Governance & Triad
                 </button>
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border border-emerald-500/40 cursor-pointer transition-all">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Upload PDF / DOCX / File</span>
+                  <input
+                    type="file"
+                    accept=".pdf,.docx,.txt,.md,.csv,.json,.ts,.tsx,.js,.jsx,.py,.html,.css,.yml,.yaml,.sql,.log"
+                    onChange={handleUploadAndIngestFile}
+                    disabled={isIngesting}
+                    className="hidden"
+                  />
+                </label>
               </div>
             </div>
 

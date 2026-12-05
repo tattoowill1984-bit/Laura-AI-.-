@@ -1,6 +1,8 @@
 // autonomous_web_engine.ts - Secure Autonomous Internet Access Module for Larua AI
 import fs from 'fs';
 import path from 'path';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import { isGeminiQuotaExhausted, isQuotaError, recordGeminiQuotaError } from './gemini_quota_guard';
 import { gatedFetch, gateOutboundUrlWithNightwatch } from './nightwatch/integration';
 import { addEgressAllowlistHost } from './nightwatch/hardening';
@@ -193,14 +195,17 @@ export function validateUrlSafety(rawUrl: string): { safe: boolean; reason?: str
       return { safe: false, reason: `Forbidden protocol: "${parsed.protocol}". Only HTTP/HTTPS are allowed.` };
     }
 
-    const host = parsed.hostname.toLowerCase();
+    const rawHost = parsed.hostname.toLowerCase();
+    const host = rawHost.replace(/^\[|\]$/g, '');
 
     // Loopback & Localhost check
     if (
       host === 'localhost' ||
       host === '127.0.0.1' ||
       host === '::1' ||
+      host === '0:0:0:0:0:0:0:1' ||
       host === '0.0.0.0' ||
+      host === '::' ||
       host.endsWith('.localhost') ||
       host.endsWith('.local') ||
       host.endsWith('.internal')
@@ -209,53 +214,50 @@ export function validateUrlSafety(rawUrl: string): { safe: boolean; reason?: str
       return { safe: false, reason: 'Access to loopback/local domain blocked by SSRF Policy.' };
     }
 
-    // IP Address Range Check
-    // IPv4 check for private subnets: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 (Cloud Metadata)
+    // IP Address Range Check (IPv4 RFC1918, Loopback, Link-Local/Metadata, CGNAT)
     const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
     if (ipv4Match) {
       const octet1 = parseInt(ipv4Match[1], 10);
       const octet2 = parseInt(ipv4Match[2], 10);
 
-      // 127.0.0.0/8 (Loopback)
       if (octet1 === 127) {
         totalBlockedSSRFCount++;
         return { safe: false, reason: 'Access to 127.0.0.0/8 loopback blocked.' };
       }
-      // 10.0.0.0/8 (Private)
       if (octet1 === 10) {
         totalBlockedSSRFCount++;
         return { safe: false, reason: 'Access to 10.0.0.0/8 private network blocked.' };
       }
-      // 172.16.0.0/12 (Private)
       if (octet1 === 172 && octet2 >= 16 && octet2 <= 31) {
         totalBlockedSSRFCount++;
         return { safe: false, reason: 'Access to 172.16.0.0/12 private network blocked.' };
       }
-      // 192.168.0.0/16 (Private)
       if (octet1 === 192 && octet2 === 168) {
         totalBlockedSSRFCount++;
         return { safe: false, reason: 'Access to 192.168.0.0/16 private network blocked.' };
       }
-      // 169.254.0.0/16 (Link-Local & Cloud Metadata Service like 169.254.169.254)
       if (octet1 === 169 && octet2 === 254) {
         totalBlockedSSRFCount++;
         return { safe: false, reason: 'Access to 169.254.0.0/16 Cloud Metadata/Link-Local blocked.' };
       }
-      // 0.0.0.0/8
+      if (octet1 === 100 && octet2 >= 64 && octet2 <= 127) {
+        totalBlockedSSRFCount++;
+        return { safe: false, reason: 'Access to 100.64.0.0/10 shared/CGNAT address space blocked.' };
+      }
       if (octet1 === 0) {
         totalBlockedSSRFCount++;
         return { safe: false, reason: 'Access to 0.0.0.0 blocked.' };
       }
     }
 
-    // IPv6 Private & Link-Local check
+    // IPv6 Loopback, Unique-Local, Link-Local, and IPv4-mapped check
     if (
-      host.startsWith('[fc') ||
-      host.startsWith('[fd') ||
-      host.startsWith('[fe80') ||
-      host === '::' ||
-      host === '[::]' ||
-      host.includes('::ffff:')
+      host.includes(':') &&
+      (host === '::1' ||
+        host === '0:0:0:0:0:0:0:1' ||
+        host === '::' ||
+        /^(fc[0-9a-f]{0,2}:|fd[0-9a-f]{0,2}:|fe[89ab][0-9a-f]:)/i.test(host) ||
+        host.includes('::ffff:'))
     ) {
       totalBlockedSSRFCount++;
       return { safe: false, reason: 'Access to private, mapped, or loopback IPv6 range blocked.' };
@@ -346,6 +348,26 @@ export async function safeFetchWithRedirects(
     }
 
     const normalizedUrl = safety.parsedUrl.href;
+
+    // Anti-DNS-rebinding check for live network fetches (skip for injected unit-test mock fetchFn)
+    const cleanHostname = safety.parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (fetchFn === globalThis.fetch && net.isIP(cleanHostname) === 0) {
+      try {
+        const resolved = await dns.lookup(cleanHostname, { all: true });
+        for (const rec of resolved) {
+          const ip = rec.address.toLowerCase();
+          const check = validateUrlSafety(`http://${ip.includes(':') ? `[${ip}]` : ip}/`);
+          if (!check.safe) {
+            totalBlockedSSRFCount++;
+            throw new Error(`[Security Policy] DNS resolution for "${cleanHostname}" points to private/loopback IP (${ip})`);
+          }
+        }
+      } catch (dnsErr: any) {
+        if (String(dnsErr?.message || '').includes('Security Policy')) {
+          throw dnsErr;
+        }
+      }
+    }
 
     // Detect redirect loop
     if (visitedUrls.has(normalizedUrl)) {

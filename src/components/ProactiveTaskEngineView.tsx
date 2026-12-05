@@ -42,7 +42,10 @@ export function ProactiveTaskEngineView() {
 
   const fetchStatus = async () => {
     try {
-      const res = await fetch('/api/proactive/status');
+      const res = await fetch('/api/proactive/status', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.success) {

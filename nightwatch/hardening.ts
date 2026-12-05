@@ -129,7 +129,13 @@ export function redactSecrets(text: string): { redactedText: string; redactionCo
 
 function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.localhost')) {
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '0:0:0:0:0:0:0:1' ||
+    host.endsWith('.localhost')
+  ) {
     return true;
   }
   if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) {
@@ -161,6 +167,7 @@ function isPrivateOrMetadataHost(hostname: string): boolean {
     if (o1 === 172 && o2 >= 16 && o2 <= 31) return true;
     if (o1 === 192 && o2 === 168) return true;
     if (o1 === 169 && o2 === 254) return true;
+    if (o1 === 100 && o2 >= 64 && o2 <= 127) return true;
   }
   return false;
 }

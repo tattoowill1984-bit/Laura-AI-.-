@@ -26,6 +26,7 @@ import {
   AttentionHeadMatrix,
   TransformerForwardStep
 } from '../types';
+import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 
 export function FoundationalLLMView() {
   const [activeTab, setActiveTab] = useState<'playground' | 'architecture' | 'data_strategy' | 'training_strategy'>('playground');
@@ -51,7 +52,10 @@ export function FoundationalLLMView() {
   useEffect(() => {
     const fetchArchitecture = async () => {
       try {
-        const res = await fetch('/api/foundational/architecture');
+        const res = await fetch('/api/foundational/architecture', {
+          credentials: 'include',
+          headers: getLaruaAuthHeaders()
+        });
         if (res.ok) {
           const data = await res.json();
           if (data.success) {
@@ -75,7 +79,8 @@ export function FoundationalLLMView() {
     try {
       const res = await fetch('/api/foundational/infer', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           prompt,
           temperature,

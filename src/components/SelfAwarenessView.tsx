@@ -67,7 +67,10 @@ export function SelfAwarenessView({ onDirectPrompt }: SelfAwarenessViewProps) {
     try {
       setLoading(true);
       setError(null);
-      const res = await fetch('/api/awareness/state');
+      const res = await fetch('/api/awareness/state', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
       if (!res.ok) throw new Error(`HTTP error: ${res.status}`);
       const data = await res.json();
       if (data && data.state) {
@@ -88,7 +91,10 @@ export function SelfAwarenessView({ onDirectPrompt }: SelfAwarenessViewProps) {
     fetchAwarenessState();
     // Refresh telemetry every 8 seconds when active
     const interval = setInterval(() => {
-      fetch('/api/awareness/state')
+      fetch('/api/awareness/state', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      })
         .then((r) => r.json())
         .then((d) => {
           if (d?.state) {

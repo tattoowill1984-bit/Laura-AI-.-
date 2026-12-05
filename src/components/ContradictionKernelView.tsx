@@ -44,8 +44,8 @@ export function ContradictionKernelView() {
     setIsLoading(true);
     try {
       const [statusRes, ledgerRes] = await Promise.all([
-        fetch('/api/contradictions/status'),
-        fetch('/api/contradictions/ledger?limit=40')
+        fetch('/api/contradictions/status', { credentials: 'include', headers: getLaruaAuthHeaders() }),
+        fetch('/api/contradictions/ledger?limit=40', { credentials: 'include', headers: getLaruaAuthHeaders() })
       ]);
 
       if (statusRes.ok) {

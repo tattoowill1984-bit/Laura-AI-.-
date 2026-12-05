@@ -664,14 +664,38 @@ export async function registerTelegramWebhook(options: {
   } catch {
     return { ok: false, error: 'Invalid webhook URL.' };
   }
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const isPrivateV4 = (() => {
+    const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!m) return false;
+    const o1 = parseInt(m[1], 10);
+    const o2 = parseInt(m[2], 10);
+    return (
+      o1 === 0 ||
+      o1 === 127 ||
+      o1 === 10 ||
+      (o1 === 172 && o2 >= 16 && o2 <= 31) ||
+      (o1 === 192 && o2 === 168) ||
+      (o1 === 169 && o2 === 254) ||
+      (o1 === 100 && o2 >= 64 && o2 <= 127)
+    );
+  })();
+  const isPrivateV6 =
+    host === '::1' ||
+    host === '0:0:0:0:0:0:0:1' ||
+    host === '::' ||
+    host.includes('::ffff:') ||
+    (host.includes(':') && /^(fc[0-9a-f]{0,2}:|fd[0-9a-f]{0,2}:|fe[89ab][0-9a-f]:)/i.test(host));
   if (
     parsed.protocol !== 'https:' ||
     host === 'localhost' ||
     host === '127.0.0.1' ||
-    host === '::1' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.localhost') ||
     host.endsWith('.local') ||
-    host.endsWith('.internal')
+    host.endsWith('.internal') ||
+    isPrivateV4 ||
+    isPrivateV6
   ) {
     return { ok: false, error: 'Telegram webhook URL must be a public https:// endpoint.' };
   }

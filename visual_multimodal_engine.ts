@@ -1,6 +1,7 @@
 // visual_multimodal_engine.ts - Advanced Visual & Multimodal Media Perception Suite for Larua AI
 import { GoogleGenAI, Type } from '@google/genai';
 import { validateUrlSafety, safeFetchWithRedirects } from './autonomous_web_engine';
+import { isolateUntrusted } from './nightwatch/isolation';
 
 async function generateMultimodalWithFallback(
   ai: GoogleGenAI,
@@ -163,12 +164,19 @@ export async function analyzeInternetImage(
       {
         role: 'user',
         parts: [
-          {
-            inlineData: {
-              mimeType: mimeType.includes('svg') ? 'image/png' : mimeType,
-              data: base64Data
-            }
-          },
+          mimeType.includes('svg')
+            ? {
+                text: `SVG XML Source:\n${isolateUntrusted(
+                  Buffer.from(base64Data, 'base64').toString('utf8').slice(0, 120_000),
+                  { source: imageUrl, channel: 'web', referenceId: 'svg_image' }
+                ).wrappedText}`
+              }
+            : {
+                inlineData: {
+                  mimeType,
+                  data: base64Data
+                }
+              },
           { text: promptText }
         ]
       }

@@ -56,7 +56,10 @@ export const UnifiedMemoryVaultView: React.FC<{
       if (searchQuery.trim()) params.append('q', searchQuery.trim());
       if (selectedType !== 'all') params.append('type', selectedType);
 
-      const res = await fetch(`/api/memory?${params.toString()}`);
+      const res = await fetch(`/api/memory?${params.toString()}`, {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.results) {
@@ -192,7 +195,10 @@ export const UnifiedMemoryVaultView: React.FC<{
 
   const handleExport = async (format: 'json' | 'markdown') => {
     try {
-      const res = await fetch(`/api/memory/export?format=${format}`);
+      const res = await fetch(`/api/memory/export?format=${format}`, {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
       if (!res.ok) {
         showNotification('Failed to export memory vault', 'error');
         return;

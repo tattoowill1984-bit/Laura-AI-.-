@@ -792,6 +792,9 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (!authStatus.authenticated) {
+      return;
+    }
     refreshReminders();
     refreshBriefing();
     const reminderInterval = setInterval(() => {
@@ -801,7 +804,7 @@ export default function App() {
 
     let eventSource: EventSource | null = null;
     try {
-      eventSource = new EventSource('/api/executive/stream');
+      eventSource = new EventSource('/api/executive/stream', { withCredentials: true });
       eventSource.onmessage = (event) => {
         try {
           const payload = JSON.parse(event.data);
@@ -834,13 +837,14 @@ export default function App() {
         eventSource.close();
       }
     };
-  }, [refreshReminders, refreshBriefing]);
+  }, [authStatus.authenticated, refreshReminders, refreshBriefing]);
 
-  // Hydrate conversation history from server if local storage is empty
+  // Hydrate conversation history from server if local storage is empty once authenticated
   useEffect(() => {
+    if (!authStatus.authenticated || hasHydratedFromServerRef.current) return;
     const hasLocalMessages = sessions.some((s) => s.messages.length > 0);
     if (!hasLocalMessages) {
-      fetch('/api/chat/sessions', { headers: getLaruaAuthHeaders() })
+      fetch('/api/chat/sessions', { credentials: 'include', headers: getLaruaAuthHeaders() })
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           if (data && Array.isArray(data.sessions) && data.sessions.length > 0) {
@@ -849,7 +853,7 @@ export default function App() {
             hasHydratedFromServerRef.current = true;
             return;
           }
-          return fetch('/api/chat/history', { headers: getLaruaAuthHeaders() })
+          return fetch('/api/chat/history', { credentials: 'include', headers: getLaruaAuthHeaders() })
             .then((res) => (res.ok ? res.json() : null))
             .then((hist) => {
               if (hist && Array.isArray(hist.messages) && hist.messages.length > 0) {
@@ -864,7 +868,7 @@ export default function App() {
     } else {
       hasHydratedFromServerRef.current = true;
     }
-  }, []);
+  }, [authStatus.authenticated]);
 
   const handleCreateNewSession = () => {
     const nextSession = createEmptySession();

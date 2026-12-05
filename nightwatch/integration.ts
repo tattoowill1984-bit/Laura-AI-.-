@@ -1,3 +1,5 @@
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import type { EgressEvaluation, EgressPurpose, NightwatchCapability } from './models.js';
 import {
   ensureCanarySentinels,
@@ -282,6 +284,31 @@ export async function gatedFetch(
     });
     if (!gate.allowed) {
       throw new Error(`[Nightwatch Egress] ${gate.reason}`);
+    }
+
+    if (fetchFn === globalThis.fetch && options.purpose !== 'local_llm') {
+      try {
+        const parsedHop = new URL(currentUrl);
+        const hopHost = parsedHop.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        if (net.isIP(hopHost) === 0) {
+          const resolved = await dns.lookup(hopHost, { all: true });
+          for (const rec of resolved) {
+            const resolvedUrl = `https://${rec.address.includes(':') ? `[${rec.address}]` : rec.address}/`;
+            const resolvedCheck = evaluateEgress(resolvedUrl, {
+              purpose: options.purpose,
+              customBaseDir: options.customBaseDir,
+              extraAllowedHosts: [rec.address]
+            });
+            if (!resolvedCheck.allowed) {
+              throw new Error(`[Nightwatch Egress] DNS rebinding blocked for ${hopHost} -> ${rec.address}`);
+            }
+          }
+        }
+      } catch (dnsErr: any) {
+        if (String(dnsErr?.message || '').includes('Nightwatch Egress')) {
+          throw dnsErr;
+        }
+      }
     }
 
     const res = await fetchFn(currentUrl, {
