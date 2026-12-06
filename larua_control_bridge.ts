@@ -4253,14 +4253,19 @@ export async function dispatchCompanionChatTool(
         const runToCompletion = args.runToCompletion !== undefined ? Boolean(args.runToCompletion) : !Boolean(args.autoRun);
         const autoRun = Boolean(args.autoRun) && !runToCompletion;
         const {
-          createBoundedTask,
+          createBoundedTaskWithAiPlanning,
           executeNextBoundedTaskStep,
           runBoundedTaskUntilBoundary
         } = await import('./bounded_tasks.js');
         const customBaseDir =
           options?.customBaseDir ||
           (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
-        let task = createBoundedTask({ objective, maxSteps, customBaseDir });
+        let task = await createBoundedTaskWithAiPlanning({
+          objective,
+          maxSteps,
+          customBaseDir,
+          skipQueueWake: runToCompletion || autoRun
+        });
         let initialStep: any = undefined;
         let boundaryReceipts: any[] | undefined = undefined;
         if (runToCompletion) {

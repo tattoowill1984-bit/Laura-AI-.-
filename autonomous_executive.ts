@@ -93,6 +93,7 @@ import {
   recordScheduledExecutionOutcome,
   setInProcessLoopActive
 } from './scheduled_idempotency.js';
+import { dispatchBoundedTaskCompletionTelegramNotification } from './telegram_bridge.js';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const EXECUTIVE_FILENAME = 'executive_state.json';
@@ -391,11 +392,23 @@ export async function processRuntimeWorkQueueOnce(
           );
           succeeded++;
         } else if (item.kind === 'task_resume' || item.kind === 'followup_check') {
-          await executeFollowThroughCycle({
+          const ft = await executeFollowThroughCycle({
             isAutonomousRunning: isAutonomous,
-            allowWebExplore: false,
+            allowWebExplore: isAutonomous && !options.customBaseDir,
+            geminiClient: options.geminiClient ?? null,
             customBaseDir: options.customBaseDir
           });
+          if (!options.customBaseDir && ft.newlyCreatedNotices.length > 0) {
+            executiveEvents.emit('assistant_notice', ft.newlyCreatedNotices);
+          }
+          if (!options.customBaseDir) {
+            const doneTasks = ft.advancedTasks || (ft.advancedTask ? [ft.advancedTask] : []);
+            for (const bt of doneTasks) {
+              if (bt.status === 'completed' || bt.status === 'awaiting_approval' || bt.status === 'failed') {
+                await dispatchBoundedTaskCompletionTelegramNotification(bt).catch(() => {});
+              }
+            }
+          }
           finishRuntimeWorkItem(item.id, { success: true }, options.customBaseDir);
           succeeded++;
         } else if (item.kind === 'reminder_sync') {
@@ -785,13 +798,20 @@ export async function executeAutonomousBackgroundPulse(
         utcOffsetMinutes: effectiveTemporal.utcOffsetMinutes,
         isAutonomousRunning: data.isAutonomousRunning,
         allowWebExplore: data.isAutonomousRunning && !options.customBaseDir,
+        geminiClient: aiClient ?? null,
         customBaseDir: options.customBaseDir
       });
-      if (ft.advancedTask) {
-        executedTaskCount += 1;
-        actionsTaken.push(
-          `Followed through on bounded task "${ft.advancedTask.objective.slice(0, 50)}" (${ft.advancedTask.status}, ${ft.advancedTask.stepsExecuted}/${ft.advancedTask.maxSteps} steps)`
-        );
+      const advancedList = ft.advancedTasks && ft.advancedTasks.length > 0 ? ft.advancedTasks : ft.advancedTask ? [ft.advancedTask] : [];
+      if (advancedList.length > 0) {
+        executedTaskCount += advancedList.length;
+        for (const bt of advancedList) {
+          actionsTaken.push(
+            `Followed through on bounded task "${bt.objective.slice(0, 50)}" (${bt.status}, ${bt.stepsExecuted}/${bt.maxSteps} steps)`
+          );
+          if (!options.customBaseDir && (bt.status === 'completed' || bt.status === 'awaiting_approval' || bt.status === 'failed')) {
+            await dispatchBoundedTaskCompletionTelegramNotification(bt).catch(() => {});
+          }
+        }
       }
       if (ft.checkedCommitments.length > 0) {
         actionsTaken.push(`Checked ${ft.checkedCommitments.length} open follow-up commitment(s)`);

@@ -47,10 +47,10 @@ import {
   loadLogisticsPlans,
   runProactiveLogisticsScan
 } from './logistics_planner.js';
-import { emitRuntimeEvent, countActiveRuntimeWorkLeases } from './assistant_runtime_bus.js';
+import { emitRuntimeEvent, enqueueRuntimeWork, countActiveRuntimeWorkLeases } from './assistant_runtime_bus.js';
 import { buildUserUnderstandingPromptContext } from './conversation_review_engine.js';
 import { classifyToolTier, loadStandingPermissionPolicy } from './permission_policy_evaluator.js';
-import { getRuntimeHeartbeatStatus } from './scheduled_idempotency.js';
+import { getRuntimeHeartbeatStatus, isInProcessLoopActive } from './scheduled_idempotency.js';
 import {
   buildSituationalDecisionContext,
   formatCompactAge,
@@ -375,11 +375,11 @@ export function extractAndTrackFollowUpsFromTurn(
 
   // Respect negations and hypotheticals
   if (
-    /\b(don'?t|do not|never\s+mind|no\s+need\s+to|stop|skip)\s+(track|follow\s*up|monitor|remember|check\s+back|investigate|audit|inspect|scan)/i.test(
+    /\b(don'?t|do not|never\s+mind|no\s+need\s+to|stop|skip)\s+(track|follow\s*up|monitor|remember|check\s+back|investigate|audit|inspect|scan|work\s+on|prepare|research|handle)/i.test(
       cleanPrompt
     ) ||
     (cleanPrompt.endsWith('?') &&
-      !/^(can you|could you|will you|please)\s+(keep track|follow up|monitor|check back|look into|investigate|audit|inspect|diagnose|verify|analyze|scan)/i.test(
+      !/^(can you|could you|will you|would you|please)\s+(keep track|follow up|monitor|check back|look into|investigate|audit|inspect|diagnose|verify|analyze|scan|work on|prepare|research|handle|keep me updated)/i.test(
         cleanPrompt
       ))
   ) {
@@ -387,7 +387,7 @@ export function extractAndTrackFollowUpsFromTurn(
   }
 
   const followUpRegex =
-    /\b(keep track of|follow up(?:\s+(?:on|with))?|check back(?:\s+(?:on|about))?|look into|monitor|investigate|audit|inspect|diagnose|verify|analyze|scan)\b/i;
+    /\b(keep track of|follow up(?:\s+(?:on|with))?|check back(?:\s+(?:on|about))?|look into|monitor|investigate|audit|inspect|diagnose|verify|analyze|scan|work on|keep me updated(?:\s+on)?|stay on top of)\b|\b(handle|research|prepare)\b[\s\S]{1,80}\b(in the background|and summarize|and report back|for me)\b/i;
 
   if (!followUpRegex.test(cleanPrompt)) {
     return { trackedCommitments: [] };
@@ -396,11 +396,11 @@ export function extractAndTrackFollowUpsFromTurn(
   // Clean concise title from user request
   const title = cleanPrompt.replace(/\s+/g, ' ').slice(0, 110);
   const checkStrategy: AssistantCommitment['checkStrategy'] =
-    /\b(web|search|latest|news|online|price|release|docs)\b/i.test(cleanPrompt)
+    /\b(web|search|latest|news|online|price|release|docs|research)\b/i.test(cleanPrompt)
       ? 'web_explore'
       : options.alreadyCreatedReminder
       ? 'reminder_sync'
-      : /\b(task|build|test|file|server|code|bug|workspace|json|state|inspect|investigate|audit|diagnose|scan)\b/i.test(cleanPrompt)
+      : /\b(task|build|test|file|server|code|bug|workspace|json|state|inspect|investigate|audit|diagnose|scan|work on|prepare|handle)\b/i.test(cleanPrompt)
       ? 'task_progress'
       : 'memory_and_workspace';
 
@@ -410,7 +410,8 @@ export function extractAndTrackFollowUpsFromTurn(
     try {
       linkedTask = createBoundedTask({
         objective: `Follow up autonomously: ${title}`,
-        maxSteps: 3
+        maxSteps: 4,
+        customBaseDir: options.customBaseDir
       });
     } catch {
       // keep non-fatal
@@ -429,6 +430,19 @@ export function extractAndTrackFollowUpsFromTurn(
     },
     options.customBaseDir
   );
+
+  if (created.created && !options.customBaseDir && isInProcessLoopActive()) {
+    try {
+      enqueueRuntimeWork({
+        kind: 'followup_check',
+        targetId: created.commitment.id,
+        reason: `New autonomous commitment queued: ${title.slice(0, 70)}`,
+        delayMs: effectiveTaskId ? 150 : 1200
+      });
+    } catch {
+      // non-fatal
+    }
+  }
 
   return {
     trackedCommitments: created.created ? [created.commitment] : [],
@@ -951,6 +965,8 @@ export interface FollowThroughCycleOptions {
   allowWebExplore?: boolean;
   skipBoundedTasks?: boolean;
   retryCooldownMs?: number;
+  maxTasksPerCycle?: number;
+  geminiClient?: any;
 }
 
 function isStepStandingPolicyAutoRunnable(
@@ -1006,6 +1022,7 @@ function isPausedTaskEligibleForAutoResume(
  */
 export async function executeFollowThroughCycle(options: FollowThroughCycleOptions = {}): Promise<{
   advancedTask?: BoundedTask;
+  advancedTasks?: BoundedTask[];
   checkedCommitments: AssistantCommitment[];
   newlyCreatedNotices: AssistantNotice[];
 }> {
@@ -1013,7 +1030,8 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
   const isAutonomousRunning = options.isAutonomousRunning ?? true;
   const checkedCommitments: AssistantCommitment[] = [];
   const newlyCreatedNotices: AssistantNotice[] = [];
-  let advancedTask: BoundedTask | undefined;
+  const advancedTasks: BoundedTask[] = [];
+  const processedTaskIds = new Set<string>();
   const policy = loadStandingPermissionPolicy(options.customBaseDir);
 
   // 0. Resolve internal dialectical contradictions autonomously before escalating anything to the user
@@ -1025,26 +1043,31 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
     }
   }
 
-  // A. Run active ready/pending/running/eligible-paused BoundedTask to completion or approval boundary
+  // A. Run active ready/pending/running/eligible-paused BoundedTasks (up to maxTasksPerCycle) to completion or approval boundary
   const hasScopedTasksForExec =
     Boolean(options.customBaseDir) &&
     fs.existsSync(path.join(path.resolve(options.customBaseDir!), 'bounded_tasks.json'));
   const taskDirForExec = hasScopedTasksForExec ? options.customBaseDir : undefined;
+  const maxTasksPerCycle = Math.max(1, Math.min(options.maxTasksPerCycle ?? 3, 10));
 
   if (isAutonomousRunning && !options.skipBoundedTasks) {
-    const tasks = loadBoundedTasks(taskDirForExec);
-    const eligible = tasks.find((t) => {
-      if (t.stepsExecuted >= t.maxSteps) return false;
-      if (t.status === 'blocked') return false;
-      const hasOpenQuestion = (t.unresolvedQuestions || []).some((q) => !q.resolvedAt);
-      const nextStep = t.steps.find((s) => s.status === 'ready' || s.status === 'pending');
-      if (!nextStep || !isStepStandingPolicyAutoRunnable(nextStep, policy)) return false;
-      if (hasOpenQuestion && nextStep.status !== 'ready') return false;
-      if (t.status === 'ready' || t.status === 'pending' || t.status === 'running') return true;
-      return isPausedTaskEligibleForAutoResume(t, nowMs, policy, options.retryCooldownMs);
-    });
+    for (let slot = 0; slot < maxTasksPerCycle; slot++) {
+      const tasks = loadBoundedTasks(taskDirForExec);
+      const eligible = tasks.find((t) => {
+        if (processedTaskIds.has(t.id)) return false;
+        if (t.stepsExecuted >= t.maxSteps) return false;
+        if (t.status === 'blocked' || t.status === 'awaiting_approval') return false;
+        const hasOpenQuestion = (t.unresolvedQuestions || []).some((q) => !q.resolvedAt);
+        const nextStep = t.steps.find((s) => s.status === 'ready' || s.status === 'pending');
+        if (!nextStep || !isStepStandingPolicyAutoRunnable(nextStep, policy)) return false;
+        if (hasOpenQuestion && nextStep.status !== 'ready') return false;
+        if (t.status === 'ready' || t.status === 'pending' || t.status === 'running') return true;
+        return isPausedTaskEligibleForAutoResume(t, nowMs, policy, options.retryCooldownMs);
+      });
 
-    if (eligible) {
+      if (!eligible) break;
+      processedTaskIds.add(eligible.id);
+
       try {
         if (eligible.status === 'paused') {
           const { controlBoundedTask } = await import('./bounded_tasks.js');
@@ -1065,14 +1088,17 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
         // Strictly pass authorizedByUser: false so autonomous follow-through NEVER bypasses requiresApproval steps!
         const runResult = await runBoundedTaskUntilBoundary(eligible.id, {
           authorizedByUser: false,
+          geminiClient: options.geminiClient,
           customBaseDir: taskDirForExec
         });
-        advancedTask = runResult.task;
+        advancedTasks.push(runResult.task);
         const lastReceipt = runResult.receipts[runResult.receipts.length - 1];
 
-        // Synchronize any commitment linked to this bounded task
+        // Synchronize any commitment linked to this bounded task & surface completion notice
         const store = loadFollowUpStore(options.customBaseDir);
         const linked = store.commitments.find((c) => c.linkedTaskId === eligible.id);
+        let storeModified = false;
+
         if (linked) {
           linked.checkCount += 1;
           linked.lastCheckedAt = new Date(nowMs).toISOString();
@@ -1081,6 +1107,7 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
           if (runResult.task.status === 'completed') {
             linked.status = 'completed';
             linked.lastEvidenceSummary =
+              runResult.task.finalSummary ||
               runResult.task.stopReason ||
               `Completed all ${runResult.task.stepsExecuted} bounded steps.`;
             const res = upsertNoticeInStore(store, {
@@ -1105,6 +1132,43 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
             linked.lastEvidenceSummary = `Executed step ${runResult.task.stepsExecuted}/${runResult.task.maxSteps}.`;
           }
           checkedCommitments.push(linked);
+          storeModified = true;
+        } else if (runResult.task.status === 'completed') {
+          const deliverable =
+            runResult.task.finalSummary ||
+            runResult.task.stopReason ||
+            `Completed all ${runResult.task.stepsExecuted} bounded step(s).`;
+          const taskNotice = upsertNoticeInStore(store, {
+            dedupeKey: `task_done:${runResult.task.id}`,
+            category: 'followup_completed',
+            severity: 'info',
+            title: `Background task completed: ${runResult.task.objective.slice(0, 72)}`,
+            summary: deliverable,
+            detailText: runResult.task.steps
+              .map((s) => `${s.index}. [${s.status}] ${s.title}${s.notes ? ` — ${s.notes}` : ''}`)
+              .join('\n'),
+            sourceModule: 'bounded_tasks',
+            linkedEntityId: runResult.task.id,
+            receiptId: lastReceipt?.id
+          });
+          if (taskNotice.isNew) newlyCreatedNotices.push(taskNotice.notice);
+          storeModified = true;
+        } else if (runResult.task.status === 'awaiting_approval') {
+          const approvalNotice = upsertNoticeInStore(store, {
+            dedupeKey: `task_approval:${runResult.task.id}:${runResult.task.stepsExecuted}`,
+            category: 'followup_due',
+            severity: 'attention',
+            title: `Approval needed: ${runResult.task.objective.slice(0, 72)}`,
+            summary: runResult.task.stopReason || 'Paused awaiting explicit owner approval.',
+            sourceModule: 'bounded_tasks',
+            linkedEntityId: runResult.task.id,
+            receiptId: lastReceipt?.id
+          });
+          if (approvalNotice.isNew) newlyCreatedNotices.push(approvalNotice.notice);
+          storeModified = true;
+        }
+
+        if (storeModified) {
           saveFollowUpStore(store, options.customBaseDir);
         }
       } catch (err: any) {
@@ -1113,11 +1177,13 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
     }
   }
 
+  const advancedTask = advancedTasks[0];
+
   // B. Check & execute due open commitments autonomously rather than parking them on the user
   const store = loadFollowUpStore(options.customBaseDir);
   const dueCommitments = store.commitments.filter((c) => {
     if (c.status !== 'open') return false;
-    if (c.linkedTaskId && advancedTask?.id === c.linkedTaskId) return false;
+    if (c.linkedTaskId && processedTaskIds.has(c.linkedTaskId)) return false;
     const dueMs = Date.parse(c.nextCheckAt);
     return Number.isNaN(dueMs) || dueMs <= nowMs;
   });
@@ -1187,7 +1253,7 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
       }
     } else if (c.checkStrategy === 'web_explore' && options.allowWebExplore) {
       try {
-        const searchRes = await autonomousSearch(c.title, 3, null);
+        const searchRes = await autonomousSearch(c.title, 3, options.geminiClient || null);
         if (searchRes.success && Array.isArray(searchRes.results) && searchRes.results.length > 0) {
           const distilled = distillExplorationFinding(
             {
@@ -1211,42 +1277,26 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
       }
     } else if (isAutonomousRunning && policy.tiers.autonomousInternal && !options.skipBoundedTasks && !c.linkedTaskId) {
       // Instead of giving up on open internal work and marking needs_attention,
-      // spawn an internal BoundedTask to investigate memory + system state and drive it to completion.
+      // spawn a domain-planned BoundedTask that drives to synthesis & completion.
       const internalDir = options.customBaseDir;
       try {
         const spawned = createBoundedTask({
-          objective: `Resolve follow-up internally: ${c.title.slice(0, 90)}`,
-          maxSteps: 3,
+          objective: c.title.slice(0, 140),
+          maxSteps: 4,
           customBaseDir: internalDir,
-          steps: [
-            {
-              title: 'Search persistent memory for prior evidence',
-              toolName: 'larua_search_memory',
-              toolArgs: { query: c.title.slice(0, 80) }
-            },
-            {
-              title: 'Verify runtime health & follow-up readiness',
-              toolName: 'larua_get_diagnostics'
-            },
-            {
-              title: 'Record follow-up resolution note',
-              toolName: 'larua_record_memory',
-              toolArgs: {
-                key: `followup_${c.id}`,
-                content: `Autonomous internal check executed for follow-up "${c.title}": ${c.details}`,
-                type: 'VERIFIED_FACT'
-              }
-            }
-          ]
+          skipQueueWake: true
         });
         c.linkedTaskId = spawned.id;
         const execRes = await runBoundedTaskUntilBoundary(spawned.id, {
           authorizedByUser: false,
+          geminiClient: options.geminiClient,
           customBaseDir: internalDir
         });
         if (execRes.task.status === 'completed') {
           c.status = 'completed';
-          evidence = `Resolved internally via bounded task ${spawned.id} (${execRes.task.stepsExecuted}/${execRes.task.maxSteps} steps completed cleanly).`;
+          evidence =
+            execRes.task.finalSummary ||
+            `Resolved internally via bounded task ${spawned.id} (${execRes.task.stepsExecuted}/${execRes.task.maxSteps} steps completed cleanly).`;
         } else if (execRes.task.status === 'awaiting_approval' || execRes.task.status === 'blocked') {
           c.status = 'needs_attention';
           evidence = execRes.task.stopReason || `Internal task ${spawned.id} reached an approval boundary.`;
@@ -1327,6 +1377,7 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
 
   return {
     advancedTask,
+    advancedTasks,
     checkedCommitments,
     newlyCreatedNotices
   };
@@ -1581,9 +1632,13 @@ export function buildAssistantBriefingPromptContext(customBaseDir?: string): str
   const reminders = listReminders(customBaseDir);
   const soonReminders = reminders.filter((r) => r.status === 'pending').slice(0, 3);
   const triggeredReminders = reminders.filter((r) => r.status === 'triggered').slice(0, 3);
-  const activeTasks = loadBoundedTasks(customBaseDir)
-    .filter((t) => t.status === 'pending' || t.status === 'running' || t.status === 'awaiting_approval' || t.status === 'paused')
+  const allLoadedTasks = loadBoundedTasks(customBaseDir);
+  const activeTasks = allLoadedTasks
+    .filter((t) => t.status === 'pending' || t.status === 'ready' || t.status === 'running' || t.status === 'awaiting_approval' || t.status === 'paused')
     .slice(0, 4);
+  const recentCompletedTasks = allLoadedTasks
+    .filter((t) => t.status === 'completed' && (t.finalSummary || t.stopReason))
+    .slice(0, 3);
   const conn = loadLlmConnectionState(customBaseDir);
   const activeHealth = conn.health?.[conn.activeEngineId];
   const workingWin = getWorkingWindow(customBaseDir);
@@ -1660,6 +1715,18 @@ export function buildAssistantBriefingPromptContext(customBaseDir?: string): str
         .map((t) => `[${t.id}] "${t.objective.slice(0, 60)}" (${t.status}, ${t.stepsExecuted}/${t.maxSteps} steps)`)
         .join('; ')}`
     );
+  }
+  if (recentCompletedTasks.length > 0) {
+    lines.push('- Recently Completed Background Tasks (Deliverables):');
+    for (const ct of recentCompletedTasks) {
+      lines.push(
+        `  * [${ct.id} | ${formatCompactAge(ct.updatedAt, nowMs)}] "${ct.objective.slice(0, 70)}" -> ${(
+          ct.finalSummary ||
+          ct.stopReason ||
+          'Completed'
+        ).slice(0, 260)}`
+      );
+    }
   }
 
   if (briefing.pendingProposals && briefing.pendingProposals.length > 0) {

@@ -255,6 +255,7 @@ import {
 import {
   loadBoundedTasks,
   createBoundedTask,
+  createBoundedTaskWithAiPlanning,
   executeNextBoundedTaskStep,
   runBoundedTaskUntilBoundary,
   controlBoundedTask,
@@ -4273,11 +4274,20 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       }
       const { objective, maxSteps, steps, autoRun } = req.body || {};
       const googleAccessToken = resolveSessionGoogleToken(req) || undefined;
-      const task = createBoundedTask({ objective, maxSteps, steps });
-      if (autoRun === true) {
+      const geminiClient = getGenAI();
+      const runInline = autoRun === true;
+      const task = await createBoundedTaskWithAiPlanning({
+        objective,
+        maxSteps,
+        steps,
+        geminiClient,
+        skipQueueWake: runInline
+      });
+      if (runInline) {
         const outcome = await runBoundedTaskUntilBoundary(task.id, {
           authorizedByUser: true,
-          googleAccessToken
+          googleAccessToken,
+          geminiClient
         });
         return res.json({ success: true, task: outcome.task, receipts: outcome.receipts });
       }
@@ -4301,7 +4311,8 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       const outcome = await executeNextBoundedTaskStep(req.params.id, {
         approveStepId,
         authorizedByUser: true,
-        googleAccessToken
+        googleAccessToken,
+        geminiClient: getGenAI()
       });
       res.json({ success: true, ...outcome });
     } catch (err: any) {
@@ -4321,7 +4332,8 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       const googleAccessToken = resolveSessionGoogleToken(req) || undefined;
       const outcome = await runBoundedTaskUntilBoundary(req.params.id, {
         authorizedByUser: true,
-        googleAccessToken
+        googleAccessToken,
+        geminiClient: getGenAI()
       });
       res.json({ success: true, ...outcome });
     } catch (err: any) {

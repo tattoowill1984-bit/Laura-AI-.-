@@ -980,33 +980,6 @@ export default function App() {
       .catch(() => {});
   }, [authResolved, authStatus.authenticated, googleAccessToken, googleUserEmail, gmailServerConnected]);
 
-  // Auto-sync hydrated browser Google OAuth token to server session once after reload/restart
-  useEffect(() => {
-    if (!authResolved || !authStatus.authenticated) return;
-    if (!googleAccessToken || gmailServerConnected) return;
-    if (lastSyncedGoogleTokenRef.current === googleAccessToken) return;
-    lastSyncedGoogleTokenRef.current = googleAccessToken;
-    fetch('/api/auth/google-token', {
-      method: 'POST',
-      credentials: 'include',
-      headers: getLaruaAuthHeaders({
-        'Content-Type': 'application/json',
-        'x-google-access-token': googleAccessToken
-      }),
-      body: JSON.stringify({
-        googleAccessToken,
-        email: googleUserEmail || undefined
-      })
-    })
-      .then((res) => (res.ok ? res.json().catch(() => null) : null))
-      .then((data) => {
-        if (data?.sessionConnected) {
-          setGmailServerConnected(true);
-        }
-      })
-      .catch(() => {});
-  }, [authResolved, authStatus.authenticated, googleAccessToken, googleUserEmail, gmailServerConnected]);
-
   // Auto-triage live Gmail inbox as soon as Google OAuth connects in the session
   useEffect(() => {
     if (!authResolved || !authStatus.authenticated) return;
@@ -1069,12 +1042,19 @@ export default function App() {
               }
               return Array.from(map.values());
             });
+            refreshBriefing();
+            window.dispatchEvent(new CustomEvent('larua-runtime-update', { detail: payload }));
           } else if (
             payload?.type === 'assistant_notice' ||
+            payload?.type === 'cycle_completed' ||
             payload?.type === 'engine_disconnection' ||
             payload?.type === 'heartbeat_recorded'
           ) {
             refreshBriefing();
+            if (payload?.type === 'cycle_completed') {
+              refreshReminders();
+            }
+            window.dispatchEvent(new CustomEvent('larua-runtime-update', { detail: payload }));
           }
         } catch {
           // keep SSE resilient

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { ReminderItem } from './src/types.js';
+import type { BoundedTask, ReminderItem } from './src/types.js';
 import { gatedFetch } from './nightwatch/integration.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { formatInTimezone, getEffectiveUserTemporalProfile } from './temporal_context.js';
@@ -13,6 +13,7 @@ export interface TelegramStateData {
   lastUpdateId: number;
   processedUpdateIds: number[];
   deliveredReminderIds?: string[];
+  deliveredTaskIds?: string[];
   webhookUrl?: string;
   webhookConfiguredAt?: string;
   lastPollAt?: string;
@@ -69,6 +70,7 @@ export function loadTelegramState(customBaseDir?: string): TelegramStateData {
       lastUpdateId: 0,
       processedUpdateIds: [],
       deliveredReminderIds: [],
+      deliveredTaskIds: [],
       updatedAt: new Date().toISOString()
     };
   }
@@ -82,6 +84,9 @@ export function loadTelegramState(customBaseDir?: string): TelegramStateData {
       deliveredReminderIds: Array.isArray(parsed?.deliveredReminderIds)
         ? parsed.deliveredReminderIds.map((x: any) => String(x)).slice(-200)
         : [],
+      deliveredTaskIds: Array.isArray(parsed?.deliveredTaskIds)
+        ? parsed.deliveredTaskIds.map((x: any) => String(x)).slice(-200)
+        : [],
       webhookUrl: typeof parsed?.webhookUrl === 'string' ? parsed.webhookUrl : undefined,
       webhookConfiguredAt:
         typeof parsed?.webhookConfiguredAt === 'string' ? parsed.webhookConfiguredAt : undefined,
@@ -94,6 +99,7 @@ export function loadTelegramState(customBaseDir?: string): TelegramStateData {
       lastUpdateId: 0,
       processedUpdateIds: [],
       deliveredReminderIds: [],
+      deliveredTaskIds: [],
       updatedAt: new Date().toISOString()
     };
   }
@@ -107,6 +113,9 @@ export function saveTelegramState(state: TelegramStateData, customBaseDir?: stri
     processedUpdateIds: state.processedUpdateIds.slice(-200),
     deliveredReminderIds: Array.isArray(state.deliveredReminderIds)
       ? state.deliveredReminderIds.slice(-200)
+      : [],
+    deliveredTaskIds: Array.isArray(state.deliveredTaskIds)
+      ? state.deliveredTaskIds.slice(-200)
       : [],
     ...(state.webhookUrl ? { webhookUrl: state.webhookUrl } : {}),
     ...(state.webhookConfiguredAt ? { webhookConfiguredAt: state.webhookConfiguredAt } : {}),
@@ -933,4 +942,81 @@ export async function dispatchReminderTelegramNotifications(
   }
 
   return { attempted, sent, skipped, errors };
+}
+
+export async function dispatchBoundedTaskCompletionTelegramNotification(
+  task: BoundedTask,
+  options: {
+    fetchImpl?: typeof fetch;
+    customBaseDir?: string;
+  } = {}
+): Promise<{ sent: boolean; skipped: boolean; error?: string }> {
+  if (!task || !task.id) {
+    return { sent: false, skipped: true };
+  }
+  if (task.status !== 'completed' && task.status !== 'awaiting_approval' && task.status !== 'failed') {
+    return { sent: false, skipped: true };
+  }
+  if (!isTelegramConfigured(options.customBaseDir)) {
+    return { sent: false, skipped: true };
+  }
+  const allowedChats = getAllowedTelegramChatIds(options.customBaseDir);
+  if (allowedChats.length === 0) {
+    return { sent: false, skipped: true };
+  }
+  const targetChatId =
+    normalizeTelegramTarget(getEffectiveTelegramDefaultChatId(options.customBaseDir)) || allowedChats[0];
+  if (!targetChatId || !isTelegramChatIdAllowed(targetChatId, options.customBaseDir)) {
+    return { sent: false, skipped: true };
+  }
+
+  const dedupeKey = `${task.id}:${task.status}:${task.stepsExecuted}`;
+  const state = loadTelegramState(options.customBaseDir);
+  const deliveredSet = new Set(state.deliveredTaskIds || []);
+  if (deliveredSet.has(dedupeKey)) {
+    return { sent: false, skipped: true };
+  }
+
+  const text =
+    task.status === 'completed'
+      ? `✅ Larua Background Task Finished: ${task.objective.slice(0, 120)}\n\n${(
+          task.finalSummary ||
+          task.stopReason ||
+          'Completed all planned steps cleanly.'
+        ).slice(0, 800)}`
+      : task.status === 'awaiting_approval'
+      ? `⏸️ Larua Needs Your Approval: ${task.objective.slice(0, 120)}\n${(
+          task.stopReason || 'Paused at an approval-gated step.'
+        ).slice(0, 500)}`
+      : `⚠️ Larua Background Task Halted: ${task.objective.slice(0, 120)}\n${(
+          task.stopReason || 'Encountered a non-recoverable step error.'
+        ).slice(0, 500)}`;
+
+  const res = await sendTelegramBotMessage({
+    chatId: targetChatId,
+    text,
+    fetchImpl: options.fetchImpl,
+    customBaseDir: options.customBaseDir
+  });
+
+  if (res.ok) {
+    deliveredSet.add(dedupeKey);
+    state.deliveredTaskIds = Array.from(deliveredSet).slice(-200);
+    saveTelegramState(state, options.customBaseDir);
+    recordActionReceipt({
+      actionType: 'sms_send',
+      actor: 'autonomous-executive',
+      capabilityUsed: 'telegram_bridge.dispatchBoundedTaskCompletionTelegramNotification',
+      riskLevel: 'low',
+      reversible: false,
+      rawInput: { taskId: task.id, status: task.status },
+      summary: `Sent Telegram background task update (${task.status}) for "${task.objective.slice(0, 60)}"`,
+      outcome: 'executed',
+      changedTarget: '.sovereign_state/telegram_state.json',
+      provenance: 'Background task completion -> Telegram Bot HTTPS API'
+    });
+    return { sent: true, skipped: false };
+  }
+
+  return { sent: false, skipped: false, error: res.error || 'Telegram task delivery failed' };
 }

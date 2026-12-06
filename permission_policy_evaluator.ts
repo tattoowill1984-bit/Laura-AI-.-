@@ -30,6 +30,7 @@ const AUTONOMOUS_INTERNAL_TOOLS = new Set([
   'larua_get_diagnostics',
   'larua_search_memory',
   'larua_record_memory',
+  'larua_synthesize_task',
   'larua_verify_memory',
   'larua_web_search',
   'web_search',

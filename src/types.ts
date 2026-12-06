@@ -342,6 +342,7 @@ export interface BoundedTask {
   stepsExecuted: number;
   steps: BoundedTaskStep[];
   stopReason?: string;
+  finalSummary?: string;
   receiptIds: string[];
   budget?: {
     maxSteps: number;

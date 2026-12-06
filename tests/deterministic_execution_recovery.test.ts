@@ -122,7 +122,7 @@ describe('Deterministic Execution During Provider Outages & Tier 3/4 Tool Bridge
     assert.ok(taskId, 'Should create and return bounded task ID');
     createdTaskIdsToClean.push(taskId);
 
-    const stored = loadBoundedTasks().find((t) => t.id === taskId);
+    const stored = loadBoundedTasks(tmpBaseDir).find((t) => t.id === taskId);
     assert.ok(stored, 'Bounded task must be persisted in bounded_tasks.json');
     assert.equal(stored!.stepsExecuted, 1, 'Initial safe step should execute immediately');
     assert.ok(
@@ -135,7 +135,7 @@ describe('Deterministic Execution During Provider Outages & Tier 3/4 Tool Bridge
       diagnosticContext: { customBaseDir: tmpBaseDir }
     });
     assert.match(runResp, /Executed deterministically \(Tier 4 Bridge\):.*larua_run_bounded_task/);
-    const reloaded = loadBoundedTasks().find((t) => t.id === taskId);
+    const reloaded = loadBoundedTasks(tmpBaseDir).find((t) => t.id === taskId);
     assert.equal(reloaded?.status, 'completed');
   });
 

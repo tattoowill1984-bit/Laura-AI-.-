@@ -8,12 +8,17 @@ import type {
   TaskLedgerNextAction
 } from './src/types.js';
 import { recordActionReceipt } from './action_receipts.js';
-import { dispatchCompanionChatTool } from './larua_control_bridge.js';
+import { dispatchCompanionChatTool, ALLOWED_CHAT_AUTONOMY_TOOLS } from './larua_control_bridge.js';
 import { autonomousSearch } from './autonomous_web_engine.js';
 import { updateWorkingMemory } from './persistent_knowledge_base.js';
 import { recordEmpiricalLearningOutcome } from './self_awareness_module.js';
 import { emitRuntimeEvent, enqueueRuntimeWork } from './assistant_runtime_bus.js';
 import { classifyToolTier, evaluateToolExecutionPolicy } from './permission_policy_evaluator.js';
+import { isInProcessLoopActive } from './scheduled_idempotency.js';
+import { executeSwappableReasoningTurn } from './swappable_engine.js';
+import { upsertSemanticKnowledgeNote } from './open_memory_store.js';
+import { recordUnifiedMemory } from './larua_memory_engine.js';
+import { sanitizeCredentialText } from './llm_connection_manager.js';
 
 const DEFAULT_TASK_LEASE_MS = 120_000;
 const DEFAULT_MAX_RETRIES_PER_STEP = 3;
@@ -376,10 +381,81 @@ function isAutoApprovedTool(toolName: string, toolArgs?: Record<string, any>): b
   return classifyToolTier(toolName, toolArgs) === 'autonomous_internal';
 }
 
+const PLANNER_ALLOWED_TOOLS = new Set<string>([
+  ...ALLOWED_CHAT_AUTONOMY_TOOLS,
+  'web_search',
+  'larua_web_browse',
+  'larua_plan_logistics',
+  'larua_manage_logistics',
+  'larua_email_manage',
+  'larua_sms_manage',
+  'larua_list_reminders',
+  'larua_manage_followup',
+  'larua_second_opinion',
+  'larua_synthesize_task'
+]);
+
+function summarizeStepOutputForSynthesis(output: any): string {
+  if (output === undefined || output === null) return '';
+  let raw = '';
+  if (typeof output === 'string') {
+    raw = output;
+  } else if (Array.isArray(output)) {
+    const items = output.slice(0, 4).map((item) => {
+      if (item && typeof item === 'object') {
+        const title = item.title || item.name || item.key || item.subject || item.id || '';
+        const snippet = item.snippet || item.summary || item.content || item.url || '';
+        return [title, snippet].filter(Boolean).join(': ');
+      }
+      return String(item);
+    });
+    raw = items.filter(Boolean).join(' | ');
+  } else if (typeof output === 'object') {
+    if (typeof output.summary === 'string' && output.summary.trim()) {
+      raw = output.summary;
+    } else if (Array.isArray(output.memories)) {
+      raw = `${output.memories.length} memory match(es): ${output.memories
+        .slice(0, 3)
+        .map((m: any) => `${m.key || m.title || 'entry'}=${String(m.content || m.summary || '').slice(0, 90)}`)
+        .join('; ')}`;
+    } else if (Array.isArray(output.entries)) {
+      raw = `${output.entries.length} directory entries: ${output.entries.slice(0, 8).map((e: any) => e.name || e).join(', ')}`;
+    } else {
+      raw = JSON.stringify(output);
+    }
+  } else {
+    raw = String(output);
+  }
+  return sanitizeCredentialText(raw.replace(/\s+/g, ' ').trim()).slice(0, 450);
+}
+
+function buildDeterministicTaskSynthesis(task: BoundedTask, priorSteps: BoundedTaskStep[]): string {
+  const usable = priorSteps.filter((s) => s.toolName !== 'larua_synthesize_task');
+  if (usable.length === 0) {
+    return `Completed bounded objective "${task.objective.slice(0, 120)}" cleanly.`;
+  }
+  const findings: string[] = [];
+  for (const s of usable) {
+    const snippet = summarizeStepOutputForSynthesis(s.output);
+    if (snippet && snippet !== '{}' && snippet !== '[]') {
+      findings.push(`${s.title}: ${snippet}`);
+    } else {
+      const ev = (task.evidence || []).find((e) => e.stepId === s.id);
+      if (ev?.summary) {
+        findings.push(`${s.title}: ${sanitizeCredentialText(ev.summary).slice(0, 220)}`);
+      } else {
+        findings.push(`${s.title} (completed)`);
+      }
+    }
+  }
+  return `Outcome for "${task.objective.slice(0, 100)}": ${findings.join(' • ')}`.slice(0, 1200);
+}
+
 function planStepsForObjective(objective: string, maxSteps: number): BoundedTaskStep[] {
   const cleanGoal = objective.trim();
   const lower = cleanGoal.toLowerCase();
   const steps: BoundedTaskStep[] = [];
+  const domainCap = maxSteps >= 2 ? Math.max(1, maxSteps - 1) : 1;
 
   // Step 1: Inspect relevant memory & workspace context
   steps.push({
@@ -393,7 +469,10 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
   });
 
   // Step 1b: Proactive logistics & schedule check when objective asks to plan, schedule, coordinate, prepare, or organize
-  if (/\b(plan|logistics|schedule|coordinate|prepare|organize|itinerary|agenda|launch|meeting|trip|event)\b/i.test(lower)) {
+  if (
+    steps.length < domainCap &&
+    /\b(plan|logistics|schedule|coordinate|prepare|organize|itinerary|agenda|launch|meeting|trip|event)\b/i.test(lower)
+  ) {
     steps.push({
       id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
       index: steps.length + 1,
@@ -408,7 +487,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
       requiresApproval: !isAutoApprovedTool('larua_plan_logistics'),
       status: 'pending'
     });
-    if (steps.length < maxSteps) {
+    if (steps.length < domainCap) {
       steps.push({
         id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
         index: steps.length + 1,
@@ -423,7 +502,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
 
   // Step 2: Public web grounding if objective asks to research/compare/verify/check current info or specifies a URL
   const urlMatch = cleanGoal.match(/(https?:\/\/[^\s\)\],]+)/i);
-  if (urlMatch) {
+  if (urlMatch && steps.length < domainCap) {
     steps.push({
       id: `step_2_${crypto.randomBytes(3).toString('hex')}`,
       index: steps.length + 1,
@@ -433,7 +512,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
       requiresApproval: !isAutoApprovedTool('larua_web_browse'),
       status: 'pending'
     });
-  } else if (/research|search|latest|news|compare|verify|find|look up|web/i.test(lower)) {
+  } else if (/research|search|latest|news|compare|verify|find|look up|web/i.test(lower) && steps.length < domainCap) {
     steps.push({
       id: `step_2_${crypto.randomBytes(3).toString('hex')}`,
       index: steps.length + 1,
@@ -449,7 +528,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
   const fileTargetMatch = !urlMatch
     ? cleanGoal.match(/(?:^|\s)((?:\.?[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_.-]+\.(?:json|jsonl|ts|tsx|js|jsx|md|txt|yml|yaml|sql|sh))(?:\s|$|[.,;:])/i)
     : null;
-  if (fileTargetMatch && fileTargetMatch[1]) {
+  if (fileTargetMatch && fileTargetMatch[1] && steps.length < domainCap) {
     steps.push({
       id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
       index: steps.length + 1,
@@ -462,7 +541,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
   }
 
   // Step 3: Workspace inspection if objective mentions code, files, tests, audit, state, or repo
-  if (/code|file|repo|workspace|test|audit|server|bug|ts|tsx|json|state|inspect|diagnos/i.test(lower)) {
+  if (/code|file|repo|workspace|test|audit|server|bug|ts|tsx|json|state|inspect|diagnos/i.test(lower) && steps.length < domainCap) {
     steps.push({
       id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
       index: steps.length + 1,
@@ -487,7 +566,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
       : /\bgit\s+status\b/i.test(lower)
       ? 'git-status'
       : null;
-  if (cmdMatch && steps.length < maxSteps) {
+  if (cmdMatch && steps.length < domainCap) {
     steps.push({
       id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
       index: steps.length + 1,
@@ -503,7 +582,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
   const explicitEmailMatch = cleanGoal.match(
     /\b(send|draft)\s+(?:an?\s+)?email\s+to\s+([^\s,;]+)\s+subject\s+([^:]+)\s*:\s*([\s\S]+?)(?:\s+(?:and\s+then|then)\s+(?:record|save|log)\b[\s\S]*)?$/i
   );
-  if (explicitEmailMatch && steps.length < maxSteps) {
+  if (explicitEmailMatch && steps.length < domainCap) {
     const action = explicitEmailMatch[1].toLowerCase() === 'draft' ? 'draft' : 'send';
     steps.push({
       id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
@@ -523,7 +602,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
     const explicitSmsMatch = cleanGoal.match(
       /\b(?:send\s+(?:an?\s+)?(?:sms|text)|text)\s+(?:to\s+)?([^\s:]+)\s*:\s*([\s\S]+?)(?:\s+(?:and\s+then|then)\s+(?:record|save|log)\b[\s\S]*)?$/i
     );
-    if (explicitSmsMatch && steps.length < maxSteps) {
+    if (explicitSmsMatch && steps.length < domainCap) {
       steps.push({
         id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
         index: steps.length + 1,
@@ -538,7 +617,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
         status: 'pending'
       });
     } else {
-      if (/\b(email|gmail|inbox|mail|reply|thread)\b/i.test(lower) && steps.length < maxSteps) {
+      if (/\b(email|gmail|inbox|mail|reply|thread)\b/i.test(lower) && steps.length < domainCap) {
         steps.push({
           id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
           index: steps.length + 1,
@@ -549,7 +628,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
           status: 'pending'
         });
       }
-      if (/\b(sms|text|messages?|phone|contact|reach out)\b/i.test(lower) && steps.length < maxSteps) {
+      if (/\b(sms|text|messages?|phone|contact|reach out)\b/i.test(lower) && steps.length < domainCap) {
         steps.push({
           id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
           index: steps.length + 1,
@@ -564,7 +643,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
   }
 
   // Optional Step: Inspect reminders & open follow-up commitments when mentioned
-  if (/\b(remind|reminder|deadline|due|schedule|agenda)\b/i.test(lower) && steps.length < maxSteps) {
+  if (/\b(remind|reminder|deadline|due|schedule|agenda)\b/i.test(lower) && steps.length < domainCap) {
     steps.push({
       id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
       index: steps.length + 1,
@@ -575,7 +654,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
       status: 'pending'
     });
   }
-  if (/\b(follow[- ]?up|commitment|triage|briefing|catch up|on my plate)\b/i.test(lower) && steps.length < maxSteps) {
+  if (/\b(follow[- ]?up|commitment|triage|briefing|catch up|on my plate)\b/i.test(lower) && steps.length < domainCap) {
     steps.push({
       id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
       index: steps.length + 1,
@@ -588,7 +667,7 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
   }
 
   // Optional Step: Independent second-opinion check when requested
-  if (/second opinion|review|critique|validate decision/i.test(lower) && steps.length < maxSteps) {
+  if (/second opinion|review|critique|validate decision/i.test(lower) && steps.length < domainCap) {
     steps.push({
       id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
       index: steps.length + 1,
@@ -600,20 +679,15 @@ function planStepsForObjective(objective: string, maxSteps: number): BoundedTask
     });
   }
 
-  // Step 4: Record structured synthesis / finding into knowledge/memory spine
-  if (steps.length < maxSteps) {
+  // Final Step: Real synthesis across prior step outputs stored into task.finalSummary & persistent memory
+  if (steps.length < maxSteps && maxSteps >= 2) {
     steps.push({
       id: `step_${steps.length + 1}_${crypto.randomBytes(3).toString('hex')}`,
       index: steps.length + 1,
-      title: 'Consolidate bounded task outcome into persistent memory',
-      toolName: 'larua_record_memory',
-      toolArgs: {
-        type: 'PROJECT_DECISION',
-        key: `task_${crypto.createHash('sha256').update(cleanGoal).digest('hex').slice(0, 8)}`,
-        content: `Completed bounded task execution for: ${cleanGoal.slice(0, 180)}`,
-        confidence: 0.9
-      },
-      requiresApproval: !isAutoApprovedTool('larua_record_memory'),
+      title: 'Synthesize gathered findings into deliverable summary & persistent memory',
+      toolName: 'larua_synthesize_task',
+      toolArgs: { objective: cleanGoal.slice(0, 200) },
+      requiresApproval: !isAutoApprovedTool('larua_synthesize_task'),
       status: 'pending'
     });
   }
@@ -626,6 +700,7 @@ export function createBoundedTask(input: {
   maxSteps?: number;
   steps?: Array<{ title: string; toolName: string; toolArgs?: Record<string, any>; requiresApproval?: boolean }>;
   customBaseDir?: string;
+  skipQueueWake?: boolean;
 }): BoundedTask {
   const objective = String(input.objective || '').trim();
   if (!objective) {
@@ -702,7 +777,112 @@ export function createBoundedTask(input: {
     input.customBaseDir
   );
 
+  // Immediately wake background runner when live in-process executive loop is active
+  if (!input.customBaseDir && !input.skipQueueWake && isInProcessLoopActive()) {
+    try {
+      enqueueRuntimeWork({
+        kind: 'task_resume',
+        targetId: task.id,
+        reason: `New background task queued: ${objective.slice(0, 80)}`,
+        delayMs: 120
+      });
+    } catch {
+      // non-fatal; periodic pulse still picks it up
+    }
+  }
+
   return task;
+}
+
+export async function createBoundedTaskWithAiPlanning(input: {
+  objective: string;
+  maxSteps?: number;
+  steps?: Array<{ title: string; toolName: string; toolArgs?: Record<string, any>; requiresApproval?: boolean }>;
+  geminiClient?: any;
+  customBaseDir?: string;
+  skipQueueWake?: boolean;
+}): Promise<BoundedTask> {
+  const objective = String(input.objective || '').trim();
+  if (!objective) {
+    throw new Error('Task objective is required');
+  }
+  if (Array.isArray(input.steps) && input.steps.length > 0) {
+    return createBoundedTask(input);
+  }
+  const maxSteps = Math.max(1, Math.min(Number(input.maxSteps) || 5, 25));
+
+  if ((process.env.NODE_ENV !== 'test' || Boolean(input.geminiClient)) && maxSteps >= 2) {
+    try {
+      const plannerPrompt = [
+        `Plan a concrete bounded background execution sequence (max ${Math.max(1, maxSteps - 1)} preparation step(s) before final synthesis) for this objective:`,
+        `"${objective}"`,
+        '',
+        `Allowed toolNames: ${Array.from(PLANNER_ALLOWED_TOOLS).filter((t) => t !== 'larua_synthesize_task').join(', ')}.`,
+        'Return ONLY a JSON array of objects: [{"title":"...","toolName":"...","toolArgs":{...}}].',
+        'Use read/search/planning actions first; never include fabricated values.'
+      ].join('\n');
+      const turn = await executeSwappableReasoningTurn({
+        prompt: plannerPrompt,
+        geminiClient: input.geminiClient ?? null,
+        customBaseDir: input.customBaseDir,
+        allowFallback: true,
+        systemInstructionOverride:
+          'You are a strict JSON task planner for Larua AI. Output only a valid JSON array of tool steps with no markdown fences.'
+      });
+
+      const isRealModelOutput =
+        turn.engineId !== 'deterministic-manifest-engine' &&
+        !String(turn.modelUsed || '').includes('offline-manifest-fallback') &&
+        !turn.responseText.trim().startsWith('[Fallback Notice');
+
+      if (isRealModelOutput && turn.responseText.trim()) {
+        const cleaned = turn.responseText
+          .trim()
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/```\s*$/i, '')
+          .trim();
+        const jsonMatch = cleaned.match(/\[[\s\S]*\]/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            const validSteps: Array<{ title: string; toolName: string; toolArgs?: Record<string, any> }> = [];
+            for (const rawStep of parsed) {
+              if (validSteps.length >= Math.max(1, maxSteps - 1)) break;
+              const toolName = typeof rawStep?.toolName === 'string' ? rawStep.toolName.trim() : '';
+              if (!PLANNER_ALLOWED_TOOLS.has(toolName) || toolName === 'larua_synthesize_task') continue;
+              const title =
+                typeof rawStep?.title === 'string' && rawStep.title.trim()
+                  ? rawStep.title.trim().slice(0, 140)
+                  : `Execute ${toolName}`;
+              const toolArgs =
+                rawStep?.toolArgs && typeof rawStep.toolArgs === 'object' && !Array.isArray(rawStep.toolArgs)
+                  ? rawStep.toolArgs
+                  : {};
+              validSteps.push({ title, toolName, toolArgs });
+            }
+            if (validSteps.length > 0) {
+              validSteps.push({
+                title: 'Synthesize gathered findings into deliverable summary & persistent memory',
+                toolName: 'larua_synthesize_task',
+                toolArgs: { objective: objective.slice(0, 200) }
+              });
+              return createBoundedTask({
+                objective,
+                maxSteps,
+                steps: validSteps,
+                customBaseDir: input.customBaseDir,
+                skipQueueWake: input.skipQueueWake
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall back cleanly to deterministic domain planning
+    }
+  }
+
+  return createBoundedTask(input);
 }
 
 /**
@@ -715,6 +895,7 @@ export async function executeNextBoundedTaskStep(
     workerId?: string;
     authorizedByUser?: boolean;
     googleAccessToken?: string;
+    geminiClient?: any;
     leaseDurationMs?: number;
     customBaseDir?: string;
   } = {}
@@ -886,7 +1067,11 @@ export async function executeNextBoundedTaskStep(
     const runStepWithBudget = async (): Promise<void> => {
       if (nextStep.toolName === 'web_search') {
         try {
-          const searchRes = await autonomousSearch(String(nextStep.toolArgs?.query || task.objective), 4);
+          const searchRes = await autonomousSearch(
+            String(nextStep.toolArgs?.query || task.objective),
+            4,
+            options.geminiClient || null
+          );
           stepSuccess = Boolean(searchRes.success);
           const searchItems = Array.isArray(searchRes.results) ? searchRes.results : [];
           stepResultSummary = `Retrieved ${searchItems.length} public web results (${searchItems.map((r) => r.title).slice(0, 2).join('; ')})`;
@@ -899,6 +1084,92 @@ export async function executeNextBoundedTaskStep(
           stepSuccess = false;
           stepError = err?.message || 'Web search failed';
           stepRecoverable = true;
+        }
+      } else if (nextStep.toolName === 'larua_synthesize_task') {
+        try {
+          const priorCompleted = task.steps.filter(
+            (s) => s.status === 'completed' && s.id !== nextStep.id
+          );
+          let synthesis = buildDeterministicTaskSynthesis(task, priorCompleted);
+
+          if ((process.env.NODE_ENV !== 'test' || Boolean(options.geminiClient)) && priorCompleted.length > 0) {
+            try {
+              const stepBriefs = priorCompleted
+                .map((s) => {
+                  const out = summarizeStepOutputForSynthesis(s.output);
+                  return `- Step ${s.index} (${s.toolName} — ${s.title}): ${out || 'completed'}`;
+                })
+                .join('\n');
+              const turn = await executeSwappableReasoningTurn({
+                prompt: [
+                  `Synthesize a concise, factual final deliverable (2-5 sentences) for this completed background task:`,
+                  `Objective: ${task.objective}`,
+                  '',
+                  'Gathered step results:',
+                  stepBriefs,
+                  '',
+                  'Cite only concrete findings from the step results above.'
+                ].join('\n'),
+                geminiClient: options.geminiClient ?? null,
+                customBaseDir: options.customBaseDir,
+                allowFallback: true
+              });
+              const isRealModel =
+                turn.engineId !== 'deterministic-manifest-engine' &&
+                !String(turn.modelUsed || '').includes('offline-manifest-fallback') &&
+                !turn.responseText.trim().startsWith('[Fallback Notice');
+              if (isRealModel && turn.responseText.trim()) {
+                synthesis = sanitizeCredentialText(turn.responseText.trim()).slice(0, 1200);
+              }
+            } catch {
+              // keep deterministic evidence synthesis
+            }
+          }
+
+          const noteKey = `task_outcome_${task.id}`;
+          upsertSemanticKnowledgeNote(
+            {
+              key: noteKey,
+              title: `Task deliverable: ${task.objective.slice(0, 80)}`,
+              summary: synthesis.slice(0, 400),
+              bodyMarkdown: `# ${task.objective}\n\n${synthesis}`,
+              domain: 'background_task',
+              confidence: 0.9,
+              provenance: `bounded_task:${task.id}`,
+              tags: ['bounded-task', 'deliverable'],
+              actor: leaseOwner
+            },
+            options.customBaseDir
+          );
+
+          recordUnifiedMemory({
+            type: 'PROJECT_DECISION',
+            key: noteKey,
+            content: synthesis,
+            confidence: 0.9,
+            provenance: {
+              source: 'Bounded Task Synthesis',
+              sourceType: 'tool',
+              context: `Synthesized outcome for task ${task.id}`
+            },
+            tags: ['bounded_task', 'synthesis'],
+            pinned: false,
+            customBaseDir: options.customBaseDir
+          });
+
+          task.finalSummary = synthesis;
+          nextStep.notes = synthesis.slice(0, 300);
+          nextStep.output = {
+            summary: synthesis,
+            synthesizedSteps: priorCompleted.length,
+            memoryKey: noteKey
+          };
+          stepSuccess = true;
+          stepResultSummary = synthesis.slice(0, 200);
+        } catch (synthErr: any) {
+          stepSuccess = false;
+          stepError = synthErr?.message || 'Task synthesis failed';
+          stepRecoverable = false;
         }
       } else {
         const effectiveArgs: Record<string, any> = { ...(nextStep.toolArgs || {}) };
@@ -1032,7 +1303,9 @@ export async function executeNextBoundedTaskStep(
       );
       if (!nextRunnable) {
         task.status = 'completed';
-        task.stopReason = 'All planned steps completed cleanly';
+        task.stopReason = task.finalSummary
+          ? `Completed cleanly — ${task.finalSummary.slice(0, 240)}`
+          : 'All planned steps completed cleanly';
       } else if (task.stepsExecuted >= task.maxSteps) {
         task.status = 'completed';
         task.stopReason = `Stopped cleanly at step budget (${task.stepsExecuted}/${task.maxSteps})`;
@@ -1166,7 +1439,7 @@ export async function executeNextBoundedTaskStep(
 
 export async function runBoundedTaskUntilBoundary(
   taskId: string,
-  options: { authorizedByUser?: boolean; googleAccessToken?: string; customBaseDir?: string } = {}
+  options: { authorizedByUser?: boolean; googleAccessToken?: string; geminiClient?: any; customBaseDir?: string } = {}
 ): Promise<{
   task: BoundedTask;
   receipts: ActionReceipt[];
@@ -1179,6 +1452,7 @@ export async function runBoundedTaskUntilBoundary(
     const res = await executeNextBoundedTaskStep(taskId, {
       authorizedByUser: options.authorizedByUser,
       googleAccessToken: options.googleAccessToken,
+      geminiClient: options.geminiClient,
       customBaseDir: options.customBaseDir
     });
     if (res.receipt) receipts.push(res.receipt);

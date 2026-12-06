@@ -94,8 +94,10 @@ interface StoredOpsDrafts {
 
 function readStoredOpsDrafts(): StoredOpsDrafts {
   try {
-    if (typeof window === 'undefined' || !window.sessionStorage) return {};
-    const raw = window.sessionStorage.getItem(OPS_DRAFT_STORAGE_KEY);
+    if (typeof window === 'undefined') return {};
+    const raw =
+      window.localStorage?.getItem(OPS_DRAFT_STORAGE_KEY) ??
+      window.sessionStorage?.getItem(OPS_DRAFT_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? (parsed as StoredOpsDrafts) : {};
@@ -293,10 +295,10 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   const [busyPlanId, setBusyPlanId] = useState<string | null>(null);
   const [logisticsError, setLogisticsError] = useState<string | null>(null);
 
-  // Persist non-secret drafts in browser sessionStorage so reloads or tab switches never lose inputs
+  // Persist non-secret drafts in browser localStorage so reloads, restarts, or tab switches never lose inputs
   useEffect(() => {
     try {
-      if (typeof window === 'undefined' || !window.sessionStorage) return;
+      if (typeof window === 'undefined') return;
       const payload: StoredOpsDrafts = {
         subTab,
         taskObjective,
@@ -320,7 +322,9 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
         planLocation,
         planParticipants
       };
-      window.sessionStorage.setItem(OPS_DRAFT_STORAGE_KEY, JSON.stringify(payload));
+      const serialized = JSON.stringify(payload);
+      window.localStorage?.setItem(OPS_DRAFT_STORAGE_KEY, serialized);
+      window.sessionStorage?.setItem(OPS_DRAFT_STORAGE_KEY, serialized);
     } catch {}
   }, [
     subTab,
@@ -514,6 +518,18 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     loadCommsOverview();
     loadRuntimeAndPolicy();
   }, [loadTasks, loadLogistics, loadReminders, loadReceipts, loadCommsOverview, loadRuntimeAndPolicy]);
+
+  useEffect(() => {
+    const onRuntimeUpdate = () => {
+      void loadTasks();
+      void loadReminders();
+      void loadReceipts();
+      void loadLogistics();
+      void loadRuntimeAndPolicy();
+    };
+    window.addEventListener('larua-runtime-update', onRuntimeUpdate);
+    return () => window.removeEventListener('larua-runtime-update', onRuntimeUpdate);
+  }, [loadTasks, loadReminders, loadReceipts, loadLogistics, loadRuntimeAndPolicy]);
 
   useEffect(() => {
     if (subTab === 'comms' && (isGmailConnected || commsStatus?.gasRelay?.configured)) {
@@ -1494,7 +1510,13 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                           <span>Steps: {task.stepsExecuted}/{task.maxSteps}</span>
                           <span>Receipts: {task.receiptIds.length}</span>
                         </div>
-                        {task.stopReason && (
+                        {task.finalSummary && (
+                          <div className="mt-1.5 p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-200 leading-relaxed">
+                            <span className="font-semibold text-emerald-300">Deliverable: </span>
+                            {task.finalSummary}
+                          </div>
+                        )}
+                        {task.stopReason && !task.finalSummary && (
                           <div className="text-[11px] text-amber-300/90 pt-0.5">{task.stopReason}</div>
                         )}
                       </div>
