@@ -4,7 +4,6 @@ import { sanitizeMemoryContent } from './larua_memory_engine.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { isGeminiQuotaExhausted, isQuotaError, recordGeminiQuotaError } from './gemini_quota_guard.js';
 import { callOpenAiCompatibleEngine, hasValidOpenAiCompatibleProvider } from './swappable_engine.js';
-import { gatedFetch } from './nightwatch/integration.js';
 
 export interface SecondOpinionRequest {
   question: string;
@@ -31,10 +30,9 @@ export function buildRedactedSecondOpinionPayload(question: string, contextExcer
 }
 
 /**
- * Requests a bounded, non-authoritative second opinion (using OpenAI API if configured
- * via server environment variable OPENAI_API_KEY, local OpenAI-compatible server, or an
- * independent adversarial critic model tier via Gemini) and applies Larua's independent
- * epistemic assessment.
+ * Requests a bounded, non-authoritative second opinion (using a free local
+ * OpenAI-compatible server via LOCAL_LLM_BASE_URL, or an independent adversarial
+ * critic model tier via Gemini) and applies Larua's independent epistemic assessment.
  */
 export async function requestScopedSecondOpinion(
   req: SecondOpinionRequest
@@ -49,56 +47,8 @@ export async function requestScopedSecondOpinion(
   let providerLabel = 'Offline Epistemic Self-Check (External Providers Unavailable)';
   let externalResponse = '';
 
-  const openAiKey = process.env.OPENAI_API_KEY;
-  if (openAiKey && openAiKey.trim().length > 10) {
-    try {
-      const messages = [
-        {
-          role: 'system',
-          content:
-            'You are providing a bounded second-opinion technical review. Be concise, list key claims, assumptions, risks, and unresolved questions. Do not claim authority over files or actions.'
-        },
-        {
-          role: 'user',
-          content: redactedContext
-            ? `Question: ${redactedQuestion}\n\nSelected Context Excerpt:\n${redactedContext}`
-            : redactedQuestion
-        }
-      ];
-
-      const res = await gatedFetch(
-        'https://api.openai.com/v1/chat/completions',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${openAiKey.trim()}`
-          },
-          body: JSON.stringify({
-            model: 'gpt-4o-mini',
-            messages,
-            temperature: 0.3,
-            max_tokens: 800
-          })
-        },
-        { purpose: 'external_llm', timeoutMs: 15000 }
-      );
-
-      if (res.ok) {
-        const json: any = await res.json();
-        const text = json?.choices?.[0]?.message?.content?.trim() || '';
-        if (text) {
-          externalResponse = text;
-          providerLabel = 'OpenAI (gpt-4o-mini)';
-        }
-      }
-    } catch {
-      // Fall through cleanly to local OpenAI-compatible or Gemini critic
-    }
-  }
-
-  // Try local OpenAI-compatible provider if configured and OpenAI did not respond
-  if (!externalResponse && hasValidOpenAiCompatibleProvider()) {
+  // Try local OpenAI-compatible provider if configured
+  if (hasValidOpenAiCompatibleProvider()) {
     try {
       const localRes = await callOpenAiCompatibleEngine(
         redactedContext
@@ -115,7 +65,7 @@ export async function requestScopedSecondOpinion(
     }
   }
 
-  // Fallback to independent Gemini critic pass if OpenAI/Local did not respond
+  // Fallback to independent Gemini critic pass if Local did not respond
   if (!externalResponse && req.geminiClient && !isGeminiQuotaExhausted()) {
     try {
       const prompt = `Provide an independent, adversarial second-opinion critique on the following question and context. Highlight hidden assumptions, counter-arguments, and uncertainty.\n\nQuestion: ${redactedQuestion}${

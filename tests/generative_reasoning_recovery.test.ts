@@ -607,7 +607,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
           {
             category: 'auth_failure',
             httpStatus: 401,
-            provider: 'OpenAI API',
+            provider: 'Local LLM Endpoint',
             summary: 'HTTP 401 Unauthorized',
             retryable: false
           }

@@ -57,7 +57,7 @@ describe('Phase 1 & 4: Provider Config, Secret Masking & Quota Fallback Guard', 
     assert.equal(parseValidHttpUrl(''), null);
   });
 
-  it('2. listReasoningEngines masks invalid non-URL LOCAL_LLM_BASE_URL and preserves OPENAI_API_KEY availability', () => {
+  it('2. listReasoningEngines masks invalid non-URL LOCAL_LLM_BASE_URL and ignores OPENAI_API_KEY', () => {
     const dummyNonUrl = 'synthetic-non-url-value-998877';
     process.env.LOCAL_LLM_BASE_URL = dummyNonUrl;
     process.env.OPENAI_API_KEY = 'sk-test-synthetic-openai-key-123456';
@@ -65,14 +65,14 @@ describe('Phase 1 & 4: Provider Config, Secret Masking & Quota Fallback Guard', 
     const engines = listReasoningEngines();
     const localEngine = engines.find((e) => e.id === 'local-openai-compatible');
     assert.ok(localEngine);
-    assert.equal(localEngine.available, true);
-    assert.equal(hasValidOpenAiCompatibleProvider(), true);
+    assert.equal(localEngine.available, false);
+    assert.equal(hasValidOpenAiCompatibleProvider(), false);
     assert.equal(localEngine.endpointHint?.includes(dummyNonUrl), false);
     assert.equal(localEngine.availabilityReason.includes(dummyNonUrl), false);
-    assert.ok(localEngine.availabilityReason.includes('OPENAI_API_KEY'));
+    assert.equal(localEngine.availabilityReason.includes('OPENAI_API_KEY'), false);
   });
 
-  it('3. callOpenAiCompatibleEngine skips invalid LOCAL_LLM_BASE_URL and falls back to OpenAI endpoint', async () => {
+  it('3. callOpenAiCompatibleEngine skips invalid LOCAL_LLM_BASE_URL and returns null without calling paid OpenAI cloud', async () => {
     process.env.LOCAL_LLM_BASE_URL = 'synthetic-non-url-token';
     process.env.OPENAI_API_KEY = 'sk-test-synthetic-openai-key-123456';
 
@@ -82,16 +82,15 @@ describe('Phase 1 & 4: Provider Config, Secret Masking & Quota Fallback Guard', 
       requestedUrls.push(urlStr);
       return new Response(
         JSON.stringify({
-          choices: [{ message: { content: 'Fallback response verified.' } }]
+          choices: [{ message: { content: 'Should not call OpenAI.' } }]
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }) as typeof fetch;
 
     const result = await callOpenAiCompatibleEngine('Hello', 'System instruction');
-    assert.ok(result);
-    assert.equal(result.text, 'Fallback response verified.');
-    assert.deepEqual(requestedUrls, ['https://api.openai.com/v1/chat/completions']);
+    assert.equal(result, null);
+    assert.deepEqual(requestedUrls, []);
   });
 
   it('4. Quota cooldown engages clean fallback through swappable_engine without stalling', async () => {

@@ -393,7 +393,7 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
     const prevModel = process.env.LOCAL_LLM_MODEL;
     const prevBase = process.env.LOCAL_LLM_BASE_URL;
     const prevOpenAi = process.env.OPENAI_API_KEY;
-    const fakeToken = 'AQ.Ab8RN6TestTokenValueShouldNeverLeakInEngines123456';
+    const fakeToken = 'AQ.FakeTestTokenValueShouldNeverLeakInEngines123456';
 
     let sentModel = '';
     const server = http.createServer((req, res) => {

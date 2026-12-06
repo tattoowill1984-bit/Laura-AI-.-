@@ -24,7 +24,6 @@ import {
   verifyTwilioSignature
 } from '../communications_engine.js';
 import { completePairing, generatePairingSession } from '../android_companion_bridge.js';
-import { completePairing, generatePairingSession } from '../android_companion_bridge.js';
 import {
   createReminder,
   deleteReminder,

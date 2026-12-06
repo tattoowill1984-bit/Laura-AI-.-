@@ -11,7 +11,12 @@ import {
   AssistantNotice,
   AssistantCommitment,
   AssistantBriefingSnapshot,
-  OutboundApprovalProposal
+  OutboundApprovalProposal,
+  CapabilityProviderDescriptor,
+  CapabilityPreferences,
+  GeminiSpeechVoice,
+  ProviderCapability,
+  CapabilityProviderId
 } from './types';
 import { ChatMessage } from './components/ChatMessage';
 import { ChatInput } from './components/ChatInput';
@@ -43,7 +48,10 @@ import {
   KeyRound,
   Sparkles,
   AlertTriangle,
-  Mail
+  Mail,
+  Volume2,
+  VolumeX,
+  Sliders
 } from 'lucide-react';
 import { UnifiedMemoryVaultView } from './components/UnifiedMemoryVaultView';
 import { PortableContinuityView } from './components/PortableContinuityView';
@@ -246,6 +254,30 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
+  const [autoSpeakReplies, setAutoSpeakReplies] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('larua_auto_speak_replies') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [selectedVoice, setSelectedVoice] = useState<GeminiSpeechVoice>(() => {
+    try {
+      const saved = localStorage.getItem('larua_selected_voice');
+      if (saved === 'Kore' || saved === 'Zephyr' || saved === 'Puck' || saved === 'Charon' || saved === 'Fenrir') {
+        return saved;
+      }
+    } catch {}
+    return 'Kore';
+  });
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [speechLoadingMessageId, setSpeechLoadingMessageId] = useState<string | null>(null);
+  const [speechError, setSpeechError] = useState<{ messageId: string; error: string } | null>(null);
+  const [showVoiceProviderModal, setShowVoiceProviderModal] = useState(false);
+  const [capabilityProviders, setCapabilityProviders] = useState<CapabilityProviderDescriptor[]>([]);
+  const [capabilityPrefs, setCapabilityPrefs] = useState<CapabilityPreferences | null>(null);
+  const [providerSaveNote, setProviderSaveNote] = useState<string | null>(null);
+
   const menuRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const hasHydratedFromServerRef = useRef(false);
@@ -253,6 +285,170 @@ export default function App() {
   const lastTriagedGoogleTokenRef = useRef<string | null>(null);
   const lastSyncedGoogleTokenRef = useRef<string | null>(null);
   const dragDepthRef = useRef(0);
+  const activeSpeechAudioRef = useRef<HTMLAudioElement | null>(null);
+  const speechUrlCacheRef = useRef<Map<string, string>>(new Map());
+  const autoSpeakRef = useRef(autoSpeakReplies);
+  const selectedVoiceRef = useRef(selectedVoice);
+
+  useEffect(() => {
+    autoSpeakRef.current = autoSpeakReplies;
+    try {
+      localStorage.setItem('larua_auto_speak_replies', autoSpeakReplies ? 'true' : 'false');
+    } catch {}
+  }, [autoSpeakReplies]);
+
+  useEffect(() => {
+    selectedVoiceRef.current = selectedVoice;
+    try {
+      localStorage.setItem('larua_selected_voice', selectedVoice);
+    } catch {}
+  }, [selectedVoice]);
+
+  const stopActiveSpeech = useCallback(() => {
+    if (activeSpeechAudioRef.current) {
+      try {
+        activeSpeechAudioRef.current.pause();
+        activeSpeechAudioRef.current.currentTime = 0;
+      } catch {}
+      activeSpeechAudioRef.current = null;
+    }
+    setSpeakingMessageId(null);
+  }, []);
+
+  useEffect(() => {
+    const cache = speechUrlCacheRef.current;
+    return () => {
+      stopActiveSpeech();
+      cache.forEach((url) => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {}
+      });
+      cache.clear();
+    };
+  }, [stopActiveSpeech]);
+
+  const refreshCapabilityProviders = useCallback(async () => {
+    try {
+      const res = await fetch('/api/providers/capabilities', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        if (Array.isArray(data.providers)) setCapabilityProviders(data.providers);
+        if (data.preferences) {
+          setCapabilityPrefs(data.preferences);
+          if (data.preferences.ttsVoice) {
+            setSelectedVoice(data.preferences.ttsVoice);
+          }
+        }
+      }
+    } catch {}
+  }, []);
+
+  const handleUpdateCapabilityPref = useCallback(
+    async (updates: {
+      providers?: Partial<Record<ProviderCapability, CapabilityProviderId>>;
+      ttsVoice?: GeminiSpeechVoice;
+      ttsModel?: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
+    }) => {
+      setProviderSaveNote(null);
+      try {
+        const res = await fetch('/api/providers/capabilities', {
+          method: 'POST',
+          credentials: 'include',
+          headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify(updates)
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.success) {
+          if (Array.isArray(data.providers)) setCapabilityProviders(data.providers);
+          if (data.preferences) setCapabilityPrefs(data.preferences);
+          if (updates.ttsVoice) setSelectedVoice(updates.ttsVoice);
+          setProviderSaveNote('Preferences updated.');
+        } else {
+          setProviderSaveNote(data?.error || 'Could not update preferences.');
+        }
+      } catch {
+        setProviderSaveNote('Network error updating provider preferences.');
+      }
+    },
+    []
+  );
+
+  const handleSpeakMessage = useCallback(
+    async (messageId: string, text: string) => {
+      const clean = (text || '').trim();
+      if (!clean) return;
+
+      if (speakingMessageId === messageId) {
+        stopActiveSpeech();
+        return;
+      }
+
+      stopActiveSpeech();
+      setSpeechError(null);
+      const voice = selectedVoiceRef.current;
+      const cacheKey = `${messageId}:${voice}`;
+
+      try {
+        let objectUrl = speechUrlCacheRef.current.get(cacheKey);
+        if (!objectUrl) {
+          setSpeechLoadingMessageId(messageId);
+          const res = await fetch('/api/audio/speak', {
+            method: 'POST',
+            credentials: 'include',
+            headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ text: clean, voice })
+          });
+          const data = await res.json().catch(() => null);
+          if (!res.ok || !data?.success || !data?.audioBase64) {
+            setSpeechError({
+              messageId,
+              error: data?.error || `Speech synthesis failed (HTTP ${res.status})`
+            });
+            return;
+          }
+          const binStr = atob(data.audioBase64);
+          const bytes = new Uint8Array(binStr.length);
+          for (let i = 0; i < binStr.length; i++) {
+            bytes[i] = binStr.charCodeAt(i);
+          }
+          const blob = new Blob([bytes], { type: data.mimeType || 'audio/wav' });
+          objectUrl = URL.createObjectURL(blob);
+          speechUrlCacheRef.current.set(cacheKey, objectUrl);
+        }
+
+        const audio = new Audio(objectUrl);
+        activeSpeechAudioRef.current = audio;
+        setSpeakingMessageId(messageId);
+        audio.onended = () => {
+          if (activeSpeechAudioRef.current === audio) {
+            activeSpeechAudioRef.current = null;
+          }
+          setSpeakingMessageId((curr) => (curr === messageId ? null : curr));
+        };
+        audio.onerror = () => {
+          if (activeSpeechAudioRef.current === audio) {
+            activeSpeechAudioRef.current = null;
+          }
+          setSpeakingMessageId((curr) => (curr === messageId ? null : curr));
+          setSpeechError({ messageId, error: 'Audio playback blocked or failed by browser.' });
+        };
+        await audio.play();
+      } catch (err: any) {
+        setSpeakingMessageId(null);
+        setSpeechError({
+          messageId,
+          error: err?.message || 'Unable to play neural speech.'
+        });
+      } finally {
+        setSpeechLoadingMessageId((curr) => (curr === messageId ? null : curr));
+      }
+    },
+    [speakingMessageId, stopActiveSpeech]
+  );
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) || sessions[0],
@@ -1548,6 +1744,8 @@ export default function App() {
               : msg
           )
         );
+      } else if (autoSpeakRef.current) {
+        void handleSpeakMessage(botMessageId, fullBotResponse);
       }
 
       refreshReminders();
@@ -1613,6 +1811,25 @@ export default function App() {
               <span>{authStatus.needsFirstRunClaim ? 'Set Owner Passcode' : 'Unlock Owner'}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => {
+              if (autoSpeakReplies) {
+                stopActiveSpeech();
+              }
+              setAutoSpeakReplies((v) => !v);
+            }}
+            className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60 ${
+              autoSpeakReplies
+                ? 'bg-indigo-500/18 border-indigo-400/35 text-indigo-200'
+                : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-300'
+            }`}
+            title={autoSpeakReplies ? `Auto-speak active (${selectedVoice}) — click to mute` : 'Enable automatic spoken replies'}
+            aria-label={autoSpeakReplies ? 'Disable auto-speak replies' : 'Enable auto-speak replies'}
+          >
+            {autoSpeakReplies ? <Volume2 className="w-4 h-4 text-indigo-300" /> : <VolumeX className="w-4 h-4" />}
+          </button>
 
           <button
             type="button"
@@ -1691,6 +1908,19 @@ export default function App() {
                 >
                   <ClipboardCheck className="w-3.5 h-3.5 text-slate-400" />
                   <span>Channels &amp; Tasks</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMenu(false);
+                    setProviderSaveNote(null);
+                    setShowVoiceProviderModal(true);
+                    void refreshCapabilityProviders();
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Sliders className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Voice &amp; AI Providers</span>
                 </button>
                 <div className="my-1 border-t border-white/8" />
                 {authStatus.authenticated ? (
@@ -2095,6 +2325,10 @@ export default function App() {
                     onApproveOutboundSend={handleApproveOutboundSend}
                     onSaveOutboundDraft={handleSaveOutboundDraft}
                     onCancelOutboundSend={handleCancelOutboundSend}
+                    onSpeakMessage={handleSpeakMessage}
+                    speakingMessageId={speakingMessageId}
+                    speechLoadingMessageId={speechLoadingMessageId}
+                    speechError={speechError}
                   />
                 ))}
                 <div ref={messagesEndRef} className="h-2" />
@@ -2357,6 +2591,150 @@ export default function App() {
               </div>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Voice & Interchangeable AI Capability Providers Modal (No API Keys Exposed) */}
+      {showVoiceProviderModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="max-w-lg w-full rounded-2xl bg-[#16181F] border border-white/10 p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto text-xs">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Sliders className="w-4 h-4 text-indigo-300" />
+                <h3 className="text-sm font-semibold text-white">Voice &amp; Capability Providers</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowVoiceProviderModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+                aria-label="Close voice settings"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-black/25 border border-white/8 p-3.5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-slate-100 font-medium">Auto-Speak Replies</p>
+                  <p className="text-[11px] text-slate-400">
+                    Automatically read new assistant replies aloud with neural speech.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (autoSpeakReplies) stopActiveSpeech();
+                    setAutoSpeakReplies((v) => !v);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg font-medium cursor-pointer border ${
+                    autoSpeakReplies
+                      ? 'bg-indigo-600 border-indigo-400 text-white'
+                      : 'bg-white/6 border-white/10 text-slate-300'
+                  }`}
+                >
+                  {autoSpeakReplies ? 'On' : 'Off'}
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/8">
+                <div>
+                  <p className="text-slate-100 font-medium">Neural Voice</p>
+                  <p className="text-[11px] text-slate-400">Default voice for spoken responses.</p>
+                </div>
+                <select
+                  value={selectedVoice}
+                  onChange={(e) => {
+                    const next = e.target.value as GeminiSpeechVoice;
+                    setSelectedVoice(next);
+                    void handleUpdateCapabilityPref({ ttsVoice: next });
+                  }}
+                  aria-label="Select neural voice"
+                  className="bg-[#0E0F13] border border-white/15 rounded-lg px-2.5 py-1.5 text-slate-100"
+                >
+                  <option value="Kore">Kore (Warm / Clear)</option>
+                  <option value="Zephyr">Zephyr (Bright / Crisp)</option>
+                  <option value="Puck">Puck (Conversational)</option>
+                  <option value="Charon">Charon (Deep / Grounded)</option>
+                  <option value="Fenrir">Fenrir (Resonant)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-black/25 border border-white/8 p-3.5 space-y-2.5">
+              <div>
+                <p className="text-slate-100 font-medium">Interchangeable Capability Routing</p>
+                <p className="text-[11px] text-slate-400">
+                  Switch active providers per capability when configured via server Secrets.
+                </p>
+              </div>
+
+              {(['vision', 'stt', 'tts', 'image_generation'] as ProviderCapability[]).map((cap) => {
+                const capLabel =
+                  cap === 'vision'
+                    ? 'Vision & Snapshots'
+                    : cap === 'stt'
+                    ? 'Listening (Speech-to-Text)'
+                    : cap === 'tts'
+                    ? 'Speaking (Neural TTS)'
+                    : 'Image Generation';
+                const currentPid = capabilityPrefs?.providers?.[cap] || 'gemini';
+                const candidates = capabilityProviders.filter((p) => p.capabilities.includes(cap));
+                return (
+                  <div key={cap} className="flex items-center justify-between gap-3 py-1.5 border-t border-white/6">
+                    <span className="text-slate-200">{capLabel}</span>
+                    <select
+                      value={currentPid}
+                      onChange={(e) =>
+                        void handleUpdateCapabilityPref({
+                          providers: { [cap]: e.target.value as CapabilityProviderId }
+                        })
+                      }
+                      aria-label={`Select provider for ${capLabel}`}
+                      className="bg-[#0E0F13] border border-white/15 rounded-lg px-2.5 py-1 text-slate-100 max-w-[200px]"
+                    >
+                      {candidates.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.id.toUpperCase()} {p.configured ? '(Ready)' : '(Needs server env)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              })}
+
+              <div className="pt-2 border-t border-white/8 space-y-1.5">
+                {capabilityProviders.map((p) => (
+                  <div key={p.id} className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-300">{p.displayName}</span>
+                    <span
+                      className={
+                        p.configured
+                          ? 'text-emerald-300 font-mono'
+                          : 'text-slate-500 font-mono'
+                      }
+                    >
+                      {p.configured ? 'Configured' : `Set ${p.envVarsRequired.join(', ')}`}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {providerSaveNote && (
+              <p className="text-[11px] text-indigo-300">{providerSaveNote}</p>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowVoiceProviderModal(false)}
+                className="px-4 py-2 rounded-xl bg-white/8 hover:bg-white/15 text-white text-xs font-medium cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

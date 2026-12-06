@@ -428,9 +428,9 @@ describe('Ransomware Defense Engine — Unit & Behavioral Tests', () => {
 
   describe('9. Forensic Logging & Secret Redaction', () => {
     it('redacts sensitive API keys and tokens in defense audit logs', () => {
-      const fakeGeminiKey = 'AQ.Ab8RN6KeXHnnu3kU48dFt5AOy9hepFBQkrWMEcm5lG8LmImKvg';
-      const fakeApiKey = 'AIzaSyD-1234567890abcdef1234567890abcdef';
-      const fakeBearer = 'Bearer ya29.a0AfH6SMC...';
+      const fakeGeminiKey = 'AQ.FakeTestDummyKeyValueDoNotUse000000000000000000';
+      const fakeApiKey = 'AIzaSyFakeDummyKeyValue1234567890abcdef123456';
+      const fakeBearer = 'Bearer ya29.FakeDummyBearerTokenForRedactionTest';
 
       logDefenseAudit({
         event: 'TEST_SECRET_REDACTION',

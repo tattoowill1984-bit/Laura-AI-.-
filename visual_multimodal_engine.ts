@@ -2,6 +2,12 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { validateUrlSafety, safeFetchWithRedirects } from './autonomous_web_engine';
 import { isolateUntrusted } from './nightwatch/isolation';
+import {
+  analyzeImageBufferWithProvider,
+  normalizeBase64Payload,
+  SAFE_VISION_RASTER_MIMES,
+  type CapabilityProviderId
+} from './capability_providers';
 
 async function generateMultimodalWithFallback(
   ai: GoogleGenAI,
@@ -44,6 +50,8 @@ export interface ImageAnalysisResult {
   };
   confidenceScore: number;
   latencyMs: number;
+  providerUsed?: string;
+  modelUsed?: string;
 }
 
 export interface VideoTimelineFrame {
@@ -88,6 +96,79 @@ export interface PageMediaAnalysisResult {
 
 const MAX_IMAGE_FETCH_BYTES = 1024 * 1024 * 8; // 8MB max for images
 const MAX_VIDEO_FETCH_BYTES = 1024 * 1024 * 15; // 15MB max for video snippets
+
+export interface AnalyzeImageBufferInput {
+  buffer?: Buffer;
+  base64Data?: string;
+  mimeType: string;
+  fileName?: string;
+  customPrompt?: string;
+  providerOverride?: CapabilityProviderId;
+  customBaseDir?: string;
+  aiClient?: GoogleGenAI | null;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Analyzes an uploaded image file or camera snapshot buffer via the configured vision provider.
+ */
+export async function analyzeImageBuffer(
+  input: AnalyzeImageBufferInput
+): Promise<ImageAnalysisResult> {
+  const startTime = Date.now();
+  const cleanBase64 = input.base64Data
+    ? normalizeBase64Payload(input.base64Data)
+    : input.buffer
+    ? input.buffer.toString('base64')
+    : '';
+  if (!cleanBase64) {
+    throw new Error('Image buffer or base64Data is required for visual analysis.');
+  }
+
+  const sizeBytes = input.buffer ? input.buffer.length : Buffer.from(cleanBase64, 'base64').length;
+  if (sizeBytes > 10 * 1024 * 1024) {
+    throw new Error(`Image payload (${sizeBytes} bytes) exceeds 10 MB limit.`);
+  }
+
+  const rawMime = (input.mimeType || 'image/jpeg').split(';')[0].trim().toLowerCase();
+  const normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  const isSvg = normalizedMime === 'image/svg+xml' || normalizedMime.includes('svg');
+  if (!isSvg && !SAFE_VISION_RASTER_MIMES.has(normalizedMime)) {
+    throw new Error(`Unsupported image MIME type "${normalizedMime}".`);
+  }
+
+  const fileLabel = input.fileName || 'snapshot';
+  const result = await analyzeImageBufferWithProvider({
+    base64Data: cleanBase64,
+    mimeType: normalizedMime,
+    sourceLabel: fileLabel,
+    customPrompt: input.customPrompt,
+    providerOverride: input.providerOverride,
+    customBaseDir: input.customBaseDir,
+    geminiClient: input.aiClient,
+    fetchImpl: input.fetchImpl
+  });
+
+  const parsed = result.parsed || {};
+  return {
+    imageUrl: `upload://${fileLabel}`,
+    mimeType: normalizedMime,
+    sizeBytes,
+    summary: parsed.summary || 'Visual perception completed.',
+    ocrText: Array.isArray(parsed.ocrText) ? parsed.ocrText : [],
+    detectedObjects: Array.isArray(parsed.detectedObjects) ? parsed.detectedObjects : [],
+    diagramAnalysis: parsed.diagramAnalysis,
+    aestheticAndTechnical: parsed.aestheticAndTechnical || {
+      visualType: 'unknown',
+      dominantColors: [],
+      compositionNotes: 'Analysis completed.'
+    },
+    confidenceScore: typeof parsed.confidenceScore === 'number' ? parsed.confidenceScore : 0.9,
+    latencyMs: Date.now() - startTime,
+    providerUsed: result.provider,
+    modelUsed: result.modelUsed
+  };
+}
 
 /**
  * Safely fetches media from an internet URL with SSRF protection and byte bounds.

@@ -352,58 +352,7 @@ export async function discoverAvailableModels(options: {
     });
   }
 
-  // B. OpenAI Cloud discovery (if server OPENAI_API_KEY exists)
-  const openAiKey = (process.env.OPENAI_API_KEY || '').trim();
-  if (openAiKey.length > 5) {
-    const res = await fetchJsonSafe(
-      'https://api.openai.com/v1/models',
-      { Authorization: `Bearer ${openAiKey}` },
-      2500
-    );
-    if (res.ok && Array.isArray(res.data?.data)) {
-      const chatModels = res.data.data
-        .map((m: any) => String(m?.id || '').trim())
-        .filter((id: string) => /^(gpt-4o|gpt-4\.1|o3|o4)/.test(id))
-        .slice(0, 5);
-      for (const modelName of chatModels) {
-        pushCandidate({
-          candidateId: `openai:${modelName}`,
-          engineId: 'local-openai-compatible',
-          providerName: 'OpenAI API',
-          modelName,
-          endpointDisplay: 'https://api.openai.com/v1',
-          discoverySource: 'live_api_list',
-          discoveredAt: now,
-          costTier: 'paid_cloud',
-          credentialsPresent: true,
-          credentialRequirement: 'Server OPENAI_API_KEY configured',
-          capabilities: {
-            text: true,
-            streaming: true,
-            tools: true,
-            multimodal: /gpt-4o|gpt-4\.1/.test(modelName)
-          }
-        });
-      }
-    } else {
-      notes.push(`OpenAI API discovery failed: ${res.error || 'unknown error'}`);
-      pushCandidate({
-        candidateId: 'openai:gpt-4o-mini',
-        engineId: 'local-openai-compatible',
-        providerName: 'OpenAI API',
-        modelName: 'gpt-4o-mini',
-        endpointDisplay: 'https://api.openai.com/v1',
-        discoverySource: 'server_env_catalog',
-        discoveredAt: now,
-        costTier: 'paid_cloud',
-        credentialsPresent: true,
-        credentialRequirement: 'Server OPENAI_API_KEY configured (endpoint check failed)',
-        capabilities: { text: true, streaming: true, tools: true, multimodal: true }
-      });
-    }
-  }
-
-  // C. Local / OpenAI-Compatible endpoint scan (server LOCAL_LLM_BASE_URL + safe loopback probes)
+  // B. Local / OpenAI-Compatible endpoint scan (server LOCAL_LLM_BASE_URL + safe loopback probes)
   const probeUrls: string[] = [];
   const envLocal = getSafeEnvLocalBaseUrl();
   if (envLocal) probeUrls.push(envLocal);
@@ -510,26 +459,20 @@ function resolveCandidateFromState(
 
   if (candidateIdOrEngineId === 'local-openai-compatible') {
     const endpoint = getSafeEnvLocalBaseUrl();
-    const hasOpenAiKey = Boolean((process.env.OPENAI_API_KEY || '').trim().length > 5);
-    const modelName = resolveSafeModelName(
-      process.env.LOCAL_LLM_MODEL,
-      hasOpenAiKey && !endpoint ? 'gpt-4o-mini' : 'llama3.2'
-    );
+    const modelName = resolveSafeModelName(process.env.LOCAL_LLM_MODEL, 'llama3.2');
     return {
-      candidateId: endpoint ? `local:${endpoint}::${modelName}` : `openai:${modelName}`,
+      candidateId: endpoint ? `local:${endpoint}::${modelName}` : `local:${modelName}`,
       engineId: 'local-openai-compatible',
-      providerName: endpoint ? 'Local OpenAI-Compatible' : 'OpenAI API',
+      providerName: 'Local OpenAI-Compatible',
       modelName,
-      endpointDisplay: endpoint || (hasOpenAiKey ? 'https://api.openai.com/v1' : undefined),
+      endpointDisplay: endpoint || undefined,
       discoverySource: 'server_env_catalog',
       discoveredAt: new Date().toISOString(),
-      costTier: endpoint ? 'zero_cost_local' : 'paid_cloud',
-      credentialsPresent: Boolean(endpoint) || hasOpenAiKey,
+      costTier: 'zero_cost_local',
+      credentialsPresent: Boolean(endpoint),
       credentialRequirement: endpoint
         ? `Server LOCAL_LLM_BASE_URL configured (${endpoint})`
-        : hasOpenAiKey
-        ? 'Server OPENAI_API_KEY configured'
-        : 'Requires running local OpenAI endpoint (LOCAL_LLM_BASE_URL) or server OPENAI_API_KEY',
+        : 'Requires running local OpenAI-compatible endpoint (LOCAL_LLM_BASE_URL)',
       capabilities: { text: true, streaming: true, tools: true, multimodal: false }
     };
   }
@@ -584,15 +527,11 @@ export function evaluateModelCandidate(
       warnings.push('Paid API key tier required for this Gemini model.');
     }
   } else if (candidate.engineId === 'local-openai-compatible') {
-    const hasLocalUrl = Boolean(candidate.endpointDisplay && candidate.endpointDisplay !== 'https://api.openai.com/v1');
-    const hasOpenAiKey = Boolean((process.env.OPENAI_API_KEY || '').trim().length > 5);
-    credentialsSatisfied = hasLocalUrl || hasOpenAiKey;
+    const hasLocalUrl = Boolean(candidate.endpointDisplay);
+    credentialsSatisfied = hasLocalUrl;
     if (!credentialsSatisfied) {
       available = false;
-      requirements.push('Start a local OpenAI-compatible daemon (e.g. Ollama/LM Studio) or configure OPENAI_API_KEY on server.');
-    }
-    if (candidate.costTier === 'paid_cloud') {
-      warnings.push('Uses paid OpenAI API credits when invoked.');
+      requirements.push('Start a local OpenAI-compatible daemon (e.g. Ollama/LM Studio) or configure LOCAL_LLM_BASE_URL on server.');
     }
   } else {
     credentialsSatisfied = true;
@@ -730,19 +669,13 @@ export async function verifyModelCandidate(
         }
         endpoint = parsedOverride.toString().replace(/\/+$/, '');
       }
-      const openAiKey = (process.env.OPENAI_API_KEY || '').trim();
       const localKey = (process.env.LOCAL_LLM_API_KEY || '').trim();
-
-      if (!endpoint && openAiKey.length > 5) {
-        endpoint = 'https://api.openai.com/v1';
-      }
       if (!endpoint) {
-        throw new Error('No local OpenAI-compatible endpoint or OPENAI_API_KEY configured.');
+        throw new Error('No local OpenAI-compatible endpoint (LOCAL_LLM_BASE_URL) configured.');
       }
 
-      const authToken = endpoint === 'https://api.openai.com/v1' ? openAiKey : localKey;
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      if (localKey) headers.Authorization = `Bearer ${localKey}`;
 
       // 1 & 2: Connection + Reasoning probe
       const chatRes = await gatedFetch(
@@ -1156,31 +1089,25 @@ export async function runConnectionHealthCheck(options: {
       }
     } else if (engineId === 'local-openai-compatible') {
       const endpoint = state.activeLocalEndpoint || getSafeEnvLocalBaseUrl();
-      const openAiKey = (process.env.OPENAI_API_KEY || '').trim();
       const localKey = (process.env.LOCAL_LLM_API_KEY || '').trim();
       const modelName =
         state.activeEngineId === 'local-openai-compatible'
-          ? resolveSafeModelName(state.activeModelName, openAiKey && !endpoint ? 'gpt-4o-mini' : 'llama3.2')
-          : resolveSafeModelName(
-              process.env.LOCAL_LLM_MODEL,
-              openAiKey && !endpoint ? 'gpt-4o-mini' : 'llama3.2'
-            );
+          ? resolveSafeModelName(state.activeModelName, 'llama3.2')
+          : resolveSafeModelName(process.env.LOCAL_LLM_MODEL, 'llama3.2');
 
-      if (!endpoint && openAiKey.length <= 5) {
+      if (!endpoint) {
         updateEngineHealth(
           engineId,
           modelName,
           'unconfigured',
-          'No LOCAL_LLM_BASE_URL or OPENAI_API_KEY configured'
+          'No LOCAL_LLM_BASE_URL configured'
         );
         continue;
       }
 
-      const targetBase = endpoint || 'https://api.openai.com/v1';
+      const targetBase = endpoint;
       const headers: Record<string, string> = {};
-      if (targetBase === 'https://api.openai.com/v1' && openAiKey) {
-        headers.Authorization = `Bearer ${openAiKey}`;
-      } else if (localKey) {
+      if (localKey) {
         headers.Authorization = `Bearer ${localKey}`;
       }
 
@@ -1193,12 +1120,12 @@ export async function runConnectionHealthCheck(options: {
           `Endpoint reachable (${targetBase})`,
           Date.now() - t0
         );
-      } else if (probe.status === 401 || (targetBase === 'https://api.openai.com/v1' && probe.status === 401)) {
+      } else if (probe.status === 401) {
         updateEngineHealth(
           engineId,
           modelName,
           'unconfigured',
-          `OpenAI API key invalid or unauthenticated (HTTP 401)`,
+          `Local endpoint authentication failed (HTTP 401)`,
           Date.now() - t0
         );
       } else {

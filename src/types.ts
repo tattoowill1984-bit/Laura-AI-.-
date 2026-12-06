@@ -11,6 +11,14 @@ export type {
   PageMediaAnalysisResult
 } from '../visual_multimodal_engine';
 
+export type {
+  ProviderCapability,
+  CapabilityProviderId,
+  GeminiSpeechVoice,
+  CapabilityProviderDescriptor,
+  CapabilityPreferences
+} from '../capability_providers';
+
 export interface ToolExecutionRecord {
   id: string;
   toolName: string;
@@ -115,7 +123,10 @@ export interface ActionReceipt {
     | 'pairing_generate'
     | 'pairing_complete'
     | 'device_revoke'
-    | 'judgment_eval';
+    | 'judgment_eval'
+    | 'vision_analyze'
+    | 'audio_transcribe'
+    | 'speech_synthesize';
   actor: string;
   capabilityUsed: string;
   riskLevel: 'low' | 'medium' | 'high';

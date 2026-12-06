@@ -95,9 +95,7 @@ function getLocalEndpointApiKey(): string {
 }
 
 export function hasValidOpenAiCompatibleProvider(): boolean {
-  const hasValidLocal = Boolean(parseValidHttpUrl(process.env.LOCAL_LLM_BASE_URL || ''));
-  const hasOpenAiKey = Boolean(process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim().length > 5);
-  return hasValidLocal || hasOpenAiKey;
+  return Boolean(parseValidHttpUrl(process.env.LOCAL_LLM_BASE_URL || ''));
 }
 
 export function isCredentialLikeModelValue(val: string): boolean {
@@ -128,10 +126,9 @@ export function listReasoningEngines(options: { customLocalUrl?: string } = {}):
   const hasValidLocalUrl = Boolean(safeLocalUrl);
   const hasInvalidLocalConfig = Boolean(rawLocalUrl && !hasValidLocalUrl);
   const hasLocalKey = Boolean(getLocalEndpointApiKey());
-  const hasOpenAiKey = Boolean(process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim().length > 5);
   const rawLocalModel = (process.env.LOCAL_LLM_MODEL || '').trim();
   const hasMaskedModelEnv = isCredentialLikeModelValue(rawLocalModel);
-  const localModel = resolveSafeModelName(rawLocalModel, hasOpenAiKey && !hasValidLocalUrl ? 'gpt-4o-mini' : 'llama3.2');
+  const localModel = resolveSafeModelName(rawLocalModel, 'llama3.2');
 
   const isStaleCooldownStatus =
     !geminiQuotaExhausted && lastGeminiStatus && !lastGeminiStatus.ok && lastGeminiStatus.category === 'quota_exhausted';
@@ -170,7 +167,7 @@ export function listReasoningEngines(options: { customLocalUrl?: string } = {}):
       label: `Local / OpenAI-Compatible (${localModel})`,
       providerType: 'openai_compatible_local',
       modelName: localModel,
-      available: hasValidLocalUrl || hasOpenAiKey,
+      available: hasValidLocalUrl,
       endpointHint:
         safeLocalUrl ||
         (hasInvalidLocalConfig
@@ -180,13 +177,9 @@ export function listReasoningEngines(options: { customLocalUrl?: string } = {}):
           : 'Set LOCAL_LLM_BASE_URL in server env (e.g. http://127.0.0.1:11434/v1)'),
       availabilityReason: hasValidLocalUrl
         ? `Server LOCAL_LLM_BASE_URL configured (${safeLocalUrl})${hasLocalKey ? ' · LOCAL_LLM_API_KEY authenticated (server-only)' : ''}`
-        : hasInvalidLocalConfig && hasOpenAiKey
-        ? 'Server LOCAL_LLM_BASE_URL invalid (masked); falling back to server OPENAI_API_KEY'
         : hasInvalidLocalConfig
         ? 'Server LOCAL_LLM_BASE_URL is invalid (masked; must be http(s):// URL)'
-        : hasOpenAiKey
-        ? 'Server OPENAI_API_KEY configured (server-only)'
-        : 'Set LOCAL_LLM_BASE_URL (+ optional LOCAL_LLM_API_KEY) or OPENAI_API_KEY on server'
+        : 'Set LOCAL_LLM_BASE_URL (+ optional LOCAL_LLM_API_KEY) on server'
     },
     {
       id: 'deterministic-manifest-engine',
@@ -967,6 +960,22 @@ export interface OpenAiToolDefinition {
   };
 }
 
+export interface OpenAiAttachmentInput {
+  name?: string;
+  mimeType: string;
+  data: string;
+  size?: number;
+}
+
+const SAFE_OPENAI_RASTER_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'image/bmp'
+]);
+
 export async function callOpenAiCompatibleEngine(
   prompt: string,
   systemInstruction: string,
@@ -975,6 +984,7 @@ export async function callOpenAiCompatibleEngine(
     localModelOverride?: string;
     localApiKeyOverride?: string;
     history?: Array<{ role: string; content: string }>;
+    attachments?: OpenAiAttachmentInput[];
     tools?: OpenAiToolDefinition[];
     executeTool?: (call: {
       id?: string;
@@ -986,7 +996,6 @@ export async function callOpenAiCompatibleEngine(
 ): Promise<{ modelUsed: string; text: string; toolsUsed?: string[] } | null> {
   const overrideRaw = (options.localEndpointOverride || '').trim();
   const envLocalRaw = (process.env.LOCAL_LLM_BASE_URL || '').trim();
-  const openAiKey = (process.env.OPENAI_API_KEY || '').trim();
 
   const validOverrideUrl = overrideRaw ? parseValidHttpUrl(overrideRaw) : null;
   if (overrideRaw && !validOverrideUrl) {
@@ -1009,7 +1018,31 @@ export async function callOpenAiCompatibleEngine(
       }
     }
   }
-  baseMessages.push({ role: 'user', content: prompt });
+
+  const rasterImageParts: Array<{ type: 'image_url'; image_url: { url: string } }> = [];
+  if (Array.isArray(options.attachments)) {
+    for (const att of options.attachments.slice(0, 6)) {
+      if (!att || !att.data || !att.mimeType) continue;
+      const cleanMime = String(att.mimeType).split(';')[0].trim().toLowerCase();
+      if (!SAFE_OPENAI_RASTER_MIMES.has(cleanMime)) continue;
+      const normalizedMime = cleanMime === 'image/jpg' ? 'image/jpeg' : cleanMime;
+      const cleanBase64 = att.data.includes('base64,') ? att.data.split('base64,')[1] : att.data;
+      if (!cleanBase64 || cleanBase64.length > 14 * 1024 * 1024) continue;
+      rasterImageParts.push({
+        type: 'image_url',
+        image_url: { url: `data:${normalizedMime};base64,${cleanBase64.trim()}` }
+      });
+    }
+  }
+
+  if (rasterImageParts.length > 0) {
+    baseMessages.push({
+      role: 'user',
+      content: [{ type: 'text', text: prompt }, ...rasterImageParts]
+    });
+  } else {
+    baseMessages.push({ role: 'user', content: prompt });
+  }
 
   const invokeChatCompletions = async (
     baseUrl: string,
@@ -1151,28 +1184,14 @@ export async function callOpenAiCompatibleEngine(
     );
   }
 
-  // 2. Validly configured LOCAL_LLM_BASE_URL (with optional fallback to OPENAI_API_KEY if unreachable)
+  // 2. Validly configured LOCAL_LLM_BASE_URL
   if (validEnvLocalUrl) {
     const localModel = resolveSafeModelName(options.localModelOverride || process.env.LOCAL_LLM_MODEL, 'llama3.2');
-    try {
-      return await invokeChatCompletions(
-        validEnvLocalUrl.toString().replace(/\/+$/, ''),
-        localModel,
-        localApiKey || undefined
-      );
-    } catch (localErr) {
-      if (openAiKey.length > 5) {
-        const openAiModel = resolveSafeModelName(options.localModelOverride || process.env.OPENAI_MODEL, 'gpt-4o-mini');
-        return await invokeChatCompletions('https://api.openai.com/v1', openAiModel, openAiKey);
-      }
-      throw localErr;
-    }
-  }
-
-  // 3. Official OpenAI secondary provider when LOCAL_LLM_BASE_URL is absent or invalid
-  if (openAiKey.length > 5) {
-    const openAiModel = resolveSafeModelName(options.localModelOverride || process.env.OPENAI_MODEL, 'gpt-4o-mini');
-    return invokeChatCompletions('https://api.openai.com/v1', openAiModel, openAiKey);
+    return await invokeChatCompletions(
+      validEnvLocalUrl.toString().replace(/\/+$/, ''),
+      localModel,
+      localApiKey || undefined
+    );
   }
 
   return null;
@@ -1331,7 +1350,7 @@ export async function executeSwappableReasoningTurn(
         diagnosticFailures.push({
           category: 'unconfigured',
           provider: 'Local / OpenAI-Compatible',
-          summary: 'No LOCAL_LLM_BASE_URL or OPENAI_API_KEY configured.',
+          summary: 'No LOCAL_LLM_BASE_URL configured.',
           retryable: false
         });
       } catch (localErr) {

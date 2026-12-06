@@ -17,7 +17,11 @@ import {
   MessageSquare,
   Send,
   AlertTriangle,
-  X
+  X,
+  Volume2,
+  Square,
+  Loader2,
+  Maximize2
 } from 'lucide-react';
 
 interface ChatMessageProps {
@@ -26,6 +30,10 @@ interface ChatMessageProps {
   onApproveOutboundSend?: (messageId: string, proposal: OutboundApprovalProposal) => Promise<void> | void;
   onSaveOutboundDraft?: (messageId: string, proposal: OutboundApprovalProposal) => Promise<void> | void;
   onCancelOutboundSend?: (messageId: string, proposalId: string) => void;
+  onSpeakMessage?: (messageId: string, text: string) => Promise<void> | void;
+  speakingMessageId?: string | null;
+  speechLoadingMessageId?: string | null;
+  speechError?: { messageId: string; error: string } | null;
 }
 
 const SAFE_RASTER_IMAGE_MIMES = new Set([
@@ -128,14 +136,22 @@ export function ChatMessage({
   onPinToMemory,
   onApproveOutboundSend,
   onSaveOutboundDraft,
-  onCancelOutboundSend
+  onCancelOutboundSend,
+  onSpeakMessage,
+  speakingMessageId,
+  speechLoadingMessageId,
+  speechError
 }: ChatMessageProps) {
   const isUser = message.role === 'user';
   const [copied, setCopied] = useState(false);
   const [isPinning, setIsPinning] = useState(false);
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string } | null>(null);
 
   const isPinned = Boolean(message.pinnedMemoryId);
+  const isSpeaking = speakingMessageId === message.id;
+  const isSpeechLoading = speechLoadingMessageId === message.id;
+  const activeSpeechError = speechError?.messageId === message.id ? speechError.error : null;
 
   const handleCopy = () => {
     navigator.clipboard.writeText(message.content);
@@ -156,20 +172,60 @@ export function ChatMessage({
   if (isUser) {
     return (
       <div className="flex w-full mb-5 justify-end">
+        {lightboxImage && (
+          <div
+            className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
+            onClick={() => setLightboxImage(null)}
+          >
+            <div
+              className="max-w-3xl w-full rounded-2xl bg-[#16181F] border border-white/15 p-3 space-y-2 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between px-1">
+                <span className="text-xs font-medium text-slate-200 truncate">{lightboxImage.name}</span>
+                <button
+                  type="button"
+                  onClick={() => setLightboxImage(null)}
+                  className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                  aria-label="Close image preview"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="max-h-[75vh] overflow-auto flex items-center justify-center rounded-xl bg-black">
+                <img src={lightboxImage.src} alt={lightboxImage.name} className="max-w-full max-h-[72vh] object-contain" />
+              </div>
+            </div>
+          </div>
+        )}
         <div className="max-w-[85%] sm:max-w-[75%] rounded-2xl rounded-br-sm px-4 py-3 bg-[#232631] text-slate-100 text-[15px] leading-relaxed">
           {message.content && <p className="whitespace-pre-wrap">{message.content}</p>}
           {message.attachments && message.attachments.length > 0 && (
             <div className="flex flex-wrap gap-2 mt-2">
               {message.attachments.map((att, i) => {
                 const mime = att?.mimeType || '';
-                return isSafeRasterMime(mime) && att.data ? (
-                  <img
-                    key={i}
-                    src={`data:${mime.split(';')[0].trim().toLowerCase()};base64,${att.data}`}
-                    className="max-w-[200px] max-h-[200px] object-cover rounded-lg border border-white/15"
-                    alt={att.name || 'Attached image'}
-                  />
-                ) : (
+                if (isSafeRasterMime(mime) && att.data) {
+                  const dataSrc = `data:${mime.split(';')[0].trim().toLowerCase()};base64,${att.data}`;
+                  return (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => setLightboxImage({ src: dataSrc, name: att.name || 'Attached image' })}
+                      className="relative group/img rounded-lg overflow-hidden border border-white/15 cursor-pointer"
+                      title="Expand image"
+                    >
+                      <img
+                        src={dataSrc}
+                        className="max-w-[200px] max-h-[200px] object-cover"
+                        alt={att.name || 'Attached image'}
+                      />
+                      <span className="absolute top-1.5 right-1.5 p-1 rounded bg-black/60 text-white opacity-0 group-hover/img:opacity-100 transition-opacity">
+                        <Maximize2 className="w-3 h-3" />
+                      </span>
+                    </button>
+                  );
+                }
+                return (
                   <div
                     key={i}
                     className="flex items-center gap-2 px-3 py-1.5 bg-black/30 border border-white/15 rounded-lg text-xs text-slate-200"
@@ -208,7 +264,49 @@ export function ChatMessage({
           <span className="text-xs font-semibold text-slate-300">Larua</span>
 
           {message.content && (
-            <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+            <div
+              className={cn(
+                'flex items-center gap-1 transition-opacity',
+                isSpeaking || isSpeechLoading
+                  ? 'opacity-100'
+                  : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+              )}
+            >
+              {!message.isError && onSpeakMessage && (
+                <button
+                  type="button"
+                  onClick={() => onSpeakMessage(message.id, message.content)}
+                  disabled={isSpeechLoading}
+                  className={cn(
+                    'flex items-center gap-1 px-2 py-1 rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap',
+                    isSpeaking
+                      ? 'text-indigo-200 bg-indigo-500/20 border border-indigo-400/35'
+                      : isSpeechLoading
+                      ? 'text-indigo-300 bg-indigo-500/10'
+                      : 'text-slate-400 hover:text-white hover:bg-white/8'
+                  )}
+                  title={isSpeaking ? 'Stop speaking' : isSpeechLoading ? 'Generating neural voice...' : 'Read aloud'}
+                  aria-label={isSpeaking ? 'Stop speaking' : 'Read reply aloud'}
+                >
+                  {isSpeechLoading ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Voice...</span>
+                    </>
+                  ) : isSpeaking ? (
+                    <>
+                      <Square className="w-3 h-3 fill-current" />
+                      <span>Stop</span>
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>Listen</span>
+                    </>
+                  )}
+                </button>
+              )}
+
               {!message.isError && onPinToMemory && (
                 <button
                   type="button"
@@ -250,6 +348,11 @@ export function ChatMessage({
         </div>
 
         <div className="space-y-3">
+          {activeSpeechError && (
+            <div className="text-[11px] text-amber-200 bg-amber-950/35 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
+              Voice unavailable: {activeSpeechError}
+            </div>
+          )}
           {message.reminderCreated && (
             <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200">
               <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />

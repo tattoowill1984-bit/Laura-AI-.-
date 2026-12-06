@@ -396,7 +396,7 @@ export const APPROVED_COMMAND_REGISTRY: Record<string, ApprovedCommandConfig> = 
     binary: 'node',
     args: [
       '-e',
-      'console.log(JSON.stringify({ nodeEnv: process.env.NODE_ENV || null, hasGeminiKey: Boolean((process.env.GEMINI_API_KEY || "").trim()), hasOpenAiKey: Boolean((process.env.OPENAI_API_KEY || "").trim()), hasLocalLlmUrl: Boolean((process.env.LOCAL_LLM_BASE_URL || "").trim()), hasOwnerPasscode: Boolean((process.env.LARUA_OWNER_PASSCODE || "").trim()) }))'
+      'console.log(JSON.stringify({ nodeEnv: process.env.NODE_ENV || null, hasGeminiKey: Boolean((process.env.GEMINI_API_KEY || "").trim()), hasLocalLlmUrl: Boolean((process.env.LOCAL_LLM_BASE_URL || "").trim()), hasOwnerPasscode: Boolean((process.env.LARUA_OWNER_PASSCODE || "").trim()) }))'
     ],
     timeoutMs: 5000,
     description: 'Check boolean presence of runtime capabilities without revealing secret values'
