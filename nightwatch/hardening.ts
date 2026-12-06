@@ -173,8 +173,8 @@ function isPrivateOrMetadataHost(hostname: string): boolean {
 }
 
 function matchesHostRule(hostname: string, rule: string): boolean {
-  const cleanHost = hostname.toLowerCase();
-  const cleanRule = rule.trim().toLowerCase();
+  const cleanHost = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const cleanRule = rule.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!cleanRule) return false;
   if (cleanRule.startsWith('*.')) {
     const suffix = cleanRule.slice(1); // '.example.com'
@@ -217,7 +217,7 @@ export function evaluateEgress(
     };
   }
 
-  const hostname = parsed.hostname.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
 
   // Always block private networks, link-local cloud metadata, and local daemon domains
   if (isPrivateOrMetadataHost(hostname)) {

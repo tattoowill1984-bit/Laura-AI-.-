@@ -4186,7 +4186,9 @@ export async function dispatchCompanionChatTool(
           };
         }
 
-        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const customBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
         const created = createReminder({ title, dueAt, timezone, sourceText, customBaseDir });
         let commitmentResult: { commitment: any; created: boolean } | undefined;
         try {
@@ -4255,7 +4257,9 @@ export async function dispatchCompanionChatTool(
           executeNextBoundedTaskStep,
           runBoundedTaskUntilBoundary
         } = await import('./bounded_tasks.js');
-        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const customBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
         let task = createBoundedTask({ objective, maxSteps, customBaseDir });
         let initialStep: any = undefined;
         let boundaryReceipts: any[] | undefined = undefined;
@@ -4318,7 +4322,9 @@ export async function dispatchCompanionChatTool(
           return { success: false, error: 'INVALID_ARGUMENTS: "taskId" is required' };
         }
         const { executeNextBoundedTaskStep, runBoundedTaskUntilBoundary } = await import('./bounded_tasks.js');
-        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const customBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
         const stepByStep = Boolean(args.stepByStep);
         const approveStepId = typeof args.approveStepId === 'string' ? args.approveStepId : undefined;
         const result = stepByStep
@@ -4578,7 +4584,9 @@ export async function dispatchCompanionChatTool(
         const action = typeof args.action === 'string' ? args.action.trim() : '';
         const comms = await import('./communications_engine.js');
         const token = options?.googleAccessToken || '';
-        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const customBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
         const idempotencyKey = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : undefined;
 
         if (action === 'history') {
@@ -4653,7 +4661,9 @@ export async function dispatchCompanionChatTool(
       case 'larua_sms_manage': {
         const action = typeof args.action === 'string' ? args.action.trim() : '';
         const comms = await import('./communications_engine.js');
-        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const customBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
         const idempotencyKey = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : undefined;
 
         if (action === 'status') {
@@ -4772,7 +4782,9 @@ export async function dispatchCompanionChatTool(
             : '';
         const comms = await import('./communications_engine.js');
         const { getTelegramBotStatus, pollTelegramUpdates } = await import('./telegram_bridge.js');
-        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const customBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
         const idempotencyKey = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : undefined;
 
         if (action === 'status') {

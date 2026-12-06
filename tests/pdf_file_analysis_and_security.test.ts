@@ -243,6 +243,24 @@ describe('Security Remediations: RBAC, Mass Assignment & SSRF Hardening', () => 
     try {
       const egressV6 = evaluateEgress('http://[::1]/', { purpose: 'general', customBaseDir: tmpDir });
       assert.equal(egressV6.allowed, false);
+      const egressV6LoopExtra = evaluateEgress('https://[::1]/', {
+        purpose: 'comms',
+        customBaseDir: tmpDir,
+        extraAllowedHosts: ['::1', '[::1]']
+      });
+      assert.equal(egressV6LoopExtra.allowed, false);
+      const egressV6LinkExtra = evaluateEgress('https://[fe80::1]/', {
+        purpose: 'comms',
+        customBaseDir: tmpDir,
+        extraAllowedHosts: ['fe80::1', '[fe80::1]']
+      });
+      assert.equal(egressV6LinkExtra.allowed, false);
+      const egressPublicTelegramV6 = evaluateEgress('https://[2001:67c:4e8:f004::9]/', {
+        purpose: 'comms',
+        customBaseDir: tmpDir,
+        extraAllowedHosts: ['2001:67c:4e8:f004::9']
+      });
+      assert.equal(egressPublicTelegramV6.allowed, true);
       const egressCgnat = evaluateEgress('http://100.64.0.1/', { purpose: 'general', customBaseDir: tmpDir });
       assert.equal(egressCgnat.allowed, false);
     } finally {

@@ -83,6 +83,8 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const CHAT_INPUT_DRAFT_KEY = 'larua_chat_input_draft_v1';
+
 export function ChatInput({
   onSend,
   isLoading,
@@ -91,9 +93,29 @@ export function ChatInput({
   droppedBatch,
   onDroppedBatchHandled
 }: ChatInputProps) {
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState(() => {
+    try {
+      return typeof window !== 'undefined' && window.sessionStorage
+        ? window.sessionStorage.getItem(CHAT_INPUT_DRAFT_KEY) || ''
+        : '';
+    } catch {
+      return '';
+    }
+  });
   const [attachments, setAttachments] = useState<AttachmentFile[]>([]);
   const [fileError, setFileError] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        if (input) {
+          window.sessionStorage.setItem(CHAT_INPUT_DRAFT_KEY, input);
+        } else {
+          window.sessionStorage.removeItem(CHAT_INPUT_DRAFT_KEY);
+        }
+      }
+    } catch {}
+  }, [input]);
 
   const [showCameraModal, setShowCameraModal] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -272,6 +294,11 @@ export function ChatInput({
         }
       });
       setInput('');
+      try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.removeItem(CHAT_INPUT_DRAFT_KEY);
+        }
+      } catch {}
       setAttachments([]);
       setFileError(null);
     }

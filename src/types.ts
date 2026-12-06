@@ -2186,6 +2186,7 @@ export interface CommunicationProviderStatus {
     allowedChatIdsCount: number;
     allowlistConfigured: boolean;
     allowlistEnforced: boolean;
+    awaitingOwnerPair?: boolean;
     inboundReady: boolean;
     preferTelegram: boolean;
     pollingActive: boolean;

@@ -207,7 +207,9 @@ export default function App() {
   const [showMenu, setShowMenu] = useState(false);
   const [showMemoryVault, setShowMemoryVault] = useState(false);
   const [drawerPanel, setDrawerPanel] = useState<'continuity' | 'operations' | null>(null);
-  const [operationsInitialTab, setOperationsInitialTab] = useState<'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime'>('tasks');
+  const [hasOpenedOperations, setHasOpenedOperations] = useState(false);
+  const [operationsInitialTab, setOperationsInitialTab] = useState<'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime'>('comms');
+  const [operationsOpenNonce, setOperationsOpenNonce] = useState(0);
   const [isRunningHeartbeat, setIsRunningHeartbeat] = useState(false);
   const [googleUserEmail, setGoogleUserEmail] = useState<string | null>(null);
   const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
@@ -249,6 +251,7 @@ export default function App() {
   const hasHydratedFromServerRef = useRef(false);
   const hasRunInitialCatchupRef = useRef(false);
   const lastTriagedGoogleTokenRef = useRef<string | null>(null);
+  const lastSyncedGoogleTokenRef = useRef<string | null>(null);
   const dragDepthRef = useRef(0);
 
   const activeSession = useMemo(
@@ -754,6 +757,60 @@ export default function App() {
     void handleRunCoordinate('daily_briefing');
   }, [authResolved, authStatus.authenticated, handleRunCoordinate]);
 
+  // Auto-sync hydrated browser Google OAuth token to server session once after reload/restart
+  useEffect(() => {
+    if (!authResolved || !authStatus.authenticated) return;
+    if (!googleAccessToken || gmailServerConnected) return;
+    if (lastSyncedGoogleTokenRef.current === googleAccessToken) return;
+    lastSyncedGoogleTokenRef.current = googleAccessToken;
+    fetch('/api/auth/google-token', {
+      method: 'POST',
+      credentials: 'include',
+      headers: getLaruaAuthHeaders({
+        'Content-Type': 'application/json',
+        'x-google-access-token': googleAccessToken
+      }),
+      body: JSON.stringify({
+        googleAccessToken,
+        email: googleUserEmail || undefined
+      })
+    })
+      .then((res) => (res.ok ? res.json().catch(() => null) : null))
+      .then((data) => {
+        if (data?.sessionConnected) {
+          setGmailServerConnected(true);
+        }
+      })
+      .catch(() => {});
+  }, [authResolved, authStatus.authenticated, googleAccessToken, googleUserEmail, gmailServerConnected]);
+
+  // Auto-sync hydrated browser Google OAuth token to server session once after reload/restart
+  useEffect(() => {
+    if (!authResolved || !authStatus.authenticated) return;
+    if (!googleAccessToken || gmailServerConnected) return;
+    if (lastSyncedGoogleTokenRef.current === googleAccessToken) return;
+    lastSyncedGoogleTokenRef.current = googleAccessToken;
+    fetch('/api/auth/google-token', {
+      method: 'POST',
+      credentials: 'include',
+      headers: getLaruaAuthHeaders({
+        'Content-Type': 'application/json',
+        'x-google-access-token': googleAccessToken
+      }),
+      body: JSON.stringify({
+        googleAccessToken,
+        email: googleUserEmail || undefined
+      })
+    })
+      .then((res) => (res.ok ? res.json().catch(() => null) : null))
+      .then((data) => {
+        if (data?.sessionConnected) {
+          setGmailServerConnected(true);
+        }
+      })
+      .catch(() => {});
+  }, [authResolved, authStatus.authenticated, googleAccessToken, googleUserEmail, gmailServerConnected]);
+
   // Auto-triage live Gmail inbox as soon as Google OAuth connects in the session
   useEffect(() => {
     if (!authResolved || !authStatus.authenticated) return;
@@ -1176,6 +1233,7 @@ export default function App() {
     try {
       let res = await fetch(endpoint, {
         method: 'POST',
+        credentials: 'include',
         headers: buildHeaders(),
         body: JSON.stringify(payload)
       });
@@ -1184,6 +1242,7 @@ export default function App() {
         if (await tryAutoReconnectSession()) {
           res = await fetch(endpoint, {
             method: 'POST',
+            credentials: 'include',
             headers: buildHeaders(),
             body: JSON.stringify(payload)
           });
@@ -1227,6 +1286,7 @@ export default function App() {
     try {
       const res = await fetch('/api/comms/email/draft', {
         method: 'POST',
+        credentials: 'include',
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
         body: JSON.stringify({
           to: recipient,
@@ -1316,6 +1376,7 @@ export default function App() {
     try {
       const response = await fetchWithRetry('/api/chat', {
         method: 'POST',
+        credentials: 'include',
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
         body: JSON.stringify({
           prompt: content,
@@ -1622,6 +1683,8 @@ export default function App() {
                   onClick={() => {
                     setShowMenu(false);
                     setOperationsInitialTab('comms');
+                    setOperationsOpenNonce((n) => n + 1);
+                    setHasOpenedOperations(true);
                     setDrawerPanel('operations');
                   }}
                   className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
@@ -2070,8 +2133,14 @@ export default function App() {
             onNoticeAction={handleNoticeAction}
             onConnectGmail={handleGoogleSignIn}
             onOpenOperationsDrawer={(tab) => {
-              setOperationsInitialTab(tab === 'continuity' ? 'tasks' : tab || 'comms');
-              setDrawerPanel(tab === 'continuity' ? 'continuity' : 'operations');
+              if (tab === 'continuity') {
+                setDrawerPanel('continuity');
+                return;
+              }
+              setOperationsInitialTab(tab || 'comms');
+              setOperationsOpenNonce((n) => n + 1);
+              setHasOpenedOperations(true);
+              setDrawerPanel('operations');
             }}
           />
         )}
@@ -2088,9 +2157,9 @@ export default function App() {
         </div>
       )}
 
-      {/* Optional On-Demand Continuity / Operations Modal (Only opened via More menu) */}
-      {drawerPanel && (
-        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+      {/* Optional On-Demand Continuity / Operations Modal (Kept mounted once opened so drafts & threads persist) */}
+      {(drawerPanel || hasOpenedOperations) && (
+        <div className={drawerPanel ? 'fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50' : 'hidden'}>
           <div className="bg-[#14151B] border border-white/10 rounded-2xl max-w-5xl w-full p-5 sm:p-6 shadow-2xl text-xs space-y-4 max-h-[90vh] flex flex-col">
             <div className="flex items-center justify-between border-b border-white/10 pb-3 flex-none">
               <div className="flex items-center gap-2">
@@ -2107,7 +2176,10 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDrawerPanel('operations')}
+                  onClick={() => {
+                    setHasOpenedOperations(true);
+                    setDrawerPanel('operations');
+                  }}
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap ${
                     drawerPanel === 'operations'
                       ? 'bg-indigo-600 text-white'
@@ -2128,21 +2200,23 @@ export default function App() {
             </div>
 
             <div className="overflow-y-auto flex-1 pr-1">
-              {drawerPanel === 'continuity' ? (
-                <PortableContinuityView />
-              ) : (
-                <BoundedOperationsView
-                  initialSubTab={operationsInitialTab}
-                  googleUserEmail={googleUserEmail}
-                  googleAccessToken={googleAccessToken}
-                  gmailServerConnected={gmailServerConnected}
-                  onGmailServerStatusChange={setGmailServerConnected}
-                  onGoogleSignIn={handleGoogleSignIn}
-                  onGoogleSignOut={handleGoogleSignOut}
-                  onRemindersChanged={(all) =>
-                    setDueReminders(all.filter((r) => r.status === 'triggered'))
-                  }
-                />
+              {drawerPanel === 'continuity' && <PortableContinuityView />}
+              {(drawerPanel === 'operations' || hasOpenedOperations) && (
+                <div className={drawerPanel === 'operations' ? 'block' : 'hidden'}>
+                  <BoundedOperationsView
+                    initialSubTab={operationsInitialTab}
+                    openRequestNonce={operationsOpenNonce}
+                    googleUserEmail={googleUserEmail}
+                    googleAccessToken={googleAccessToken}
+                    gmailServerConnected={gmailServerConnected}
+                    onGmailServerStatusChange={setGmailServerConnected}
+                    onGoogleSignIn={handleGoogleSignIn}
+                    onGoogleSignOut={handleGoogleSignOut}
+                    onRemindersChanged={(all) =>
+                      setDueReminders(all.filter((r) => r.status === 'triggered'))
+                    }
+                  />
+                </div>
               )}
             </div>
           </div>

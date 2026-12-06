@@ -293,11 +293,12 @@ export async function gatedFetch(
         if (net.isIP(hopHost) === 0) {
           const resolved = await dns.lookup(hopHost, { all: true });
           for (const rec of resolved) {
-            const resolvedUrl = `https://${rec.address.includes(':') ? `[${rec.address}]` : rec.address}/`;
+            const resolvedHost = rec.address.includes(':') ? `[${rec.address}]` : rec.address;
+            const resolvedUrl = `https://${resolvedHost}/`;
             const resolvedCheck = evaluateEgress(resolvedUrl, {
               purpose: options.purpose,
               customBaseDir: options.customBaseDir,
-              extraAllowedHosts: [rec.address]
+              extraAllowedHosts: [rec.address, resolvedHost]
             });
             if (!resolvedCheck.allowed) {
               throw new Error(`[Nightwatch Egress] DNS rebinding blocked for ${hopHost} -> ${rec.address}`);

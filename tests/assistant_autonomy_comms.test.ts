@@ -23,6 +23,8 @@ import {
   upsertContact,
   verifyTwilioSignature
 } from '../communications_engine.js';
+import { completePairing, generatePairingSession } from '../android_companion_bridge.js';
+import { completePairing, generatePairingSession } from '../android_companion_bridge.js';
 import {
   createReminder,
   deleteReminder,
@@ -752,6 +754,83 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
       assert.match(oaiRes!.text, /Health verified cleanly/);
     } finally {
       await new Promise<void>((resolve) => mockOaiServer.close(() => resolve()));
+    }
+  });
+
+  it('9. Tier 4 autoConfirmSafeOutbound sends safe owner-initiated messages directly while pausing on secrets or unresolved recipients', async () => {
+    const autoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'larua-auto-confirm-'));
+    try {
+      const pairing = generatePairingSession({ name: 'Test Pixel', phoneNumber: '+14155550111' }, autoDir);
+      const paired = completePairing({ pin: pairing.pin }, autoDir);
+      assert.equal(paired.success, true);
+
+      // 1. Strict background / preview mode (autoConfirmSafeOutbound: false) still pauses
+      const pausedProposals: any[] = [];
+      const pausedResp = await synthesizeSovereignIntelligenceResponse(
+        'text to +14155550199: Checking in cleanly',
+        {
+          authorizedByUser: true,
+          requireOutboundSendApproval: true,
+          autoConfirmSafeOutbound: false,
+          onOutboundApprovalRequired: (p) => pausedProposals.push(p),
+          diagnosticContext: { customBaseDir: autoDir }
+        }
+      );
+      assert.equal(pausedProposals.length, 1);
+      assert.match(pausedResp, /Approve & Send/);
+
+      // 2. Owner live-chat mode (autoConfirmSafeOutbound: true) with clean message dispatches directly
+      const autoProposals: any[] = [];
+      const executedTools: string[] = [];
+      const autoResp = await synthesizeSovereignIntelligenceResponse(
+        'text to +14155550199: Checking in cleanly',
+        {
+          authorizedByUser: true,
+          requireOutboundSendApproval: true,
+          autoConfirmSafeOutbound: true,
+          onOutboundApprovalRequired: (p) => autoProposals.push(p),
+          onToolExecuted: (ev) => executedTools.push(ev.toolName),
+          diagnosticContext: { customBaseDir: autoDir }
+        }
+      );
+      assert.equal(autoProposals.length, 0);
+      assert.ok(executedTools.includes('larua_sms_manage'));
+      assert.match(autoResp, /larua_sms_manage/);
+      assert.match(autoResp, /android_companion/);
+
+      // 3. Sensitive disclosure still pauses even when autoConfirmSafeOutbound is true
+      const secretProposals: any[] = [];
+      const secretResp = await synthesizeSovereignIntelligenceResponse(
+        'text to +14155550199: Here is sk-proj-1234567890abcdef1234567890abcdef',
+        {
+          authorizedByUser: true,
+          requireOutboundSendApproval: true,
+          autoConfirmSafeOutbound: true,
+          onOutboundApprovalRequired: (p) => secretProposals.push(p),
+          diagnosticContext: { customBaseDir: autoDir }
+        }
+      );
+      assert.equal(secretProposals.length, 1);
+      assert.ok(secretProposals[0].safety.sensitiveDisclosure);
+      assert.match(secretResp, /Approve & Send/);
+
+      // 4. Unresolved recipient still pauses even when autoConfirmSafeOutbound is true
+      const unresolvedProposals: any[] = [];
+      const unresolvedResp = await synthesizeSovereignIntelligenceResponse(
+        'text to NobodyInContacts: Checking in',
+        {
+          authorizedByUser: true,
+          requireOutboundSendApproval: true,
+          autoConfirmSafeOutbound: true,
+          onOutboundApprovalRequired: (p) => unresolvedProposals.push(p),
+          diagnosticContext: { customBaseDir: autoDir }
+        }
+      );
+      assert.equal(unresolvedProposals.length, 1);
+      assert.equal(unresolvedProposals[0].safety.recipientResolved, false);
+      assert.match(unresolvedResp, /Approve & Send/);
+    } finally {
+      fs.rmSync(autoDir, { recursive: true, force: true });
     }
   });
 });

@@ -61,6 +61,7 @@ export interface SovereignSynthesisContext {
   authorizedByUser?: boolean;
   googleAccessToken?: string;
   requireOutboundSendApproval?: boolean;
+  autoConfirmSafeOutbound?: boolean;
   onOutboundApprovalRequired?: (proposal: any) => void;
   onToolExecuted?: (event: {
     toolName: string;
@@ -753,6 +754,18 @@ export async function synthesizeSovereignIntelligenceResponse(
         recentConversationMessages: context?.history,
         customBaseDir: context?.diagnosticContext?.customBaseDir
       });
+      if (
+        context?.autoConfirmSafeOutbound &&
+        preview.safety.recipientResolved &&
+        !preview.safety.sensitiveDisclosure &&
+        preview.safety.warnings.length === 0
+      ) {
+        toolIntent.args = {
+          ...toolIntent.args,
+          to: preview.exactParams.resolvedRecipient || preview.exactParams.to,
+          confirmedExactParams: true
+        };
+      } else {
       const proposal = {
         id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
         channel,
@@ -808,12 +821,14 @@ export async function synthesizeSovereignIntelligenceResponse(
         } recent conversation turn(s)${warningsLine}`,
         `\nUse **Approve & Send** below to dispatch it (ActionReceipt \`${receipt.id}\`).`
       ].join('\n');
+      }
     }
 
     const result = await dispatchCompanionChatTool(toolIntent.toolName, toolIntent.args, {
       authorizedByUser: context?.authorizedByUser === true,
       source: 'tier4_deterministic_router',
-      googleAccessToken: context?.googleAccessToken
+      googleAccessToken: context?.googleAccessToken,
+      customBaseDir: context?.diagnosticContext?.customBaseDir
     });
 
     const receipt = recordActionReceipt({

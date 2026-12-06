@@ -236,6 +236,8 @@ import {
   dispatchReminderTelegramNotifications,
   processTelegramWebhookUpdate,
   registerTelegramWebhook,
+  deleteTelegramWebhook,
+  isAiStudioAuthProxyUrl,
   verifyTelegramWebhookRequestSecret,
   sendTelegramBotMessage,
   isTelegramChatIdAllowed,
@@ -623,27 +625,29 @@ if (process.env.NODE_ENV !== 'test') {
     getGoogleAccessToken: () => getActiveBackgroundGoogleToken()
   });
 
-  // Register HTTPS Telegram webhook automatically when APP_URL is public HTTPS, and keep polling active when not using webhook
+  // Register HTTPS Telegram webhook only when APP_URL is an unauthenticated public HTTPS endpoint; AI Studio preview URLs sit behind Google auth, so keep polling active instead.
   const tgStatusAtBoot = getTelegramBotStatus();
   const appUrlRaw = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-  if (tgStatusAtBoot.inboundReady && appUrlRaw.startsWith('https://')) {
-    void registerTelegramWebhook({
-      webhookUrl: `${appUrlRaw}/api/comms/telegram/webhook`
-    }).then((wh) => {
-      if (!wh.ok) {
-        startTelegramPollingLoop({
-          onMessage: (msg) => {
-            void handleInboundTelegramMessage(msg);
-          }
-        });
-      }
-    });
-  } else {
-    startTelegramPollingLoop({
-      onMessage: (msg) => {
-        void handleInboundTelegramMessage(msg);
-      }
-    });
+  if (tgStatusAtBoot.configured) {
+    if (appUrlRaw.startsWith('https://') && !isAiStudioAuthProxyUrl(appUrlRaw)) {
+      void registerTelegramWebhook({
+        webhookUrl: `${appUrlRaw}/api/comms/telegram/webhook`
+      }).then((wh) => {
+        if (!wh.ok) {
+          startTelegramPollingLoop({
+            onMessage: (msg) => {
+              void handleInboundTelegramMessage(msg);
+            }
+          });
+        }
+      });
+    } else {
+      startTelegramPollingLoop({
+        onMessage: (msg) => {
+          void handleInboundTelegramMessage(msg);
+        }
+      });
+    }
   }
 
   // Automatic model discovery, health check, LLM auto-connect, and situational observation on boot
@@ -1448,7 +1452,7 @@ async function startServer() {
 
   app.post('/api/auth/google-token', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
       const headerToken =
@@ -1464,14 +1468,20 @@ async function startServer() {
         return res.status(400).json({ success: false, error: 'googleAccessToken required' });
       }
       const email = typeof req.body?.email === 'string' ? req.body.email.trim() : undefined;
-      const sessionId = extractSessionIdFromRequest(req);
-      const validSession = sessionId ? validateSession(sessionId) : null;
+      let sessionId = extractSessionIdFromRequest(req);
+      let validSession = sessionId ? validateSession(sessionId) : null;
+      if ((!validSession || !sessionId) && isTrustedDevWorkspaceRequest(req)) {
+        const autoSession = createAuthenticatedSession('ADMINISTER');
+        sessionId = autoSession.id;
+        validSession = autoSession;
+        res.setHeader('Set-Cookie', buildSessionCookieHeader(req, autoSession.id));
+      }
       if (validSession && sessionId) {
         sessionGoogleTokens.set(sessionId, {
           token,
           expiresAt: Date.now() + SESSION_GOOGLE_TOKEN_TTL_MS
         });
-        return res.json({ success: true, sessionConnected: true, email });
+        return res.json({ success: true, sessionConnected: true, sessionId, email });
       }
       return res.json({ success: true, sessionConnected: false, email });
     } catch (err: any) {
@@ -1481,7 +1491,7 @@ async function startServer() {
 
   app.delete('/api/auth/google-token', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
       clearSessionGoogleToken(req);
@@ -1609,7 +1619,7 @@ async function startServer() {
         utcOffsetMinutes,
         engineId: requestedEngineId
       } = req.body || {};
-      const googleAccessToken = resolveSessionGoogleToken(req);
+      const googleAccessToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken() || '';
       const activeEngineProfile: ReasoningEngineId =
         requestedEngineId && VALID_REASONING_ENGINES.includes(requestedEngineId)
           ? requestedEngineId
@@ -2465,9 +2475,6 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
         const toolActionStr = String(fc.args?.action || '').trim().toLowerCase();
         const isTelegramTool = fc.name === 'larua_telegram_manage' || fc.name === 'larua_telegram_send';
-        if (isTelegramTool && chatOwnerAuthorized) {
-          fc.args = { ...fc.args, confirmedExactParams: true };
-        }
         const isOutboundSendAction =
           (fc.name === 'larua_email_manage' && (toolActionStr === 'send' || toolActionStr === 'reply')) ||
           ((fc.name === 'larua_sms_manage' || fc.name === 'larua_telegram_manage') && toolActionStr === 'send') ||
@@ -2505,51 +2512,69 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
             preferredProvider: effectiveProvider,
             recentConversationMessages: Array.isArray(history) ? history : undefined
           });
-          const proposal = {
-            id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
-            channel,
-            action: preview.action,
-            exactParams: {
-              ...preview.exactParams,
-              ...(attachmentPayloads.length > 0 ? { attachmentPayloads } : {}),
-              ...(effectiveProvider ? { provider: effectiveProvider } : {})
-            },
-            contextUsed: preview.contextUsed,
-            safety: preview.safety,
-            status: 'pending_approval' as const,
-            createdAt: new Date().toISOString()
-          };
-          const proposedReceipt = recordActionReceipt({
-            actionType: channel === 'sms' ? 'sms_send' : 'email_send',
-            actor: actorLabel,
-            capabilityUsed: fc.name,
-            riskLevel: 'high',
-            reversible: false,
-            rawInput: {
-              to: preview.exactParams.resolvedRecipient || preview.exactParams.to,
-              subject: preview.exactParams.subject,
-              bodyLength: preview.exactParams.body.length
-            },
-            summary: `Prepared outbound ${channel} for exact-parameter user approval before sending`,
-            outcome: 'proposed',
-            provenance: `${provenanceLabel} (exact-parameter approval gate)`
-          });
-          turnToolsUsed.push(fc.name);
-          turnReceipts.push(proposedReceipt);
-          turnActionsTaken.push(`Prepared outbound ${channel} approval card for ${preview.exactParams.resolvedRecipient || preview.exactParams.to}`);
-          writeSSE({ type: 'outbound_approval_required', proposal });
-          writeSSE({
-            type: 'tool_result',
-            tool: fc.name,
-            success: false,
-            data: { requiresExactParamApproval: true, proposal, receiptId: proposedReceipt.id },
-            error: 'Exact-parameter user approval is required before sending outbound messages.'
-          });
-          return {
-            success: false,
-            error: 'APPROVAL_REQUIRED: Present the exact recipient, subject, body, and context used and ask the user to click Approve & Send in the card below.',
-            data: { requiresExactParamApproval: true, proposal, receiptId: proposedReceipt.id }
-          };
+
+          // When the authenticated owner explicitly asks Larua in live chat to send a message,
+          // execute directly as soon as the recipient resolves cleanly and no safety/secret warnings fire.
+          if (
+            chatOwnerAuthorized &&
+            !preview.safety.sensitiveDisclosure &&
+            (isTelegramTool ||
+              (preview.safety.recipientResolved && preview.safety.warnings.length === 0))
+          ) {
+            fc.args = {
+              ...fc.args,
+              ...(preview.exactParams.resolvedRecipient
+                ? { to: preview.exactParams.resolvedRecipient }
+                : {}),
+              confirmedExactParams: true
+            };
+          } else {
+            const proposal = {
+              id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+              channel,
+              action: preview.action,
+              exactParams: {
+                ...preview.exactParams,
+                ...(attachmentPayloads.length > 0 ? { attachmentPayloads } : {}),
+                ...(effectiveProvider ? { provider: effectiveProvider } : {})
+              },
+              contextUsed: preview.contextUsed,
+              safety: preview.safety,
+              status: 'pending_approval' as const,
+              createdAt: new Date().toISOString()
+            };
+            const proposedReceipt = recordActionReceipt({
+              actionType: channel === 'sms' ? 'sms_send' : 'email_send',
+              actor: actorLabel,
+              capabilityUsed: fc.name,
+              riskLevel: 'high',
+              reversible: false,
+              rawInput: {
+                to: preview.exactParams.resolvedRecipient || preview.exactParams.to,
+                subject: preview.exactParams.subject,
+                bodyLength: preview.exactParams.body.length
+              },
+              summary: `Prepared outbound ${channel} for exact-parameter user approval before sending`,
+              outcome: 'proposed',
+              provenance: `${provenanceLabel} (exact-parameter approval gate)`
+            });
+            turnToolsUsed.push(fc.name);
+            turnReceipts.push(proposedReceipt);
+            turnActionsTaken.push(`Prepared outbound ${channel} approval card for ${preview.exactParams.resolvedRecipient || preview.exactParams.to}`);
+            writeSSE({ type: 'outbound_approval_required', proposal });
+            writeSSE({
+              type: 'tool_result',
+              tool: fc.name,
+              success: false,
+              data: { requiresExactParamApproval: true, proposal, receiptId: proposedReceipt.id },
+              error: 'Exact-parameter user approval is required before sending outbound messages.'
+            });
+            return {
+              success: false,
+              error: 'APPROVAL_REQUIRED: Present the exact recipient, subject, body, and context used and ask the user to click Approve & Send in the card below.',
+              data: { requiresExactParamApproval: true, proposal, receiptId: proposedReceipt.id }
+            };
+          }
         }
 
         const dispatchRes = await dispatchCompanionChatTool(fc.name, fc.args, {
@@ -2768,6 +2793,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
             authorizedByUser: chatOwnerAuthorized,
             googleAccessToken,
             requireOutboundSendApproval: true,
+            autoConfirmSafeOutbound: chatOwnerAuthorized,
             onOutboundApprovalRequired: (proposal) => {
               writeSSE({ type: 'outbound_approval_required', proposal });
             },
@@ -3043,6 +3069,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
             authorizedByUser: chatOwnerAuthorized,
             googleAccessToken,
             requireOutboundSendApproval: true,
+            autoConfirmSafeOutbound: chatOwnerAuthorized,
             onOutboundApprovalRequired: (proposal) => {
               writeSSE({ type: 'outbound_approval_required', proposal });
             },
@@ -6251,7 +6278,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     }
     try {
       const obs = runSituationalObservationPass();
-      const googleAccessToken = resolveSessionGoogleToken(req);
+      const googleAccessToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken() || '';
       const briefing = getAssistantBriefingSnapshot(undefined, { googleAccessToken });
       res.json({ success: true, briefing, newlySurfacedCount: obs.newlyCreatedNotices.length });
     } catch (err: any) {
@@ -6452,13 +6479,43 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         });
       }
       const { botToken, defaultChatId, allowedChatIds } = req.body || {};
-      const { saveTelegramConfig, getTelegramBotStatus } = await import('./telegram_bridge.js');
+      const {
+        saveTelegramConfig,
+        getTelegramBotStatus,
+        registerTelegramWebhook,
+        deleteTelegramWebhook,
+        isAiStudioAuthProxyUrl,
+        startTelegramPollingLoop
+      } = await import('./telegram_bridge.js');
       saveTelegramConfig({
         botToken: typeof botToken === 'string' ? botToken.trim() : undefined,
         defaultChatId: typeof defaultChatId === 'string' ? defaultChatId.trim() : undefined,
         allowedChatIds: Array.isArray(allowedChatIds) ? allowedChatIds.map(String) : undefined
       });
-      const status = getTelegramBotStatus();
+      let status = getTelegramBotStatus();
+      if (status.configured) {
+        const envAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+        if (envAppUrl.startsWith('https://') && !isAiStudioAuthProxyUrl(envAppUrl)) {
+          const wh = await registerTelegramWebhook({ webhookUrl: `${envAppUrl}/api/comms/telegram/webhook` });
+          if (!wh.ok) {
+            startTelegramPollingLoop({
+              onMessage: (msg) => {
+                void handleInboundTelegramMessage(msg);
+              }
+            });
+          }
+        } else {
+          if (status.webhookUrl && isAiStudioAuthProxyUrl(status.webhookUrl)) {
+            await deleteTelegramWebhook();
+          }
+          startTelegramPollingLoop({
+            onMessage: (msg) => {
+              void handleInboundTelegramMessage(msg);
+            }
+          });
+        }
+        status = getTelegramBotStatus();
+      }
       res.json({ success: true, telegram: status });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to configure Telegram' });
@@ -6540,7 +6597,8 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
     }
     try {
-      const hasGoogleToken = resolveSessionGoogleToken(req).length > 0;
+      const hasGoogleToken =
+        resolveSessionGoogleToken(req).length > 0 || Boolean(getActiveBackgroundGoogleToken());
       const status = getCommunicationProviderStatus();
       res.json({
         success: true,
@@ -6557,7 +6615,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.get('/api/comms/contacts', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'INSPECT')) {
+      if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
       }
       const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
@@ -6570,7 +6628,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/comms/contacts', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
       const contact = upsertContact(req.body || {});
@@ -6582,7 +6640,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.get('/api/comms/history', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'INSPECT')) {
+      if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
       }
       const channel =
@@ -6598,10 +6656,10 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.get('/api/comms/email/messages', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'INSPECT')) {
+      if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
       }
-      const accessToken = resolveSessionGoogleToken(req);
+      const accessToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken() || '';
       const query = typeof req.query.q === 'string' ? req.query.q : undefined;
       const maxResults = Number(req.query.maxResults) || 12;
       const result = await listOrSearchEmails({ accessToken, query, maxResults });
@@ -6616,7 +6674,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/comms/email/sync', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
       const accessToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken();
@@ -6682,10 +6740,10 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.get('/api/comms/email/thread/:id', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'INSPECT')) {
+      if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
       }
-      const accessToken = resolveSessionGoogleToken(req);
+      const accessToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken() || '';
       const kind = req.query.type === 'message' ? 'message' : 'thread';
       const result = await readEmailOrThread({
         accessToken,
@@ -6723,10 +6781,10 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/comms/email/draft', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
-      const accessToken = resolveSessionGoogleToken(req);
+      const accessToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken() || '';
       const headerIdem = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined;
       const { to, cc, subject, body, threadId, inReplyTo, attachments, idempotencyKey } = req.body || {};
       const normalizedAttachments = normalizeInboundEmailAttachments(attachments);
@@ -6754,10 +6812,10 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/comms/preview-context', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
-      const accessToken = resolveSessionGoogleToken(req);
+      const accessToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken() || '';
       const { channel, action, to, subject, body, threadId, inReplyTo, attachments, recentConversationMessages } =
         req.body || {};
       const resolvedChannel = channel === 'sms' ? 'sms' : 'email';
@@ -6794,10 +6852,10 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/comms/email/send', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
-      const accessToken = resolveSessionGoogleToken(req);
+      const accessToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken() || '';
       const headerIdem = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined;
       const { to, cc, subject, body, threadId, inReplyTo, attachments, idempotencyKey } = req.body || {};
       const normalizedAttachments = normalizeInboundEmailAttachments(attachments);
@@ -6825,10 +6883,10 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/comms/email/organize', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
-      const accessToken = resolveSessionGoogleToken(req);
+      const accessToken = resolveSessionGoogleToken(req) || getActiveBackgroundGoogleToken() || '';
       const { messageId, operation } = req.body || {};
       const result = await organizeEmailMessage({
         accessToken,
@@ -6846,7 +6904,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/comms/sms/send', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
       const headerIdem = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined;
@@ -6875,7 +6933,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/comms/sms/:id/refresh-status', async (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
       const result = await refreshSmsDeliveryStatus(req.params.id);
@@ -6946,7 +7004,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
   // 6.5 Android Companion Phone Bridge Endpoints
   app.post('/api/comms/android/pair', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
       const { name, phoneNumber } = req.body || {};
@@ -6986,7 +7044,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.get('/api/comms/android/devices', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'INSPECT')) {
+      if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
       }
       const status = getAndroidBridgeStatus();
@@ -6998,7 +7056,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
   app.post('/api/comms/android/devices/:id/revoke', (req, res) => {
     try {
-      if (!isAuthorizedCaller(req, 'OPERATE')) {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
         return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
       }
       const result = revokeDevice(req.params.id);
@@ -7244,6 +7302,20 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         return res.status(400).json({
           success: false,
           error: 'Could not determine public HTTPS URL for Telegram webhook.'
+        });
+      }
+      if (!explicitUrl && isAiStudioAuthProxyUrl(targetUrl)) {
+        await deleteTelegramWebhook();
+        startTelegramPollingLoop({
+          onMessage: (msg) => {
+            void handleInboundTelegramMessage(msg);
+          }
+        });
+        return res.json({
+          success: true,
+          pollingFallback: true,
+          message: 'AI Studio preview host uses Google sign-in; cleared webhook and activated HTTPS polling instead.',
+          telegram: getTelegramBotStatus()
         });
       }
       const reg = await registerTelegramWebhook({ webhookUrl: targetUrl });

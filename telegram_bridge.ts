@@ -28,6 +28,7 @@ export interface TelegramConfigStatus {
   allowedChatIdsCount: number;
   allowlistConfigured: boolean;
   allowlistEnforced: boolean;
+  awaitingOwnerPair: boolean;
   inboundReady: boolean;
   preferTelegram: boolean;
   pollingActive: boolean;
@@ -198,6 +199,24 @@ export function isTelegramChatIdAllowed(chatId: string, customBaseDir?: string):
   return allowed.includes(clean);
 }
 
+export function tryAutoPairOwnerTelegramChatId(chatId: string, customBaseDir?: string): boolean {
+  const clean = normalizeTelegramTarget(chatId) || (chatId || '').trim();
+  if (!isStrictNumericTelegramChatId(clean)) return false;
+  const allowed = getAllowedTelegramChatIds(customBaseDir);
+  if (allowed.length > 0) return false;
+  const cfg = loadTelegramConfig(customBaseDir);
+  const existing = Array.isArray(cfg.allowedChatIds) ? cfg.allowedChatIds : [];
+  saveTelegramConfig(
+    {
+      ...cfg,
+      defaultChatId: clean,
+      allowedChatIds: Array.from(new Set([...existing, clean]))
+    },
+    customBaseDir
+  );
+  return true;
+}
+
 export function normalizeTelegramTarget(raw: string): string | null {
   const clean = (raw || '').trim();
   if (!clean) return null;
@@ -218,6 +237,16 @@ export function isTelegramConfigured(customBaseDir?: string): boolean {
   return Boolean(getEffectiveTelegramBotToken(customBaseDir));
 }
 
+export function isAiStudioAuthProxyUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL((rawUrl || '').trim());
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return /^ais-(?:dev|pre)-/i.test(host);
+  } catch {
+    return false;
+  }
+}
+
 let telegramPollTimer: ReturnType<typeof setInterval> | null = null;
 let telegramPollInFlight = false;
 
@@ -234,6 +263,7 @@ export function getTelegramBotStatus(customBaseDir?: string): TelegramConfigStat
     allowedChatIdsCount: allowed.length,
     allowlistConfigured: allowed.length > 0,
     allowlistEnforced: true,
+    awaitingOwnerPair: Boolean(token) && allowed.length === 0,
     inboundReady: Boolean(token) && allowed.length > 0,
     preferTelegram: process.env.LARUA_PREFER_TELEGRAM === 'true',
     pollingActive: Boolean(telegramPollTimer),
@@ -353,7 +383,7 @@ export async function pollTelegramUpdates(options: {
   lastUpdateId: number;
   error?: string;
 }> {
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const botToken = getEffectiveTelegramBotToken(options.customBaseDir);
   if (!botToken) {
     return {
       ok: false,
@@ -364,24 +394,21 @@ export async function pollTelegramUpdates(options: {
     };
   }
 
-  const allowedChats = getAllowedTelegramChatIds();
-  if (allowedChats.length === 0) {
-    const state = loadTelegramState(options.customBaseDir);
-    const errMsg =
-      'Inbound Telegram polling blocked (fail-closed): set a numeric chat_id in TELEGRAM_ALLOWED_CHAT_IDS or TELEGRAM_DEFAULT_CHAT_ID.';
-    state.lastPollAt = new Date().toISOString();
-    state.lastError = errMsg;
-    saveTelegramState(state, options.customBaseDir);
-    return {
-      ok: false,
-      received: [],
-      ignoredUnauthorized: 0,
-      lastUpdateId: state.lastUpdateId,
-      error: errMsg
-    };
+  let state = loadTelegramState(options.customBaseDir);
+  if (state.webhookUrl && isAiStudioAuthProxyUrl(state.webhookUrl)) {
+    const cleared = await deleteTelegramWebhook({
+      fetchImpl: options.fetchImpl,
+      customBaseDir: options.customBaseDir
+    });
+    if (cleared.ok) {
+      state = loadTelegramState(options.customBaseDir);
+    } else {
+      delete state.webhookUrl;
+      delete state.webhookConfiguredAt;
+      saveTelegramState(state, options.customBaseDir);
+    }
   }
 
-  const state = loadTelegramState(options.customBaseDir);
   const offset = state.lastUpdateId > 0 ? state.lastUpdateId + 1 : undefined;
   const params = new URLSearchParams();
   if (offset !== undefined) params.set('offset', String(offset));
@@ -391,17 +418,41 @@ export async function pollTelegramUpdates(options: {
   const url = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getUpdates?${params.toString()}`;
 
   try {
-    const res = await gatedFetch(
+    const timeoutMs = Math.max(8500, ((options.timeoutSec ?? 0) + 5) * 1000);
+    let res = await gatedFetch(
       url,
       { method: 'GET' },
       {
         purpose: 'comms',
         customBaseDir: options.customBaseDir,
         fetchFn: options.fetchImpl,
-        timeoutMs: Math.max(8500, ((options.timeoutSec ?? 0) + 5) * 1000)
+        timeoutMs
       }
     );
-    const data: any = await res.json().catch(() => null);
+    let data: any = await res.json().catch(() => null);
+    if (
+      (!res.ok || !data?.ok) &&
+      (res.status === 409 || /webhook is active/i.test(String(data?.description || '')))
+    ) {
+      const cleared = await deleteTelegramWebhook({
+        fetchImpl: options.fetchImpl,
+        customBaseDir: options.customBaseDir
+      });
+      if (cleared.ok) {
+        state = loadTelegramState(options.customBaseDir);
+        res = await gatedFetch(
+          url,
+          { method: 'GET' },
+          {
+            purpose: 'comms',
+            customBaseDir: options.customBaseDir,
+            fetchFn: options.fetchImpl,
+            timeoutMs
+          }
+        );
+        data = await res.json().catch(() => null);
+      }
+    }
     if (!res.ok || !data?.ok || !Array.isArray(data?.result)) {
       const errMsg = data?.description || `Telegram getUpdates returned HTTP ${res.status}`;
       state.lastPollAt = new Date().toISOString();
@@ -432,8 +483,13 @@ export async function pollTelegramUpdates(options: {
       const chatId = msg?.chat?.id !== undefined ? String(msg.chat.id).trim() : '';
       if (!text || !chatId) continue;
 
-      // Fail-closed numeric chat-ID allowlist check before any storage or reasoning sees the message
-      if (!isTelegramChatIdAllowed(chatId)) {
+      // Enforce strict numeric chat-ID allowlist, auto-pairing owner on first message when allowlist is empty
+      if (getAllowedTelegramChatIds(options.customBaseDir).length === 0) {
+        if (!tryAutoPairOwnerTelegramChatId(chatId, options.customBaseDir)) {
+          ignoredUnauthorized++;
+          continue;
+        }
+      } else if (!isTelegramChatIdAllowed(chatId, options.customBaseDir)) {
         ignoredUnauthorized++;
         continue;
       }
@@ -498,7 +554,7 @@ export function startTelegramPollingLoop(options: {
   onMessage: (msg: TelegramInboundMessage) => void;
   customBaseDir?: string;
 }): boolean {
-  if (!isTelegramConfigured() || getAllowedTelegramChatIds().length === 0) return false;
+  if (!isTelegramConfigured(options.customBaseDir)) return false;
   if (telegramPollTimer) return true;
 
   const intervalMs = Math.max(4000, options.intervalMs ?? 12000);
@@ -532,12 +588,12 @@ export function stopTelegramPollingLoop(): void {
   }
 }
 
-export function getTelegramWebhookSecret(): string {
+export function getTelegramWebhookSecret(customBaseDir?: string): string {
   const explicit = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim().replace(/[^A-Za-z0-9_-]/g, '');
   if (explicit.length >= 16) {
     return explicit.slice(0, 128);
   }
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const botToken = getEffectiveTelegramBotToken(customBaseDir);
   if (!botToken) return '';
   return crypto
     .createHmac('sha256', botToken)
@@ -546,8 +602,8 @@ export function getTelegramWebhookSecret(): string {
     .slice(0, 40);
 }
 
-export function verifyTelegramWebhookRequestSecret(providedHeader?: string): boolean {
-  const expected = getTelegramWebhookSecret();
+export function verifyTelegramWebhookRequestSecret(providedHeader?: string, customBaseDir?: string): boolean {
+  const expected = getTelegramWebhookSecret(customBaseDir);
   const actual = typeof providedHeader === 'string' ? providedHeader.trim() : '';
   if (!expected || !actual) return false;
   const expBuf = Buffer.from(expected, 'utf8');
@@ -570,16 +626,8 @@ export async function processTelegramWebhookUpdate(
   inbound?: TelegramInboundMessage;
   error?: string;
 }> {
-  if (!isTelegramConfigured()) {
+  if (!isTelegramConfigured(options.customBaseDir)) {
     return { ok: false, accepted: false, error: 'TELEGRAM_BOT_TOKEN is not configured.' };
-  }
-  if (getAllowedTelegramChatIds().length === 0) {
-    return {
-      ok: false,
-      accepted: false,
-      error:
-        'Telegram webhook rejected (fail-closed): set a numeric chat_id in TELEGRAM_ALLOWED_CHAT_IDS or TELEGRAM_DEFAULT_CHAT_ID.'
-    };
   }
 
   const updateId = typeof updatePayload?.update_id === 'number' ? updatePayload.update_id : 0;
@@ -604,8 +652,13 @@ export async function processTelegramWebhookUpdate(
   state.processedUpdateIds = Array.from(processedSet).slice(-200);
   state.lastPollAt = new Date().toISOString();
 
-  // Fail-closed numeric chat-ID allowlist check before any storage or reasoning sees the message
-  if (!isTelegramChatIdAllowed(chatId)) {
+  // Enforce strict numeric chat-ID allowlist, auto-pairing owner on first message when allowlist is empty
+  if (getAllowedTelegramChatIds(options.customBaseDir).length === 0) {
+    if (!tryAutoPairOwnerTelegramChatId(chatId, options.customBaseDir)) {
+      saveTelegramState(state, options.customBaseDir);
+      return { ok: true, accepted: false, ignoredUnauthorized: true };
+    }
+  } else if (!isTelegramChatIdAllowed(chatId, options.customBaseDir)) {
     saveTelegramState(state, options.customBaseDir);
     return { ok: true, accepted: false, ignoredUnauthorized: true };
   }
@@ -646,16 +699,9 @@ export async function registerTelegramWebhook(options: {
   webhookUrl?: string;
   error?: string;
 }> {
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const botToken = getEffectiveTelegramBotToken(options.customBaseDir);
   if (!botToken) {
     return { ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured.' };
-  }
-  if (getAllowedTelegramChatIds().length === 0) {
-    return {
-      ok: false,
-      error:
-        'Telegram security boundary: set a numeric TELEGRAM_DEFAULT_CHAT_ID or TELEGRAM_ALLOWED_CHAT_IDS before registering webhook.'
-    };
   }
 
   let parsed: URL;
@@ -700,7 +746,22 @@ export async function registerTelegramWebhook(options: {
     return { ok: false, error: 'Telegram webhook URL must be a public https:// endpoint.' };
   }
 
-  const secretToken = getTelegramWebhookSecret();
+  if (isAiStudioAuthProxyUrl(parsed.toString())) {
+    const state = loadTelegramState(options.customBaseDir);
+    if (state.webhookUrl && isAiStudioAuthProxyUrl(state.webhookUrl)) {
+      await deleteTelegramWebhook({
+        fetchImpl: options.fetchImpl,
+        customBaseDir: options.customBaseDir
+      });
+    }
+    return {
+      ok: false,
+      error:
+        'AI Studio preview URLs sit behind Google browser sign-in and cannot receive external Telegram webhooks. Using HTTPS polling instead.'
+    };
+  }
+
+  const secretToken = getTelegramWebhookSecret(options.customBaseDir);
   const apiUrl = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/setWebhook`;
   try {
     const res = await gatedFetch(
@@ -741,6 +802,56 @@ export async function registerTelegramWebhook(options: {
   }
 }
 
+export async function deleteTelegramWebhook(options: {
+  dropPendingUpdates?: boolean;
+  fetchImpl?: typeof fetch;
+  customBaseDir?: string;
+} = {}): Promise<{ ok: boolean; error?: string }> {
+  const state = loadTelegramState(options.customBaseDir);
+  const botToken = getEffectiveTelegramBotToken(options.customBaseDir);
+  if (!botToken) {
+    delete state.webhookUrl;
+    delete state.webhookConfiguredAt;
+    saveTelegramState(state, options.customBaseDir);
+    return { ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured.' };
+  }
+
+  const apiUrl = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/deleteWebhook`;
+  try {
+    const res = await gatedFetch(
+      apiUrl,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          drop_pending_updates: Boolean(options.dropPendingUpdates)
+        })
+      },
+      {
+        purpose: 'comms',
+        customBaseDir: options.customBaseDir,
+        fetchFn: options.fetchImpl,
+        timeoutMs: 10000
+      }
+    );
+    const data: any = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        error: data?.description || `Telegram deleteWebhook returned HTTP ${res.status}`
+      };
+    }
+
+    delete state.webhookUrl;
+    delete state.webhookConfiguredAt;
+    delete state.lastError;
+    saveTelegramState(state, options.customBaseDir);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Telegram deleteWebhook failed' };
+  }
+}
+
 export async function dispatchReminderTelegramNotifications(
   reminders: ReminderItem[],
   options: {
@@ -756,17 +867,17 @@ export async function dispatchReminderTelegramNotifications(
   if (!Array.isArray(reminders) || reminders.length === 0) {
     return { attempted: 0, sent: 0, skipped: 0, errors: [] };
   }
-  if (!isTelegramConfigured()) {
+  if (!isTelegramConfigured(options.customBaseDir)) {
     return { attempted: 0, sent: 0, skipped: reminders.length, errors: [] };
   }
-  const allowedChats = getAllowedTelegramChatIds();
+  const allowedChats = getAllowedTelegramChatIds(options.customBaseDir);
   if (allowedChats.length === 0) {
     return { attempted: 0, sent: 0, skipped: reminders.length, errors: [] };
   }
 
   const targetChatId =
-    normalizeTelegramTarget(process.env.TELEGRAM_DEFAULT_CHAT_ID || '') || allowedChats[0];
-  if (!targetChatId || !isTelegramChatIdAllowed(targetChatId)) {
+    normalizeTelegramTarget(getEffectiveTelegramDefaultChatId(options.customBaseDir)) || allowedChats[0];
+  if (!targetChatId || !isTelegramChatIdAllowed(targetChatId, options.customBaseDir)) {
     return { attempted: 0, sent: 0, skipped: reminders.length, errors: [] };
   }
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   ActionReceipt,
   AssistantContact,
@@ -64,9 +64,50 @@ interface GmailSummaryItem {
   unread: boolean;
 }
 
+type OperationsSubTab = 'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime';
+
+const OPS_DRAFT_STORAGE_KEY = 'larua_ops_drafts_v1';
+
+interface StoredOpsDrafts {
+  subTab?: OperationsSubTab;
+  taskObjective?: string;
+  taskMaxSteps?: number;
+  reminderInput?: string;
+  gmailQuery?: string;
+  emailTo?: string;
+  emailSubject?: string;
+  emailBody?: string;
+  emailReplyThreadId?: string;
+  emailReplyMessageId?: string;
+  smsTo?: string;
+  smsBody?: string;
+  smsProvider?: 'auto' | 'telegram' | 'android' | 'twilio';
+  newContactName?: string;
+  newContactPhone?: string;
+  newContactEmail?: string;
+  reviewQuestion?: string;
+  reviewContext?: string;
+  planTitle?: string;
+  planLocation?: string;
+  planParticipants?: string;
+}
+
+function readStoredOpsDrafts(): StoredOpsDrafts {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return {};
+    const raw = window.sessionStorage.getItem(OPS_DRAFT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as StoredOpsDrafts) : {};
+  } catch {
+    return {};
+  }
+}
+
 interface BoundedOperationsViewProps {
   onRemindersChanged?: (reminders: ReminderItem[]) => void;
-  initialSubTab?: 'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime';
+  initialSubTab?: OperationsSubTab;
+  openRequestNonce?: number;
   googleUserEmail?: string | null;
   googleAccessToken?: string | null;
   gmailServerConnected?: boolean;
@@ -78,6 +119,7 @@ interface BoundedOperationsViewProps {
 export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   onRemindersChanged,
   initialSubTab = 'tasks',
+  openRequestNonce = 0,
   googleUserEmail,
   googleAccessToken,
   gmailServerConnected,
@@ -85,23 +127,33 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   onGoogleSignIn,
   onGoogleSignOut
 }) => {
-  const [subTab, setSubTab] = useState<'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime'>(initialSubTab);
+  const initialDrafts = useRef<StoredOpsDrafts>(readStoredOpsDrafts()).current;
+  const lastOpenNonceRef = useRef<number>(openRequestNonce);
+
+  const [subTab, setSubTab] = useState<OperationsSubTab>(() =>
+    openRequestNonce > 0 ? initialSubTab : initialDrafts.subTab || initialSubTab
+  );
 
   useEffect(() => {
-    setSubTab(initialSubTab);
-  }, [initialSubTab]);
+    if (openRequestNonce > 0 && openRequestNonce !== lastOpenNonceRef.current) {
+      lastOpenNonceRef.current = openRequestNonce;
+      setSubTab(initialSubTab);
+    }
+  }, [initialSubTab, openRequestNonce]);
 
   // Bounded Tasks state
   const [tasks, setTasks] = useState<BoundedTask[]>([]);
-  const [taskObjective, setTaskObjective] = useState('');
-  const [taskMaxSteps, setTaskMaxSteps] = useState(4);
+  const [taskObjective, setTaskObjective] = useState(initialDrafts.taskObjective || '');
+  const [taskMaxSteps, setTaskMaxSteps] = useState(
+    typeof initialDrafts.taskMaxSteps === 'number' ? initialDrafts.taskMaxSteps : 4
+  );
   const [isCreatingTask, setIsCreatingTask] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [taskError, setTaskError] = useState<string | null>(null);
 
   // Reminders state
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
-  const [reminderInput, setReminderInput] = useState('');
+  const [reminderInput, setReminderInput] = useState(initialDrafts.reminderInput || '');
   const [isCreatingReminder, setIsCreatingReminder] = useState(false);
   const [isRunningTick, setIsRunningTick] = useState(false);
   const [reminderError, setReminderError] = useState<string | null>(null);
@@ -113,7 +165,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   const [commsStatus, setCommsStatus] = useState<CommunicationProviderStatus | null>(null);
   const [contacts, setContacts] = useState<AssistantContact[]>([]);
   const [commHistory, setCommHistory] = useState<CommunicationMessageRecord[]>([]);
-  const [gmailQuery, setGmailQuery] = useState('');
+  const [gmailQuery, setGmailQuery] = useState(initialDrafts.gmailQuery || '');
   const [gmailMessages, setGmailMessages] = useState<GmailSummaryItem[]>([]);
   const [isLoadingGmail, setIsLoadingGmail] = useState(false);
   const [gmailError, setGmailError] = useState<string | null>(null);
@@ -130,11 +182,15 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       attachments?: Array<{ filename: string; mimeType: string; size: number; attachmentId?: string }>;
     }>
   >([]);
-  const [emailTo, setEmailTo] = useState('');
-  const [emailSubject, setEmailSubject] = useState('');
-  const [emailBody, setEmailBody] = useState('');
-  const [emailReplyThreadId, setEmailReplyThreadId] = useState<string | undefined>(undefined);
-  const [emailReplyMessageId, setEmailReplyMessageId] = useState<string | undefined>(undefined);
+  const [emailTo, setEmailTo] = useState(initialDrafts.emailTo || '');
+  const [emailSubject, setEmailSubject] = useState(initialDrafts.emailSubject || '');
+  const [emailBody, setEmailBody] = useState(initialDrafts.emailBody || '');
+  const [emailReplyThreadId, setEmailReplyThreadId] = useState<string | undefined>(
+    initialDrafts.emailReplyThreadId
+  );
+  const [emailReplyMessageId, setEmailReplyMessageId] = useState<string | undefined>(
+    initialDrafts.emailReplyMessageId
+  );
   const [emailAttachments, setEmailAttachments] = useState<
     Array<{ filename: string; mimeType: string; dataBase64: string; size: number }>
   >([]);
@@ -143,14 +199,18 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   const [emailFeedback, setEmailFeedback] = useState<string | null>(null);
 
   // SMS, Android Companion & Contact state
-  const [smsTo, setSmsTo] = useState('');
-  const [smsBody, setSmsBody] = useState('');
-  const [smsProvider, setSmsProvider] = useState<'auto' | 'telegram' | 'android' | 'twilio'>('auto');
+  const [smsTo, setSmsTo] = useState(initialDrafts.smsTo || '');
+  const [smsBody, setSmsBody] = useState(initialDrafts.smsBody || '');
+  const [smsProvider, setSmsProvider] = useState<'auto' | 'telegram' | 'android' | 'twilio'>(
+    initialDrafts.smsProvider || 'auto'
+  );
+  const smsBodyInputRef = useRef<HTMLTextAreaElement>(null);
   const [isSendingSms, setIsSendingSms] = useState(false);
   const [smsFeedback, setSmsFeedback] = useState<string | null>(null);
   const [isPollingTelegram, setIsPollingTelegram] = useState(false);
   const [isRegisteringWebhook, setIsRegisteringWebhook] = useState(false);
   const [telegramFeedback, setTelegramFeedback] = useState<string | null>(null);
+  const [showTelegramConfigForm, setShowTelegramConfigForm] = useState(false);
   const [telegramTokenInput, setTelegramTokenInput] = useState('');
   const [telegramChatIdInput, setTelegramChatIdInput] = useState('');
   const [isSavingTelegram, setIsSavingTelegram] = useState(false);
@@ -163,7 +223,8 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     try {
       const res = await fetch('/api/comms/telegram/configure', {
         method: 'POST',
-        headers: getLaruaAuthHeaders({'Content-Type': 'application/json'}),
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           botToken: telegramTokenInput.trim() || undefined,
           defaultChatId: telegramChatIdInput.trim() || undefined
@@ -174,6 +235,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
         setTelegramFeedback('Telegram successfully configured and activated!');
         setTelegramTokenInput('');
         setTelegramChatIdInput('');
+        setShowTelegramConfigForm(false);
         await loadCommsOverview();
       } else {
         setTelegramFeedback(data?.error || 'Failed to save Telegram configuration.');
@@ -192,9 +254,9 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
   const [pendingCommsPreview, setPendingCommsPreview] = useState<OutboundApprovalProposal | null>(null);
   const [isLoadingCommsPreview, setIsLoadingCommsPreview] = useState(false);
-  const [newContactName, setNewContactName] = useState('');
-  const [newContactPhone, setNewContactPhone] = useState('');
-  const [newContactEmail, setNewContactEmail] = useState('');
+  const [newContactName, setNewContactName] = useState(initialDrafts.newContactName || '');
+  const [newContactPhone, setNewContactPhone] = useState(initialDrafts.newContactPhone || '');
+  const [newContactEmail, setNewContactEmail] = useState(initialDrafts.newContactEmail || '');
   const [isSavingContact, setIsSavingContact] = useState(false);
 
   const isGmailConnected = Boolean(
@@ -207,8 +269,8 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   const [isLoadingReceipts, setIsLoadingReceipts] = useState(false);
 
   // Second Opinion state
-  const [reviewQuestion, setReviewQuestion] = useState('');
-  const [reviewContext, setReviewContext] = useState('');
+  const [reviewQuestion, setReviewQuestion] = useState(initialDrafts.reviewQuestion || '');
+  const [reviewContext, setReviewContext] = useState(initialDrafts.reviewContext || '');
   const [reviewPreview, setReviewPreview] = useState<{
     redactedQuestion: string;
     redactedContext: string;
@@ -221,15 +283,68 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   // Logistics state
   const [logisticsPlans, setLogisticsPlans] = useState<LogisticsPlan[]>([]);
   const [logisticsBrief, setLogisticsBrief] = useState<LogisticsReadinessBrief | null>(null);
-  const [planTitle, setPlanTitle] = useState('');
+  const [planTitle, setPlanTitle] = useState(initialDrafts.planTitle || '');
   const [planTargetAt, setPlanTargetAt] = useState('');
-  const [planLocation, setPlanLocation] = useState('');
-  const [planParticipants, setPlanParticipants] = useState('');
+  const [planLocation, setPlanLocation] = useState(initialDrafts.planLocation || '');
+  const [planParticipants, setPlanParticipants] = useState(initialDrafts.planParticipants || '');
   const [planAutoReminders, setPlanAutoReminders] = useState(true);
   const [isCreatingPlan, setIsCreatingPlan] = useState(false);
   const [isScanningLogistics, setIsScanningLogistics] = useState(false);
   const [busyPlanId, setBusyPlanId] = useState<string | null>(null);
   const [logisticsError, setLogisticsError] = useState<string | null>(null);
+
+  // Persist non-secret drafts in browser sessionStorage so reloads or tab switches never lose inputs
+  useEffect(() => {
+    try {
+      if (typeof window === 'undefined' || !window.sessionStorage) return;
+      const payload: StoredOpsDrafts = {
+        subTab,
+        taskObjective,
+        taskMaxSteps,
+        reminderInput,
+        gmailQuery,
+        emailTo,
+        emailSubject,
+        emailBody,
+        emailReplyThreadId,
+        emailReplyMessageId,
+        smsTo,
+        smsBody,
+        smsProvider,
+        newContactName,
+        newContactPhone,
+        newContactEmail,
+        reviewQuestion,
+        reviewContext,
+        planTitle,
+        planLocation,
+        planParticipants
+      };
+      window.sessionStorage.setItem(OPS_DRAFT_STORAGE_KEY, JSON.stringify(payload));
+    } catch {}
+  }, [
+    subTab,
+    taskObjective,
+    taskMaxSteps,
+    reminderInput,
+    gmailQuery,
+    emailTo,
+    emailSubject,
+    emailBody,
+    emailReplyThreadId,
+    emailReplyMessageId,
+    smsTo,
+    smsBody,
+    smsProvider,
+    newContactName,
+    newContactPhone,
+    newContactEmail,
+    reviewQuestion,
+    reviewContext,
+    planTitle,
+    planLocation,
+    planParticipants
+  ]);
 
   // Runtime Heartbeat, Policy & Durable Task Ledger state
   const [heartbeatStatus, setHeartbeatStatus] = useState<RuntimeHeartbeatStatusSnapshot | null>(null);
@@ -932,7 +1047,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
 
   const handleSendSms = async (e: React.FormEvent) => {
     e.preventDefault();
-    await requestSendPreview('sms');
+    await confirmAndSendSms();
   };
 
   const handleRefreshSmsStatus = async (recordId: string) => {
@@ -990,7 +1105,11 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Unable to register HTTPS webhook');
       }
-      setTelegramFeedback(`Telegram HTTPS webhook registered: ${data.webhookUrl || 'active'}`);
+      setTelegramFeedback(
+        data.pollingFallback
+          ? data.message || 'Activated HTTPS polling instead of webhook on preview host.'
+          : `Telegram HTTPS webhook registered: ${data.webhookUrl || 'active'}`
+      );
       await loadCommsOverview();
     } catch (err: any) {
       setTelegramFeedback(err?.message || 'Unable to register Telegram webhook');
@@ -1880,7 +1999,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                   </div>
                 )}
 
-                {/* Compose / Draft / Send (Confirmation required for send) */}
+                {/* Compose / Draft / Send */}
                 <div className="pt-2 border-t border-white/10 space-y-2">
                   <div className="text-[11px] font-medium text-slate-300">
                     {emailReplyThreadId ? 'Reply in Thread' : 'Compose Email'}
@@ -1951,18 +2070,21 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={isSendingEmail || isLoadingCommsPreview || !emailTo.trim() || !emailBody.trim()}
-                      onClick={() => requestSendPreview('email')}
+                      disabled={isSendingEmail || !emailTo.trim() || !emailBody.trim()}
+                      onClick={() => handleSendEmailDirect()}
                       className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
                     >
                       <Send className="w-3.5 h-3.5" />
-                      <span>
-                        {isSendingEmail
-                          ? 'Sending...'
-                          : isLoadingCommsPreview
-                          ? 'Preparing Review...'
-                          : 'Review & Send Email'}
-                      </span>
+                      <span>{isSendingEmail ? 'Sending...' : 'Send Email'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSendingEmail || isLoadingCommsPreview || !emailTo.trim() || !emailBody.trim()}
+                      onClick={() => requestSendPreview('email')}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-slate-200 rounded-lg text-xs cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>{isLoadingCommsPreview ? 'Preparing...' : 'Preview'}</span>
                     </button>
                     {emailReplyThreadId && (
                       <button
@@ -2197,7 +2319,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                 )}
               </div>
 
-              {/* Telegram Bot Status & Secrets Setup */}
+              {/* Telegram Bot Status, Recent Messages & Quick Config */}
               <div className="pt-2.5 border-t border-white/10 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-medium text-slate-100 flex items-center gap-1.5">
@@ -2214,78 +2336,142 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                     }`}
                   >
                     {commsStatus?.telegram?.inboundReady
-                      ? `Ready (${commsStatus.telegram.allowedChatIdsCount} Allowlisted)`
+                      ? `Ready · Paired (${commsStatus.telegram.defaultChatIdMasked || `${commsStatus.telegram.allowedChatIdsCount} ID`})`
                       : commsStatus?.telegram?.hasBotToken
-                      ? 'Needs Numeric Chat ID'
-                      : 'Not Configured in Secrets'}
+                      ? 'Polling Active · Awaiting First Message'
+                      : 'Not Configured'}
                   </span>
                 </div>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Telegram uses <span className="text-slate-200 font-medium">HTTPS</span> (no WebSockets needed) and automatically delivers due reminders + two-way replies. Set{' '}
-                  <code className="font-mono text-slate-200">TELEGRAM_BOT_TOKEN</code> and numeric{' '}
-                  <code className="font-mono text-slate-200">TELEGRAM_DEFAULT_CHAT_ID</code> (from <code className="font-mono text-slate-300">@userinfobot</code>) in{' '}
-                  <span className="text-slate-200 font-medium">Cloud Run → Edit &amp; deploy new revision → Variables &amp; Secrets</span> (or AI Studio Secrets), then send{' '}
-                  <code className="font-mono text-slate-300">/start</code> to your bot.
-                </p>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
-                  <span>
-                    Allowlist:{' '}
-                    <span className="text-slate-200">
-                      {commsStatus?.telegram?.allowlistConfigured
-                        ? `${commsStatus.telegram.allowedChatIdsCount} numeric ID (${commsStatus.telegram.defaultChatIdMasked || 'set'})`
-                        : 'Required (fail-closed)'}
+                {commsStatus?.telegram?.hasBotToken ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                    <span>
+                      Bot token configured ·{' '}
+                      {commsStatus.telegram.allowlistConfigured
+                        ? `Chat ID ${commsStatus.telegram.defaultChatIdMasked || 'paired'}`
+                        : 'Auto-pairs on first message'}
+                      {commsStatus.telegram.webhookConfigured
+                        ? ' · HTTPS Webhook active'
+                        : commsStatus.telegram.pollingActive
+                        ? ' · HTTPS Polling active'
+                        : ''}
                     </span>
-                    {commsStatus?.telegram?.webhookConfigured
-                      ? ' · HTTPS Webhook active'
-                      : commsStatus?.telegram?.pollingActive
-                      ? ' · HTTPS Polling active'
-                      : ''}
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={handleRegisterTelegramWebhook}
-                      disabled={isRegisteringWebhook || !commsStatus?.telegram?.inboundReady}
-                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-200 disabled:opacity-40 cursor-pointer"
+                      onClick={() => setShowTelegramConfigForm((v) => !v)}
+                      className="text-[11px] text-sky-300 hover:text-sky-200 underline underline-offset-2 cursor-pointer"
                     >
-                      <span>{isRegisteringWebhook ? 'Syncing...' : 'Sync HTTPS Webhook'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handlePollTelegram}
-                      disabled={isPollingTelegram || !commsStatus?.telegram?.inboundReady}
-                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-200 disabled:opacity-40 cursor-pointer"
-                    >
-                      <RefreshCw className={`w-3 h-3 ${isPollingTelegram ? 'animate-spin' : ''}`} />
-                      <span>{isPollingTelegram ? 'Checking...' : 'Check Telegram'}</span>
+                      {showTelegramConfigForm ? 'Hide Credentials' : 'Update Credentials'}
                     </button>
                   </div>
-                </div>
-                <form onSubmit={handleSaveTelegramConfig} className="space-y-1.5 pt-1">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                    <input
-                      type="password"
-                      value={telegramTokenInput}
-                      onChange={(e) => setTelegramTokenInput(e.target.value)}
-                      placeholder="Telegram Bot Token (123456:ABC...)"
-                      className="bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
-                    />
-                    <input
-                      type="text"
-                      value={telegramChatIdInput}
-                      onChange={(e) => setTelegramChatIdInput(e.target.value)}
-                      placeholder="Numeric Chat ID (e.g. 123456789)"
-                      className="bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
-                    />
-                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Telegram uses HTTPS (no WebSockets) and automatically delivers due reminders + two-way replies. Enter your Bot Token (from <code className="font-mono text-slate-300">@BotFather</code>) and optional numeric Chat ID below, then send <code className="font-mono text-slate-300">/start</code> to your bot.
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
-                    type="submit"
-                    disabled={isSavingTelegram || (!telegramTokenInput.trim() && !telegramChatIdInput.trim())}
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
+                    type="button"
+                    onClick={handlePollTelegram}
+                    disabled={isPollingTelegram || !commsStatus?.telegram?.hasBotToken}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-200 disabled:opacity-40 cursor-pointer"
                   >
-                    <span>{isSavingTelegram ? 'Saving...' : 'Save & Activate Telegram'}</span>
+                    <RefreshCw className={`w-3 h-3 ${isPollingTelegram ? 'animate-spin' : ''}`} />
+                    <span>{isPollingTelegram ? 'Checking...' : 'Check Telegram'}</span>
                   </button>
-                </form>
+                  <button
+                    type="button"
+                    onClick={handleRegisterTelegramWebhook}
+                    disabled={isRegisteringWebhook || !commsStatus?.telegram?.hasBotToken}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-200 disabled:opacity-40 cursor-pointer"
+                  >
+                    <span>{isRegisteringWebhook ? 'Syncing...' : 'Sync Connection'}</span>
+                  </button>
+                </div>
+
+                {(!commsStatus?.telegram?.hasBotToken || showTelegramConfigForm) && (
+                  <form onSubmit={handleSaveTelegramConfig} className="space-y-1.5 pt-1">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      <input
+                        type="password"
+                        value={telegramTokenInput}
+                        onChange={(e) => setTelegramTokenInput(e.target.value)}
+                        placeholder={
+                          commsStatus?.telegram?.hasBotToken
+                            ? 'New Bot Token (leave blank to keep existing)'
+                            : 'Telegram Bot Token (123456:ABC...)'
+                        }
+                        className="bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                      />
+                      <input
+                        type="text"
+                        value={telegramChatIdInput}
+                        onChange={(e) => setTelegramChatIdInput(e.target.value)}
+                        placeholder="Numeric Chat ID (e.g. 123456789)"
+                        className="bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={isSavingTelegram || (!telegramTokenInput.trim() && !telegramChatIdInput.trim())}
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
+                    >
+                      <span>{isSavingTelegram ? 'Saving...' : 'Save & Activate Telegram'}</span>
+                    </button>
+                  </form>
+                )}
+
+                {(() => {
+                  const telegramMessages = commHistory
+                    .filter((rec) => rec.provider === 'telegram_bot' || rec.executionPath === 'telegram_bot')
+                    .slice(0, 6);
+                  if (telegramMessages.length === 0) return null;
+                  return (
+                    <div className="space-y-1 pt-1">
+                      <div className="text-[10px] font-medium uppercase tracking-wide text-slate-400">
+                        Recent Telegram Messages ({telegramMessages.length})
+                      </div>
+                      <div className="space-y-1 max-h-40 overflow-y-auto pr-1">
+                        {telegramMessages.map((tm) => (
+                          <div
+                            key={tm.id}
+                            className="p-2 rounded-lg bg-[#18181F] border border-white/10 flex items-start justify-between gap-2 text-[11px]"
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+                                <span
+                                  className={
+                                    tm.direction === 'inbound'
+                                      ? 'text-sky-300 font-medium'
+                                      : 'text-emerald-300 font-medium'
+                                  }
+                                >
+                                  {tm.direction === 'inbound' ? 'From' : 'To'}{' '}
+                                  {tm.participantName || tm.participant}
+                                </span>
+                                <span>·</span>
+                                <span>{new Date(tm.timestamp).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>
+                              </div>
+                              <div className="text-slate-100 whitespace-pre-wrap break-words">{tm.bodyPreview}</div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSmsProvider('telegram');
+                                setSmsTo(tm.participant || tm.sender || '');
+                                setSmsFeedback(null);
+                                setTimeout(() => smsBodyInputRef.current?.focus(), 0);
+                              }}
+                              className="px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-200 text-[10px] shrink-0 cursor-pointer"
+                            >
+                              Reply
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {commsStatus?.telegram?.lastError && (
                   <div className="text-[10px] text-amber-300">{commsStatus.telegram.lastError}</div>
@@ -2324,7 +2510,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Routes through Telegram Bot, paired Android phone, Twilio, or GAS relay with explicit send approval.
+                  Routes through Telegram Bot, paired Android phone, Twilio, or GAS relay. Preview optional before sending.
                 </p>
                 <form onSubmit={handleSendSms} className="space-y-1.5">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
@@ -2347,20 +2533,32 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                     </select>
                   </div>
                   <textarea
+                    ref={smsBodyInputRef}
                     rows={2}
                     value={smsBody}
                     onChange={(e) => setSmsBody(e.target.value)}
                     placeholder="Write message..."
                     className="w-full bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
                   />
-                  <button
-                    type="submit"
-                    disabled={isSendingSms || isLoadingCommsPreview || !smsTo.trim() || !smsBody.trim()}
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    <span>{isLoadingCommsPreview ? 'Preparing Review...' : 'Review & Send'}</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={isSendingSms || !smsTo.trim() || !smsBody.trim()}
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>{isSendingSms ? 'Sending...' : 'Send Message'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSendingSms || isLoadingCommsPreview || !smsTo.trim() || !smsBody.trim()}
+                      onClick={() => requestSendPreview('sms')}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-slate-200 rounded-lg text-xs cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>{isLoadingCommsPreview ? 'Preparing...' : 'Preview'}</span>
+                    </button>
+                  </div>
                 </form>
                 {smsFeedback && <div className="text-[11px] text-cyan-300">{smsFeedback}</div>}
               </div>

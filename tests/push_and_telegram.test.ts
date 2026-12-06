@@ -25,9 +25,11 @@ import {
   runReminderMonitorTick
 } from '../reminders_engine.js';
 import {
+  deleteTelegramWebhook,
   dispatchReminderTelegramNotifications,
   getTelegramBotStatus,
   getTelegramWebhookSecret,
+  isAiStudioAuthProxyUrl,
   isTelegramChatIdAllowed,
   pollTelegramUpdates,
   processTelegramWebhookUpdate,
@@ -236,45 +238,92 @@ describe('Web Push VAPID & Telegram Bot Transport', () => {
     }
   });
 
-  it('fails closed when no numeric chat_id allowlist is configured (bot token alone never permits access)', async () => {
+  it('auto-pairs first numeric chat ID on inbound message while keeping outbound fail-closed beforehand and locking out strangers afterward', async () => {
     process.env.TELEGRAM_BOT_TOKEN = '123456:fake-test-token-for-unit-test';
-    // Even if someone passes a non-numeric handle, strict numeric allowlist must remain empty and fail closed
+    // Non-numeric handle entries must still be ignored so allowlist remains empty and awaiting owner pair
     process.env.TELEGRAM_ALLOWED_CHAT_IDS = '@random_username,not-a-number';
 
-    let fetchCalled = false;
-    const spyFetch: typeof fetch = async () => {
-      fetchCalled = true;
-      return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
-    };
+    const initialStatus = getTelegramBotStatus(tmpBaseDir);
+    assert.equal(initialStatus.configured, true);
+    assert.equal(initialStatus.allowlistConfigured, false);
+    assert.equal(initialStatus.allowlistEnforced, true);
+    assert.equal(initialStatus.awaitingOwnerPair, true);
+    assert.equal(initialStatus.inboundReady, false);
+    assert.equal(isTelegramChatIdAllowed('99887766', tmpBaseDir), false);
 
-    assert.equal(isTelegramChatIdAllowed('99887766'), false);
-    assert.equal(startTelegramPollingLoop({ onMessage: () => {}, customBaseDir: tmpBaseDir }), false);
-
-    const pollBlocked = await pollTelegramUpdates({
-      fetchImpl: spyFetch,
-      customBaseDir: tmpBaseDir,
-      onMessage: () => {
-        throw new Error('onMessage must never execute when allowlist is empty');
-      }
-    });
-    assert.equal(pollBlocked.ok, false);
-    assert.equal(pollBlocked.received.length, 0);
-    assert.equal(fetchCalled, false);
-
+    // Outbound sends remain fail-closed until a numeric chat ID is paired/configured
+    let outboundFetchCalled = false;
     const sendBlocked = await sendTelegramBotMessage({
       chatId: '99887766',
       text: 'Should be blocked fail-closed',
-      fetchImpl: spyFetch,
+      fetchImpl: async () => {
+        outboundFetchCalled = true;
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      },
       customBaseDir: tmpBaseDir
     });
     assert.equal(sendBlocked.ok, false);
     assert.equal(sendBlocked.status, 403);
-    assert.equal(fetchCalled, false);
+    assert.equal(outboundFetchCalled, false);
 
-    const status = getTelegramBotStatus(tmpBaseDir);
-    assert.equal(status.allowlistConfigured, false);
-    assert.equal(status.allowlistEnforced, true);
-    assert.equal(status.inboundReady, false);
+    // Non-numeric chat ID cannot auto-pair; first valid numeric chat ID pairs as owner, second is rejected
+    const pairedFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          result: [
+            {
+              update_id: 1,
+              message: {
+                message_id: 10,
+                chat: { id: '@not_numeric' },
+                from: { id: 10, first_name: 'BadHandle' },
+                text: '/start',
+                date: 1700000000
+              }
+            },
+            {
+              update_id: 2,
+              message: {
+                message_id: 11,
+                chat: { id: 77665544 },
+                from: { id: 77665544, first_name: 'Owner' },
+                text: '/start',
+                date: 1700000001
+              }
+            },
+            {
+              update_id: 3,
+              message: {
+                message_id: 12,
+                chat: { id: 11223344 },
+                from: { id: 11223344, first_name: 'Stranger' },
+                text: 'Hijack attempt',
+                date: 1700000002
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    const pollRes = await pollTelegramUpdates({
+      fetchImpl: pairedFetch,
+      customBaseDir: tmpBaseDir
+    });
+    assert.equal(pollRes.ok, true);
+    assert.equal(pollRes.received.length, 1);
+    assert.equal(pollRes.received[0].chatId, '77665544');
+    assert.equal(pollRes.ignoredUnauthorized, 2);
+
+    const afterPairStatus = getTelegramBotStatus(tmpBaseDir);
+    assert.equal(afterPairStatus.awaitingOwnerPair, false);
+    assert.equal(afterPairStatus.inboundReady, true);
+    assert.equal(afterPairStatus.allowlistConfigured, true);
+    assert.equal(isTelegramChatIdAllowed('77665544', tmpBaseDir), true);
+    assert.equal(isTelegramChatIdAllowed('11223344', tmpBaseDir), false);
+    assert.equal(startTelegramPollingLoop({ onMessage: () => {}, customBaseDir: tmpBaseDir }), true);
+    stopTelegramPollingLoop();
   });
 
   it('enforces numeric chat-ID allowlist on inbound/outbound and gates Telegram tools under explicit_approval_external', async () => {
@@ -513,10 +562,10 @@ describe('Web Push VAPID & Telegram Bot Transport', () => {
     process.env.TELEGRAM_BOT_TOKEN = '123456:fake-test-token-for-unit-test';
     process.env.TELEGRAM_DEFAULT_CHAT_ID = '99887766';
 
-    const secret = getTelegramWebhookSecret();
+    const secret = getTelegramWebhookSecret(tmpBaseDir);
     assert.ok(secret.length >= 16);
-    assert.equal(verifyTelegramWebhookRequestSecret(secret), true);
-    assert.equal(verifyTelegramWebhookRequestSecret('wrong-secret'), false);
+    assert.equal(verifyTelegramWebhookRequestSecret(secret, tmpBaseDir), true);
+    assert.equal(verifyTelegramWebhookRequestSecret('wrong-secret', tmpBaseDir), false);
 
     // Non-allowlisted chat via webhook is ignored before onMessage runs
     let deliveredCount = 0;
@@ -602,5 +651,216 @@ describe('Web Push VAPID & Telegram Bot Transport', () => {
     assert.equal(whCalls[0].body.url, 'https://larua.example.com/api/comms/telegram/webhook');
     assert.equal(whCalls[0].body.secret_token, secret);
     assert.equal(getTelegramBotStatus(tmpBaseDir).webhookConfigured, true);
+  });
+
+  it('supports stored telegram_config.json botToken for webhook registration, secret verification, and first-message webhook auto-pair', async () => {
+    const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'larua-tg-autopair-'));
+    try {
+      const { saveTelegramConfig } = await import('../telegram_bridge.js');
+      saveTelegramConfig({ botToken: '987654:stored-config-token-xyz' }, cfgDir);
+
+      const secret = getTelegramWebhookSecret(cfgDir);
+      assert.ok(secret.length >= 16);
+      assert.equal(verifyTelegramWebhookRequestSecret(secret, cfgDir), true);
+
+      const statusBefore = getTelegramBotStatus(cfgDir);
+      assert.equal(statusBefore.configured, true);
+      assert.equal(statusBefore.awaitingOwnerPair, true);
+      assert.equal(statusBefore.inboundReady, false);
+
+      const whReg = await registerTelegramWebhook({
+        webhookUrl: 'https://larua.example.com/api/comms/telegram/webhook',
+        customBaseDir: cfgDir,
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ ok: true, result: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          })
+      });
+      assert.equal(whReg.ok, true);
+
+      // First numeric chat ID auto-pairs via webhook
+      const firstRes = await processTelegramWebhookUpdate(
+        {
+          update_id: 901,
+          message: {
+            message_id: 91,
+            chat: { id: 88776655 },
+            from: { id: 88776655, first_name: 'Owner' },
+            text: '/start',
+            date: 1700000200
+          }
+        },
+        { customBaseDir: cfgDir }
+      );
+      assert.equal(firstRes.ok, true);
+      assert.equal(firstRes.accepted, true);
+      assert.equal(getTelegramBotStatus(cfgDir).inboundReady, true);
+      assert.equal(isTelegramChatIdAllowed('88776655', cfgDir), true);
+
+      // Different numeric chat ID is rejected afterward
+      const strangerRes = await processTelegramWebhookUpdate(
+        {
+          update_id: 902,
+          message: {
+            message_id: 92,
+            chat: { id: 44332211 },
+            from: { id: 44332211, first_name: 'Stranger' },
+            text: 'Hello',
+            date: 1700000205
+          }
+        },
+        { customBaseDir: cfgDir }
+      );
+      assert.equal(strangerRes.accepted, false);
+      assert.equal(strangerRes.ignoredUnauthorized, true);
+    } finally {
+      fs.rmSync(cfgDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects AI Studio auth-proxy webhooks and auto-clears conflicting webhooks on poll without dropping pending messages', async () => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456:fake-test-token-for-unit-test';
+
+    assert.equal(
+      isAiStudioAuthProxyUrl('https://ais-dev-abc123.us-west1.run.app/api/comms/telegram/webhook'),
+      true
+    );
+    assert.equal(
+      isAiStudioAuthProxyUrl('https://ais-pre-xyz789.us-west1.run.app/api/comms/telegram/webhook'),
+      true
+    );
+    assert.equal(
+      isAiStudioAuthProxyUrl('https://larua.example.com/api/comms/telegram/webhook'),
+      false
+    );
+
+    let setWebhookCalled = false;
+    const previewReg = await registerTelegramWebhook({
+      webhookUrl: 'https://ais-dev-abc123.us-west1.run.app/api/comms/telegram/webhook',
+      customBaseDir: tmpBaseDir,
+      fetchImpl: async () => {
+        setWebhookCalled = true;
+        return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+      }
+    });
+    assert.equal(previewReg.ok, false);
+    assert.equal(setWebhookCalled, false);
+
+    // Case 1: Stale ais-dev-* webhookUrl saved in telegram_state.json -> cleaned up BEFORE getUpdates
+    fs.writeFileSync(
+      path.join(tmpBaseDir, 'telegram_state.json'),
+      JSON.stringify({
+        lastUpdateId: 0,
+        processedUpdateIds: [],
+        webhookUrl: 'https://ais-dev-abc123.us-west1.run.app/api/comms/telegram/webhook'
+      }),
+      'utf8'
+    );
+
+    const calls1: Array<{ url: string; dropPending?: boolean }> = [];
+    const pollWithStaleWh = await pollTelegramUpdates({
+      customBaseDir: tmpBaseDir,
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls1.push({ url, dropPending: body?.drop_pending_updates });
+        if (url.includes('/deleteWebhook')) {
+          return new Response(JSON.stringify({ ok: true, result: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [
+              {
+                update_id: 2001,
+                message: {
+                  message_id: 1,
+                  chat: { id: 55667788 },
+                  from: { id: 55667788, first_name: 'Will' },
+                  text: '/start',
+                  date: 1700000300
+                }
+              }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    });
+    assert.equal(pollWithStaleWh.ok, true);
+    assert.equal(pollWithStaleWh.received.length, 1);
+    assert.equal(pollWithStaleWh.received[0].chatId, '55667788');
+    assert.ok(calls1[0].url.includes('/deleteWebhook'));
+    assert.equal(calls1[0].dropPending, false);
+    assert.ok(calls1[1].url.includes('/getUpdates'));
+    assert.equal(getTelegramBotStatus(tmpBaseDir).webhookConfigured, false);
+    assert.equal(getTelegramBotStatus(tmpBaseDir).inboundReady, true);
+
+    // Case 2: Telegram returns HTTP 409 webhook conflict even without local webhookUrl -> deletes webhook & retries getUpdates
+    const calls2: string[] = [];
+    let firstGetUpdates = true;
+    const poll409 = await pollTelegramUpdates({
+      customBaseDir: tmpBaseDir,
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        calls2.push(url);
+        if (url.includes('/deleteWebhook')) {
+          return new Response(JSON.stringify({ ok: true, result: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (firstGetUpdates) {
+          firstGetUpdates = false;
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error_code: 409,
+              description: "Conflict: can't use getUpdates method while webhook is active; use deleteWebhook to delete the webhook first"
+            }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [
+              {
+                update_id: 2002,
+                message: {
+                  message_id: 2,
+                  chat: { id: 55667788 },
+                  from: { id: 55667788, first_name: 'Will' },
+                  text: 'Are you online?',
+                  date: 1700000310
+                }
+              }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    });
+    assert.equal(poll409.ok, true);
+    assert.equal(poll409.received.length, 1);
+    assert.equal(poll409.received[0].text, 'Are you online?');
+    assert.equal(calls2.length, 3);
+    assert.ok(calls2[0].includes('/getUpdates'));
+    assert.ok(calls2[1].includes('/deleteWebhook'));
+    assert.ok(calls2[2].includes('/getUpdates'));
+
+    const delDirect = await deleteTelegramWebhook({
+      customBaseDir: tmpBaseDir,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ ok: true, result: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+    });
+    assert.equal(delDirect.ok, true);
   });
 });
