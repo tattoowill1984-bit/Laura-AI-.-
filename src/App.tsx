@@ -51,7 +51,8 @@ import {
   Mail,
   Volume2,
   VolumeX,
-  Sliders
+  Sliders,
+  BookOpen
 } from 'lucide-react';
 import { UnifiedMemoryVaultView } from './components/UnifiedMemoryVaultView';
 import { PortableContinuityView } from './components/PortableContinuityView';
@@ -216,7 +217,7 @@ export default function App() {
   const [showMemoryVault, setShowMemoryVault] = useState(false);
   const [drawerPanel, setDrawerPanel] = useState<'continuity' | 'operations' | null>(null);
   const [hasOpenedOperations, setHasOpenedOperations] = useState(false);
-  const [operationsInitialTab, setOperationsInitialTab] = useState<'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime'>('comms');
+  const [operationsInitialTab, setOperationsInitialTab] = useState<'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime' | 'learning'>('comms');
   const [operationsOpenNonce, setOperationsOpenNonce] = useState(0);
   const [isRunningHeartbeat, setIsRunningHeartbeat] = useState(false);
   const [googleUserEmail, setGoogleUserEmail] = useState<string | null>(null);
@@ -1048,7 +1049,8 @@ export default function App() {
             payload?.type === 'assistant_notice' ||
             payload?.type === 'cycle_completed' ||
             payload?.type === 'engine_disconnection' ||
-            payload?.type === 'heartbeat_recorded'
+            payload?.type === 'heartbeat_recorded' ||
+            payload?.type === 'autonomous_learning_cycle'
           ) {
             refreshBriefing();
             if (payload?.type === 'cycle_completed') {
@@ -1893,6 +1895,20 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setShowMenu(false);
+                    setOperationsInitialTab('learning');
+                    setOperationsOpenNonce((n) => n + 1);
+                    setHasOpenedOperations(true);
+                    setDrawerPanel('operations');
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                >
+                  <BookOpen className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Autonomous Learning</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMenu(false);
                     setProviderSaveNote(null);
                     setShowVoiceProviderModal(true);
                     void refreshCapabilityProviders();
@@ -2429,6 +2445,10 @@ export default function App() {
                     onRemindersChanged={(all) =>
                       setDueReminders(all.filter((r) => r.status === 'triggered'))
                     }
+                    onReviewInChat={(prompt) => {
+                      setDrawerPanel(null);
+                      void handleSendMessage(prompt);
+                    }}
                   />
                 </div>
               )}

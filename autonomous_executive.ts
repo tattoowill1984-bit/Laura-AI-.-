@@ -55,9 +55,14 @@ import { listReasoningEngines } from './swappable_engine.js';
 import {
   distillExplorationFinding,
   executeFollowThroughCycle,
+  loadFollowUpStore,
   publishAssistantNotice,
   runSituationalObservationPass
 } from './assistant_followup_engine.js';
+import {
+  loadAutonomousLearningState,
+  runAutonomousLearningCycle
+} from './autonomous_learning_engine.js';
 import { runProactiveLogisticsScan } from './logistics_planner.js';
 import {
   runProactiveInboundTriage,
@@ -577,7 +582,53 @@ export async function executeAutonomousBackgroundPulse(
     );
 
     let explorationStoredKey: string | undefined;
+    let learningCycleSummary: string | undefined;
+    const isTestEnv = process.env.NODE_ENV === 'test';
+    const learningState = !options.customBaseDir ? loadAutonomousLearningState() : null;
+    const hasDueLearningTarget = Boolean(
+      learningState?.targets.some(
+        (t) =>
+          t.status === 'queued' &&
+          (!t.notBefore || (Number.isFinite(Date.parse(t.notBefore)) && nowMs >= Date.parse(t.notBefore)))
+      )
+    );
+
     if (
+      !isTestEnv &&
+      !options.customBaseDir &&
+      data.isAutonomousRunning &&
+      learningState?.enabled &&
+      learningState.autoLearnInBackground &&
+      (hasDueLearningTarget || cycleNumber % 5 === 0)
+    ) {
+      try {
+        const learningCycle = await runAutonomousLearningCycle({
+          geminiClient: aiClient || null,
+          allowWeb: true,
+          allowSecondOpinion: true,
+          nowMs
+        });
+        if (learningCycle) {
+          webEngaged = learningCycle.evidence.some(
+            (e) => e.sourceType === 'web_search' || e.sourceType === 'web_browse'
+          );
+          explorationStoredKey = learningCycle.consolidation?.portableNoteKey;
+          learningCycleSummary = `Autonomous learning #${learningCycle.cycleNumber} "${learningCycle.topic}" (${learningCycle.status}, ${learningCycle.evaluation?.independentScore ?? 0}/100)`;
+          actionsTaken.push(learningCycleSummary);
+          executiveEvents.emit('autonomous_learning_cycle', learningCycle);
+          if (learningCycle.report?.noticeId) {
+            const fuStore = loadFollowUpStore();
+            const createdNotice = fuStore.notices.find((n) => n.id === learningCycle.report!.noticeId);
+            if (createdNotice) {
+              executiveEvents.emit('assistant_notice', [createdNotice]);
+            }
+          }
+        }
+      } catch {
+        // Handled cleanly; keep executive cycle resilient
+      }
+    } else if (
+      !isTestEnv &&
       !options.customBaseDir &&
       data.isAutonomousRunning &&
       emergentConcepts.length > 0 &&
@@ -614,16 +665,23 @@ export async function executeAutonomousBackgroundPulse(
 
     stages.push({
       stageKey: 'autonomous_grounding',
-      label: 'Autonomous Web Gateway & Grounding Audit',
-      subsystem: 'Autonomous Web Gateway',
+      label: 'Autonomous Learning & Web Grounding',
+      subsystem: 'Autonomous Learning & Web Gateway',
       status: 'completed',
       latencyMs: Date.now() - s3Start,
-      details: explorationStoredKey
+      details: learningCycleSummary
+        ? learningCycleSummary
+        : explorationStoredKey
         ? `Explored & distilled grounded web findings into "${explorationStoredKey}"`
         : webEngaged
         ? `Autonomously explored live web index for conceptual grounding`
         : `SSRF barriers active, 0 security leaks, ${webStatus.efficiencyEngine.hitRatePercent}% cache hit rate`,
-      data: { webEngaged, explorationStoredKey, totalRequests: webStatus.efficiencyEngine.totalRequests }
+      data: {
+        webEngaged,
+        explorationStoredKey,
+        learningCycleSummary,
+        totalRequests: webStatus.efficiencyEngine.totalRequests
+      }
     });
 
     // -------------------------------------------------------------

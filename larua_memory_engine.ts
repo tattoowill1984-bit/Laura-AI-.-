@@ -100,7 +100,7 @@ export function sanitizeMemoryContent(text: string): string {
   cleaned = cleaned.replace(/(larua_(?:admin|oper|insp|sess)_[a-f0-9]{16,})/gi, '[REDACTED_SECRET]');
   cleaned = cleaned.replace(/(bearer\s+)[a-zA-Z0-9_\-\.]{8,}/gi, '$1[REDACTED_SECRET]');
   cleaned = cleaned.replace(
-    /((?:LOCAL_LLM_API_KEY|LARUA_BRIDGE_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|password|secret)\s*[:=]\s*['"]?)[^\s'",]{4,}/gi,
+    /((?:LOCAL_LLM_API_KEY|LARUA_BRIDGE_API_KEY|CUSTOM_GEMINI_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|password|secret)\s*[:=]\s*['"]?)[^\s'",]{4,}/gi,
     '$1[REDACTED_SECRET]'
   );
 
@@ -109,6 +109,7 @@ export function sanitizeMemoryContent(text: string): string {
     process.env.LOCAL_LLM_API_KEY,
     process.env.LARUA_BRIDGE_API_KEY,
     process.env.OPENAI_API_KEY,
+    process.env.CUSTOM_GEMINI_API_KEY,
     process.env.GEMINI_API_KEY
   ];
   for (const secretVal of runtimeSecrets) {

@@ -126,7 +126,8 @@ export interface ActionReceipt {
     | 'judgment_eval'
     | 'vision_analyze'
     | 'audio_transcribe'
-    | 'speech_synthesize';
+    | 'speech_synthesize'
+    | 'autonomous_learning';
   actor: string;
   capabilityUsed: string;
   riskLevel: 'low' | 'medium' | 'high';
@@ -1884,7 +1885,8 @@ export type AssistantNoticeCategory =
   | 'sms_received'
   | 'email_received'
   | 'schedule_conflict'
-  | 'logistics_readiness';
+  | 'logistics_readiness'
+  | 'autonomous_learning_report';
 
 export interface AssistantNotice {
   id: string;
@@ -2364,5 +2366,160 @@ export interface LogisticsReadinessBrief {
   }>;
   summaryLine: string;
 }
+
+// -------------------------------------------------------------
+// AUTONOMOUS LEARNING LOOP (DEEP RESEARCH)
+// -------------------------------------------------------------
+
+export type LearningTargetSource =
+  | 'user_explicit'
+  | 'contradiction_branch'
+  | 'emergent_awareness'
+  | 'reflection_directive'
+  | 'knowledge_gap'
+  | 'followup_continuation';
+
+export type LearningStageName =
+  | 'learning_target'
+  | 'bounded_plan'
+  | 'evidence_collection'
+  | 'test_or_comparison'
+  | 'independent_evaluation'
+  | 'memory_consolidation'
+  | 'receipt_and_report'
+  | 'followup_or_stop';
+
+export type LearningStageStatus = 'pending' | 'running' | 'completed' | 'skipped' | 'stopped';
+
+export interface LearningStageRecord {
+  stage: LearningStageName;
+  label: string;
+  status: LearningStageStatus;
+  startedAt: string;
+  completedAt?: string;
+  latencyMs: number;
+  summary: string;
+}
+
+export interface LearningEvidenceItem {
+  id: string;
+  sourceType: 'web_search' | 'web_browse' | 'memory' | 'century_belief' | 'workspace_file';
+  title: string;
+  url?: string;
+  domain?: string;
+  excerpt: string;
+  trustScore: number; // 0..1
+  retrievedAt: string;
+}
+
+export interface LearningComparisonRow {
+  criterion: string;
+  candidateA: string;
+  candidateB: string;
+  winnerOrNote: string;
+}
+
+export interface LearningHypothesisTestResult {
+  mode: 'sandbox_assertion' | 'empirical_comparison' | 'dialectical_check';
+  hypothesis: string;
+  passed: boolean;
+  sandboxStdout?: string;
+  sandboxReturnValue?: string;
+  sandboxError?: string;
+  comparisonRows?: LearningComparisonRow[];
+  contradictionProtocol?: ContradictionProtocol;
+  confidenceDelta: number;
+}
+
+export interface LearningEvaluationResult {
+  independentScore: number; // 0..100
+  sufficiencyMet: boolean;
+  rigorNotes: string[];
+  unresolvedGaps: string[];
+  criticProvider?: string;
+  criticExcerpt?: string;
+  shouldConsolidate: boolean;
+  recommendedNextAction: 'stop_complete' | 'follow_up' | 'stop_insufficient_evidence';
+  stopReason: string;
+}
+
+export interface LearningCycleRecord {
+  id: string;
+  cycleNumber: number;
+  targetId: string;
+  topic: string;
+  questionOrHypothesis: string;
+  source: LearningTargetSource;
+  depth: number;
+  maxDepth: number;
+  status: 'running' | 'completed' | 'followup_scheduled' | 'stopped' | 'failed';
+  startedAt: string;
+  completedAt?: string;
+  stages: LearningStageRecord[];
+  plan?: {
+    queries: string[];
+    urlsToInspect: string[];
+    comparisonCriteria: string[];
+    verificationMethod: 'sandbox_assertion' | 'empirical_comparison' | 'dialectical_check';
+    stopCondition: string;
+    maxEvidenceItems: number;
+  };
+  evidence: LearningEvidenceItem[];
+  testResult?: LearningHypothesisTestResult;
+  evaluation?: LearningEvaluationResult;
+  consolidation?: {
+    consolidated: boolean;
+    retainedMemoryKeys: string[];
+    portableNoteKey?: string;
+    historicalSeq?: number;
+    contradictionBranched?: boolean;
+    reason: string;
+  };
+  report?: {
+    headline: string;
+    executiveSummary: string;
+    keyFindings: string[];
+    receiptId?: string;
+    noticeId?: string;
+  };
+  followup?: {
+    decision: 'follow_up' | 'stop';
+    reason: string;
+    nextTargetId?: string;
+    nextCommitmentId?: string;
+    scheduledFor?: string;
+  };
+}
+
+export interface LearningTargetItem {
+  id: string;
+  topic: string;
+  questionOrHypothesis: string;
+  source: LearningTargetSource;
+  priority: number; // 1..100
+  depth: number;
+  maxDepth: number;
+  verificationCode?: string;
+  urlsToInspect?: string[];
+  status: 'queued' | 'running' | 'completed' | 'stopped';
+  createdAt: string;
+  updatedAt: string;
+  notBefore?: string;
+  lastCycleId?: string;
+}
+
+export interface AutonomousLearningState {
+  enabled: boolean;
+  autoLearnInBackground: boolean;
+  maxDepthDefault: number;
+  cooldownMinutesPerTopic: number;
+  totalCyclesRun: number;
+  totalConsolidated: number;
+  lastCycleAt?: string;
+  topicCooldowns: Record<string, string>;
+  targets: LearningTargetItem[];
+  cycles: LearningCycleRecord[];
+}
+
 
 

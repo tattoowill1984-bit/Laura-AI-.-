@@ -277,4 +277,73 @@ describe('Unified Memory Service & Century Memory Expansion', () => {
     assert.equal(secondSummary.migratedLongTerm, 0);
     assert.equal(secondSummary.migratedKnowledgeBase, 0);
   });
+
+  it('6. UnifiedMemoryService: normalizes millisecond ISO timestamps during remember() and legacy migration', () => {
+    const msTmpDir = path.resolve(
+      process.cwd(),
+      '.sovereign_state',
+      `test_ums_ms_${crypto.randomBytes(4).toString('hex')}`
+    );
+    fs.mkdirSync(msTmpDir, { recursive: true });
+    try {
+      fs.writeFileSync(
+        path.join(msTmpDir, 'unified_memory.json'),
+        JSON.stringify({
+          version: '2.0.0',
+          items: [
+            {
+              id: 'ms_u1',
+              type: 'VERIFIED_FACT',
+              key: 'ms_fact_key',
+              content: 'Unified memory item with millisecond timestamp.',
+              createdAt: '2026-12-07T13:34:26.106Z'
+            }
+          ]
+        })
+      );
+      fs.writeFileSync(
+        path.join(msTmpDir, 'long_term_memory.json'),
+        JSON.stringify([
+          {
+            id: 'ms_ltm1',
+            key: 'ms_ltm_key',
+            content: 'Long-term memory item with millisecond timestamp.',
+            createdAt: '2026-12-07T13:34:26.106Z'
+          }
+        ])
+      );
+      fs.writeFileSync(
+        path.join(msTmpDir, 'knowledge_base.json'),
+        JSON.stringify({
+          version: '2.0.0',
+          items: [
+            {
+              id: 'ms_kb1',
+              category: 'fact',
+              key: 'ms_kb_key',
+              statement: 'Knowledge base item with millisecond timestamp.',
+              createdAt: '2026-12-07T13:34:26.147Z'
+            }
+          ]
+        })
+      );
+
+      const ums = new UnifiedMemoryService(msTmpDir);
+      const summary = ums.migrateLegacyMemoryFiles();
+      assert.equal(summary.migratedUnified, 1);
+      assert.equal(summary.migratedLongTerm, 1);
+      assert.equal(summary.migratedKnowledgeBase, 1);
+      assert.equal(summary.totalMigrated, 3);
+
+      const rem = ums.remember({
+        content: 'Direct remember call with millisecond ISO timestamp.',
+        createdAt: '2026-12-07T13:34:26.987Z'
+      });
+      assert.equal(rem.createdAt, '2026-12-07T13:34:26Z');
+    } finally {
+      closeWorkspaceCenturySystem();
+      fs.rmSync(msTmpDir, { recursive: true, force: true });
+    }
+  });
 });
+

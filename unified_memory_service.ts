@@ -90,6 +90,36 @@ function nowUtcIso(): string {
   return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
+function normalizeCenturyTs(raw?: unknown): string {
+  if (raw === undefined || raw === null || raw === '') {
+    return ts(nowUtcIso());
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return ts(nowUtcIso());
+    if (/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?$/.test(trimmed)) {
+      return ts(trimmed);
+    }
+    const parsedMs = Date.parse(trimmed);
+    if (!Number.isNaN(parsedMs)) {
+      return ts(new Date(parsedMs).toISOString().replace(/\.\d{3}Z$/, 'Z'));
+    }
+    return ts(trimmed);
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return ts(new Date(raw).toISOString().replace(/\.\d{3}Z$/, 'Z'));
+  }
+  return ts(String(raw));
+}
+
+function normalizeLegacyMigrationTs(raw?: unknown): string {
+  try {
+    return normalizeCenturyTs(raw);
+  } catch {
+    return ts(nowUtcIso());
+  }
+}
+
 // ----------------------------------------------------------------------------
 // Unified Memory Service Class
 // ----------------------------------------------------------------------------
@@ -114,7 +144,7 @@ export class UnifiedMemoryService {
       throw new Error('remember requires non-empty content');
     }
 
-    const createdAt = ts(input.createdAt || nowUtcIso());
+    const createdAt = normalizeCenturyTs(input.createdAt);
     const layer: LayerName = input.layer === 'foundational' ? 'semantic' : (input.layer || 'semantic');
     const origin = input.origin || 'user_interaction';
     const trustState = input.trustState || 'verified';
@@ -339,7 +369,7 @@ export class UnifiedMemoryService {
                   : item.type === 'CONVERSATION_CONTEXT'
                   ? 'episodic'
                   : 'semantic';
-              const crAt = item.createdAt ? ts(item.createdAt) : ts(nowUtcIso());
+              const crAt = normalizeLegacyMigrationTs(item.createdAt);
               mem.ingestRecord(recId, layer, item.content, 'migration_unified_memory', crAt, 'verified', null);
 
               if (item.key) {
@@ -372,7 +402,7 @@ export class UnifiedMemoryService {
             const existing = mem.readRecord(recId);
             if (!existing) {
               const layer: LayerName = 'semantic';
-              const crAt = item.createdAt ? ts(item.createdAt) : ts(nowUtcIso());
+              const crAt = normalizeLegacyMigrationTs(item.createdAt);
               mem.ingestRecord(recId, layer, item.content, 'migration_long_term_memory', crAt, 'verified', null);
 
               if (item.key) {
@@ -413,7 +443,7 @@ export class UnifiedMemoryService {
                   : item.category === 'experience'
                   ? 'episodic'
                   : 'semantic';
-              const crAt = item.createdAt ? ts(item.createdAt) : ts(nowUtcIso());
+              const crAt = normalizeLegacyMigrationTs(item.createdAt);
               mem.ingestRecord(recId, layer, statement, 'migration_knowledge_base', crAt, 'verified', null);
 
               if (item.key) {

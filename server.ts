@@ -142,6 +142,7 @@ import {
   recordGeminiQuotaError,
   getQuotaRemainingCooldownSec,
   sanitizeProviderErrorMessage,
+  resolveGeminiApiKey,
   type ClassifiedProviderError
 } from './gemini_quota_guard';
 import { synthesizeSovereignIntelligenceResponse } from './sovereign_intelligence_synthesizer';
@@ -154,6 +155,7 @@ import {
   ASSISTANT_CAPABILITY_TOOL_DECLARATIONS,
   PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
   UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
+  AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
   TELEGRAM_TOOL_DECLARATIONS,
   dispatchChatAutonomyTool,
   dispatchCompanionChatTool,
@@ -161,6 +163,16 @@ import {
   loadOrCreateBridgeTokens,
   authenticateToken
 } from './larua_control_bridge';
+import {
+  buildAutonomousLearningPromptContext,
+  deleteLearningCycle,
+  loadAutonomousLearningState,
+  queueLearningTarget,
+  runAutonomousLearningCycle,
+  stopOrDeleteLearningTarget,
+  toggleAutonomousLearning,
+  triggerFollowupLearningCycle
+} from './autonomous_learning_engine';
 import { executeCoordinatedGoal } from './assistant_coordinator';
 import {
   buildLogisticsReadinessBrief,
@@ -441,14 +453,20 @@ process.on('unhandledRejection', (reason) => {
 
 // Initialize Gemini Client Lazily (must precede boot bootstrap block)
 let genAiClient: GoogleGenAI | null = null;
+let genAiClientKey = '';
 function getGenAI(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return null;
-  if (!genAiClient) {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
+    genAiClient = null;
+    genAiClientKey = '';
+    return null;
+  }
+  if (!genAiClient || genAiClientKey !== apiKey) {
     genAiClient = new GoogleGenAI({
       apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
     });
+    genAiClientKey = apiKey;
   }
   return genAiClient;
 }
@@ -1647,7 +1665,7 @@ async function startServer() {
         },
         research: {
           name: 'Deep Research',
-          focus: 'Act as a rigorous research analyst. Prioritize primary sources, explicit verified citations, multi-angle cross-verification, and structured executive briefings.'
+          focus: 'Act as a rigorous autonomous research & learning analyst. For substantive research, comparison, or verification requests, invoke larua_autonomous_learning (action: run_cycle) to execute the 8-stage pipeline (learning target -> bounded research plan -> evidence collection -> sandbox test/comparison -> independent evaluation -> gated memory consolidation -> receipt/report -> follow-up/stop), cite primary sources transparently, preserve competing dialectical branches, and never claim unverified facts.'
         },
         analyst: {
           name: 'Document Analyst',
@@ -1881,6 +1899,8 @@ ${perceptionEnvironmentBlock}
 ${temporalBlock}
 
 ${assistantBriefingContext}
+
+${buildAutonomousLearningPromptContext()}
 
 ${reflectionContext}
 
@@ -2385,13 +2405,23 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
 
       // Prioritize active swappable Gemini tier using strictly active/connected models + configured fallback order
       const connState = loadLlmConnectionState();
+      const discoveredGeminiTextModels = (connState.discoveredCandidates || [])
+        .filter(
+          (c) =>
+            c &&
+            c.costTier === 'free_tier_cloud' &&
+            c.modelName.startsWith('gemini-') &&
+            !/image|tts|transcribe|live|omni|embedding|2\.5|2\.0|1\.5/i.test(c.modelName)
+        )
+        .map((c) => c.modelName);
       const candidateModels = resolveGeminiCandidateModels({
         activeEngineProfile,
         activeModelName: connState.activeModelName,
         fallbackOrder: connState.fallbackOrder,
         autoFallbackEnabled: connState.autoFallbackEnabled,
         nasTopModel,
-        requestedEngineId
+        requestedEngineId,
+        discoveredModels: discoveredGeminiTextModels
       });
       const providerFailures: ClassifiedProviderError[] = [];
       const hasOpenAiCompatibleConfigured =
@@ -2457,7 +2487,8 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         ...TELEGRAM_TOOL_DECLARATIONS,
         ...ASSISTANT_CAPABILITY_TOOL_DECLARATIONS,
         ...PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
-        ...UNIFIED_COORDINATOR_TOOL_DECLARATIONS
+        ...UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
+        ...AUTONOMOUS_LEARNING_TOOL_DECLARATIONS
       ];
 
       const openAiTools = allChatToolDeclarations.map((decl: any) => ({
@@ -4418,6 +4449,169 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       res.json({ success: true, task });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err?.message || 'Failed to resolve task question' });
+    }
+  });
+
+  // Autonomous Learning Loop Endpoints
+  app.get('/api/learning/state', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      const state = loadAutonomousLearningState();
+      res.json({ success: true, state });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to load autonomous learning state' });
+    }
+  });
+
+  app.post('/api/learning/run', async (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Running an autonomous learning cycle requires OPERATE authorization.'
+        });
+      }
+      const body = req.body || {};
+      const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
+      const targetId = typeof body.targetId === 'string' ? body.targetId.trim() : '';
+      const autoPick = Boolean(body.autoPick);
+      if (!topic && !targetId && !autoPick) {
+        return res.status(400).json({
+          success: false,
+          error: 'Provide a topic, targetId, or autoPick: true'
+        });
+      }
+      const cycle = await runAutonomousLearningCycle({
+        targetId: targetId || undefined,
+        topic: topic || undefined,
+        questionOrHypothesis:
+          typeof body.questionOrHypothesis === 'string' ? body.questionOrHypothesis : undefined,
+        verificationCode: typeof body.verificationCode === 'string' ? body.verificationCode : undefined,
+        urlsToInspect: Array.isArray(body.urlsToInspect) ? body.urlsToInspect.map(String) : undefined,
+        maxDepth: typeof body.maxDepth === 'number' ? body.maxDepth : undefined,
+        geminiClient: getGenAI(),
+        allowWeb: body.allowWeb !== false,
+        allowSecondOpinion: body.allowSecondOpinion !== false
+      });
+      if (cycle) {
+        executiveEvents.emit('autonomous_learning_cycle', cycle);
+      }
+      res.json({ success: true, cycle, state: loadAutonomousLearningState() });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to execute learning cycle' });
+    }
+  });
+
+  app.post('/api/learning/targets', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Queuing a learning target requires OPERATE authorization.'
+        });
+      }
+      const body = req.body || {};
+      const target = queueLearningTarget({
+        topic: String(body.topic || ''),
+        questionOrHypothesis:
+          typeof body.questionOrHypothesis === 'string' ? body.questionOrHypothesis : undefined,
+        verificationCode: typeof body.verificationCode === 'string' ? body.verificationCode : undefined,
+        urlsToInspect: Array.isArray(body.urlsToInspect) ? body.urlsToInspect.map(String) : undefined,
+        maxDepth: typeof body.maxDepth === 'number' ? body.maxDepth : undefined,
+        priority: typeof body.priority === 'number' ? body.priority : undefined,
+        source: 'user_explicit'
+      });
+      res.json({ success: true, target, state: loadAutonomousLearningState() });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to queue learning target' });
+    }
+  });
+
+  app.post('/api/learning/toggle', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Updating autonomous learning settings requires OPERATE authorization.'
+        });
+      }
+      const body = req.body || {};
+      const state = toggleAutonomousLearning({
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        autoLearnInBackground:
+          typeof body.autoLearnInBackground === 'boolean' ? body.autoLearnInBackground : undefined,
+        maxDepthDefault: typeof body.maxDepthDefault === 'number' ? body.maxDepthDefault : undefined,
+        cooldownMinutesPerTopic:
+          typeof body.cooldownMinutesPerTopic === 'number' ? body.cooldownMinutesPerTopic : undefined
+      });
+      res.json({ success: true, state });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to toggle autonomous learning' });
+    }
+  });
+
+  app.post('/api/learning/cycles/:id/followup', async (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Triggering a learning follow-up requires OPERATE authorization.'
+        });
+      }
+      const cycle = await triggerFollowupLearningCycle(req.params.id, {
+        geminiClient: getGenAI()
+      });
+      if (cycle) {
+        executiveEvents.emit('autonomous_learning_cycle', cycle);
+      }
+      res.json({ success: true, cycle, state: loadAutonomousLearningState() });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to trigger learning follow-up' });
+    }
+  });
+
+  app.delete('/api/learning/targets/:id', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Stopping or removing a learning target requires OPERATE authorization.'
+        });
+      }
+      const mode = req.query.mode === 'delete' ? 'delete' : 'stop';
+      const ok = stopOrDeleteLearningTarget(req.params.id, mode);
+      if (!ok) {
+        return res.status(404).json({ success: false, error: 'Learning target not found' });
+      }
+      res.json({ success: true, state: loadAutonomousLearningState() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to update learning target' });
+    }
+  });
+
+  app.delete('/api/learning/cycles/:id', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Deleting a learning cycle requires OPERATE authorization.'
+        });
+      }
+      const ok = deleteLearningCycle(req.params.id);
+      if (!ok) {
+        return res.status(404).json({ success: false, error: 'Learning cycle not found' });
+      }
+      res.json({ success: true, state: loadAutonomousLearningState() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to delete learning cycle' });
     }
   });
 
@@ -8473,12 +8667,20 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       } catch {}
     };
 
+    const onLearningCycle = (cycle: any) => {
+      try {
+        res.write(`data: ${JSON.stringify({ type: 'autonomous_learning_cycle', cycle })}\n\n`);
+        if (typeof (res as any).flush === 'function') (res as any).flush();
+      } catch {}
+    };
+
     executiveEvents.on('cycle_completed', onCycle);
     executiveEvents.on('state_change', onStateChange);
     executiveEvents.on('reminders_triggered', onRemindersTriggered);
     executiveEvents.on('assistant_notice', onAssistantNotice);
     executiveEvents.on('engine_disconnection', onEngineDisconnection);
     executiveEvents.on('heartbeat_recorded', onHeartbeatRecorded);
+    executiveEvents.on('autonomous_learning_cycle', onLearningCycle);
     runtimeBus.on('event', onRuntimeEvent);
 
     req.on('close', () => {
@@ -8488,6 +8690,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       executiveEvents.off('assistant_notice', onAssistantNotice);
       executiveEvents.off('engine_disconnection', onEngineDisconnection);
       executiveEvents.off('heartbeat_recorded', onHeartbeatRecorded);
+      executiveEvents.off('autonomous_learning_cycle', onLearningCycle);
       runtimeBus.off('event', onRuntimeEvent);
     });
   });

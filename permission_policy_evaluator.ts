@@ -45,7 +45,8 @@ const AUTONOMOUS_INTERNAL_TOOLS = new Set([
   'larua_plan_logistics',
   'larua_manage_logistics',
   'larua_get_unified_briefing',
-  'larua_coordinate_workflow'
+  'larua_coordinate_workflow',
+  'larua_autonomous_learning'
 ]);
 
 const OWNER_AUTHORIZED_WORKSPACE_TOOLS = new Set([

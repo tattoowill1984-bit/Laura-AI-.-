@@ -312,3 +312,16 @@ export function resetGeminiQuotaGuard(): void {
   lastQuotaReason = '';
   lastProviderStatus = null;
 }
+
+export function resolveGeminiApiKey(): string {
+  const customKey = (process.env.CUSTOM_GEMINI_API_KEY || '').trim();
+  if (customKey.length > 5 && customKey !== 'MY_GEMINI_API_KEY') {
+    return customKey;
+  }
+  const primaryKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (primaryKey.length > 5 && primaryKey !== 'MY_GEMINI_API_KEY') {
+    return primaryKey;
+  }
+  return '';
+}
+

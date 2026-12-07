@@ -168,6 +168,7 @@ export function scrubSensitiveData(text: string): { scrubbedText: string; redact
     process.env.LOCAL_LLM_API_KEY,
     process.env.LARUA_BRIDGE_API_KEY,
     process.env.OPENAI_API_KEY,
+    process.env.CUSTOM_GEMINI_API_KEY,
     process.env.GEMINI_API_KEY
   ];
   for (const secretVal of runtimeSecrets) {

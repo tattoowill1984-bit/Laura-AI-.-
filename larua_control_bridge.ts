@@ -4109,6 +4109,63 @@ export const UNIFIED_COORDINATOR_TOOL_DECLARATIONS = [
   }
 ];
 
+export const AUTONOMOUS_LEARNING_TOOL_DECLARATIONS = [
+  {
+    name: 'larua_autonomous_learning',
+    description:
+      'Execute or inspect Larua 8-stage Deep Research & Autonomous Learning cycles (Learning target -> bounded research plan -> evidence collection -> sandbox test or empirical comparison -> independent evaluation -> gated memory consolidation -> receipt & user report -> follow-up or stop).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          description:
+            'One of: run_cycle, auto_pick_and_run, queue_target, list_cycles, trigger_followup, toggle_autonomy, stop_target.'
+        },
+        topic: {
+          type: 'STRING',
+          description: 'Research or learning topic (required for run_cycle and queue_target).'
+        },
+        questionOrHypothesis: {
+          type: 'STRING',
+          description: 'Specific hypothesis or research question to test and evaluate.'
+        },
+        verificationCode: {
+          type: 'STRING',
+          description:
+            'Optional pure JavaScript verification script/assertion executed in an isolated node:vm sandbox during Stage 4.'
+        },
+        urlsToInspect: {
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+          description: 'Optional list of up to 3 public HTTP/HTTPS URLs to inspect.'
+        },
+        maxDepth: {
+          type: 'INTEGER',
+          description: 'Maximum bounded follow-up depth (1-4, default 2).'
+        },
+        cycleId: {
+          type: 'STRING',
+          description: 'Cycle ID (for trigger_followup).'
+        },
+        targetId: {
+          type: 'STRING',
+          description: 'Target ID (for stop_target).'
+        },
+        enabled: {
+          type: 'BOOLEAN',
+          description: 'Enable or pause autonomous learning (for toggle_autonomy).'
+        },
+        autoLearnInBackground: {
+          type: 'BOOLEAN',
+          description: 'Enable or disable unprompted background learning cycles (for toggle_autonomy).'
+        }
+      },
+      required: ['action']
+    }
+  }
+];
+
 export async function dispatchCompanionChatTool(
   toolName: string,
   rawArgs: any,
@@ -5046,6 +5103,114 @@ export async function dispatchCompanionChatTool(
           success: result.success
         });
         return { success: true, data: result };
+      }
+
+      case 'larua_autonomous_learning': {
+        const action = typeof args.action === 'string' ? args.action.trim() : '';
+        const baseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+        const learner = await import('./autonomous_learning_engine.js');
+
+        if (action === 'list_cycles') {
+          const state = learner.loadAutonomousLearningState(baseDir);
+          return { success: true, data: state };
+        }
+        if (action === 'toggle_autonomy') {
+          const updated = learner.toggleAutonomousLearning(
+            {
+              enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
+              autoLearnInBackground:
+                typeof args.autoLearnInBackground === 'boolean' ? args.autoLearnInBackground : undefined,
+              maxDepthDefault: typeof args.maxDepth === 'number' ? args.maxDepth : undefined
+            },
+            baseDir
+          );
+          return { success: true, data: updated };
+        }
+        if (action === 'queue_target') {
+          const topic = typeof args.topic === 'string' ? args.topic.trim() : '';
+          if (!topic) {
+            return { success: false, error: 'INVALID_ARGUMENTS: "topic" is required for queue_target' };
+          }
+          const target = learner.queueLearningTarget(
+            {
+              topic,
+              questionOrHypothesis:
+                typeof args.questionOrHypothesis === 'string' ? args.questionOrHypothesis : undefined,
+              verificationCode: typeof args.verificationCode === 'string' ? args.verificationCode : undefined,
+              urlsToInspect: Array.isArray(args.urlsToInspect) ? args.urlsToInspect.map(String) : undefined,
+              maxDepth: typeof args.maxDepth === 'number' ? args.maxDepth : undefined,
+              source: 'user_explicit'
+            },
+            baseDir
+          );
+          return { success: true, data: { target } };
+        }
+        if (action === 'stop_target') {
+          const targetId = typeof args.targetId === 'string' ? args.targetId.trim() : '';
+          if (!targetId) {
+            return { success: false, error: 'INVALID_ARGUMENTS: "targetId" is required for stop_target' };
+          }
+          const stopped = learner.stopOrDeleteLearningTarget(targetId, 'stop', baseDir);
+          return stopped
+            ? { success: true, data: { stopped: true, targetId } }
+            : { success: false, error: `Learning target not found: ${targetId}` };
+        }
+        if (action === 'trigger_followup') {
+          const cycleId = typeof args.cycleId === 'string' ? args.cycleId.trim() : '';
+          if (!cycleId) {
+            return { success: false, error: 'INVALID_ARGUMENTS: "cycleId" is required for trigger_followup' };
+          }
+          const cycle = await learner.triggerFollowupLearningCycle(cycleId, {
+            geminiClient: options?.geminiClient || null,
+            customBaseDir: baseDir
+          });
+          return { success: true, data: { cycle } };
+        }
+        if (action === 'run_cycle' || action === 'auto_pick_and_run') {
+          const topic = typeof args.topic === 'string' ? args.topic.trim() : '';
+          if (action === 'run_cycle' && !topic && !args.targetId) {
+            return {
+              success: false,
+              error: 'INVALID_ARGUMENTS: "topic" or "targetId" is required for run_cycle'
+            };
+          }
+          const cycle = await learner.runAutonomousLearningCycle({
+            targetId: typeof args.targetId === 'string' ? args.targetId : undefined,
+            topic: topic || undefined,
+            questionOrHypothesis:
+              typeof args.questionOrHypothesis === 'string' ? args.questionOrHypothesis : undefined,
+            verificationCode: typeof args.verificationCode === 'string' ? args.verificationCode : undefined,
+            urlsToInspect: Array.isArray(args.urlsToInspect) ? args.urlsToInspect.map(String) : undefined,
+            maxDepth: typeof args.maxDepth === 'number' ? args.maxDepth : undefined,
+            geminiClient: options?.geminiClient || null,
+            customBaseDir: baseDir
+          });
+          logBridgeAudit({
+            clientIdentity,
+            clientIp,
+            requestedOperation: `COMPANION_TOOL [larua_autonomous_learning] (${action})`,
+            requiredPermission: 'OPERATE',
+            clientPermission: 'OPERATE',
+            decision: 'GRANTED',
+            details: {
+              cycleId: cycle?.id,
+              topic: cycle?.topic,
+              score: cycle?.evaluation?.independentScore,
+              consolidated: cycle?.consolidation?.consolidated
+            },
+            durationMs: Date.now() - startTime,
+            success: true
+          });
+          return { success: true, data: { cycle } };
+        }
+
+        return {
+          success: false,
+          error:
+            'INVALID_ARGUMENTS: action must be run_cycle, auto_pick_and_run, queue_target, list_cycles, trigger_followup, toggle_autonomy, or stop_target'
+        };
       }
 
       default:

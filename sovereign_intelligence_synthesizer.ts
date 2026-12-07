@@ -15,6 +15,7 @@ import {
   getLastGeminiProviderStatus,
   getQuotaRemainingCooldownSec,
   isGeminiQuotaExhausted,
+  resolveGeminiApiKey,
   type ClassifiedProviderError
 } from './gemini_quota_guard.js';
 import { loadLlmConnectionState } from './llm_connection_manager.js';
@@ -1119,12 +1120,33 @@ export async function synthesizeSovereignIntelligenceResponse(
     }
   }
 
+  const INTERNAL_SYSTEM_KEYS = new Set([
+    'identity_engine_profile',
+    'executive_sovereignty_mandate',
+    'resilience_policy',
+    'project_technical_stack',
+    'non_averaging_dialectics',
+    'identity_core',
+    'grounding_capability',
+    'anti_consensus_principle',
+    'ssrf_ethical_sandbox_boundary'
+  ]);
+  const isInternalRecordKey = (key: string) =>
+    INTERNAL_SYSTEM_KEYS.has(key) ||
+    key.startsWith('autonomous_fact_') ||
+    key.startsWith('autonomous_inference_') ||
+    key === 'user_directive_about_me';
+  const isArchitectureInquiry =
+    /\b(how|what|explain|describe|show|tell me about)\b[\s\S]{0,60}\b(architecture|stack|subsystem|mandate|system design|protocol|engine)\b/i.test(
+      lower
+    );
+
   // Query Century Memory safely (never expose private encrypted ciphertext or quarantined/erased beliefs as facts)
   let centurySummaryLines: string[] = [];
   let strongCenturySummaryLines: string[] = [];
   let centuryIntegrityLine = '';
   try {
-    const century = getCenturyMemorySystem();
+    const century = getCenturyMemorySystem(context?.diagnosticContext?.customBaseDir);
     const hitIds = century.searchIndex(cleanPrompt, 4);
     const nowIso = nowUtcTs();
 
@@ -1156,9 +1178,14 @@ export async function synthesizeSovereignIntelligenceResponse(
       const rec = century.readRecord(id);
       if (rec && !rec.encrypted && !rec.quarantinedAt) {
         const line = `- [${rec.layer}] (${rec.recordId}): ${rec.content}`;
-        centurySummaryLines.push(line);
-        if (isStrongCenturyContentMatch(rec.content)) {
-          strongCenturySummaryLines.push(line);
+        const isInternalRec =
+          isInternalRecordKey(rec.recordId) ||
+          Array.from(INTERNAL_SYSTEM_KEYS).some((k) => rec.recordId.includes(k));
+        if (isArchitectureInquiry || !isInternalRec) {
+          centurySummaryLines.push(line);
+          if (isStrongCenturyContentMatch(rec.content)) {
+            strongCenturySummaryLines.push(line);
+          }
         }
       } else {
         const sum = century.getSummary(id);
@@ -1173,6 +1200,7 @@ export async function synthesizeSovereignIntelligenceResponse(
     }
 
     for (const topic of century.listTopics()) {
+      const isInternalTopic = isInternalRecordKey(topic);
       const topicParts = topic
         .toLowerCase()
         .split(/[:_\-\s/]+/)
@@ -1187,7 +1215,9 @@ export async function synthesizeSovereignIntelligenceResponse(
           if (!b.encrypted && b.conclusion !== '[erased]') {
             const line = `- [belief ${b.topic}, conf ${Math.round(b.confidence * 100)}%]: ${b.conclusion}`;
             centurySummaryLines.push(line);
-            strongCenturySummaryLines.push(line);
+            if (isArchitectureInquiry || !isInternalTopic) {
+              strongCenturySummaryLines.push(line);
+            }
           }
         }
       }
@@ -1199,25 +1229,11 @@ export async function synthesizeSovereignIntelligenceResponse(
     // Non-fatal if Century storage unavailable
   }
 
-  const INTERNAL_SYSTEM_KEYS = new Set([
-    'identity_engine_profile',
-    'executive_sovereignty_mandate',
-    'resilience_policy',
-    'project_technical_stack',
-    'non_averaging_dialectics',
-    'identity_core',
-    'grounding_capability',
-    'anti_consensus_principle',
-    'ssrf_ethical_sandbox_boundary'
-  ]);
-  const isInternalRecordKey = (key: string) =>
-    INTERNAL_SYSTEM_KEYS.has(key) ||
-    key.startsWith('autonomous_fact_') ||
-    key.startsWith('autonomous_inference_') ||
-    key === 'user_directive_about_me';
-
   const unifiedHits = searchMemories({ query: cleanPrompt, status: 'active', limit: 6 });
-  const sixTierSlice = retrieveSixTierMemorySlice(cleanPrompt, { limitPerTier: 4 });
+  const sixTierSlice = retrieveSixTierMemorySlice(cleanPrompt, {
+    customBaseDir: context?.diagnosticContext?.customBaseDir,
+    limitPerTier: 4
+  });
   const kbHits = queryKnowledgeBase({ query: cleanPrompt, limit: 4 });
 
   // 7.8 Honest answer when user asks how Larua knows or verifies who they are
@@ -1330,11 +1346,6 @@ export async function synthesizeSovereignIntelligenceResponse(
   }
 
   // 9. High-confidence knowledge-grounded response (strictly calibrated to 0..100 score scale so weak keyword hits never hijack open questions)
-  const isArchitectureInquiry =
-    /\b(how|what|explain|describe|show|tell me about)\b[\s\S]{0,60}\b(architecture|stack|subsystem|mandate|system design|protocol|engine)\b/i.test(
-      lower
-    );
-
   const directFacts: string[] = [];
   for (const h of unifiedHits.slice(0, 3)) {
     const isInternalKey = isInternalRecordKey(h.item.key);
@@ -1407,7 +1418,7 @@ function buildContextAwareFallbackResponse(
   const lastGem = getLastGeminiProviderStatus();
   const cooldownSec = getQuotaRemainingCooldownSec();
   const engines = listReasoningEngines();
-  const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 5);
+  const hasGeminiKey = Boolean(resolveGeminiApiKey().length > 5);
   const briefing = getAssistantBriefingSnapshot(baseDir);
 
   let statusHeading = 'Local deterministic operation';

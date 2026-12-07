@@ -46,11 +46,13 @@ import {
   Download,
   Smartphone,
   Activity,
-  ShieldCheck
+  ShieldCheck,
+  BookOpen
 } from 'lucide-react';
 import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 import { clearGoogleAccessToken, getGoogleAuthHeaders } from '../lib/googleWorkspaceAuth';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { AutonomousLearningPanel } from './AutonomousLearningPanel';
 
 interface GmailSummaryItem {
   id: string;
@@ -64,7 +66,7 @@ interface GmailSummaryItem {
   unread: boolean;
 }
 
-type OperationsSubTab = 'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime';
+type OperationsSubTab = 'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime' | 'learning';
 
 const OPS_DRAFT_STORAGE_KEY = 'larua_ops_drafts_v1';
 
@@ -116,6 +118,7 @@ interface BoundedOperationsViewProps {
   onGmailServerStatusChange?: (connected: boolean) => void;
   onGoogleSignIn?: () => Promise<void> | void;
   onGoogleSignOut?: () => Promise<void> | void;
+  onReviewInChat?: (prompt: string) => void;
 }
 
 export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
@@ -127,7 +130,8 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   gmailServerConnected,
   onGmailServerStatusChange,
   onGoogleSignIn,
-  onGoogleSignOut
+  onGoogleSignOut,
+  onReviewInChat
 }) => {
   const initialDrafts = useRef<StoredOpsDrafts>(readStoredOpsDrafts()).current;
   const lastOpenNonceRef = useRef<number>(openRequestNonce);
@@ -1348,6 +1352,19 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
             <ListChecks className="w-3.5 h-3.5" />
             <span>Tasks</span>
             <span className="font-mono text-[10px] opacity-80">({tasks.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('learning')}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              subTab === 'learning'
+                ? 'bg-purple-600 border-purple-500 text-white'
+                : 'bg-white/5 border-white/10 text-slate-300 hover:bg-white/10'
+            }`}
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>Learning</span>
           </button>
 
           <button
@@ -3613,6 +3630,11 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {/* SUBTAB 8: AUTONOMOUS LEARNING */}
+      {subTab === 'learning' && (
+        <AutonomousLearningPanel onReviewInChat={onReviewInChat} />
       )}
     </div>
   );

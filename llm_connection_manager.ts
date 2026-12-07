@@ -35,6 +35,7 @@ import {
   isQuotaError,
   recordGeminiProviderStatus,
   recordGeminiQuotaError,
+  resolveGeminiApiKey,
   sanitizeProviderErrorMessage
 } from './gemini_quota_guard.js';
 import { dispatchCompanionChatTool, COMPANION_CHAT_TOOL_DECLARATIONS } from './larua_control_bridge.js';
@@ -203,7 +204,7 @@ function isLoopbackUrl(parsed: URL): boolean {
 
 function createGeminiClient(customClient?: GoogleGenAI | null): GoogleGenAI | null {
   if (customClient) return customClient;
-  const key = (process.env.GEMINI_API_KEY || '').trim();
+  const key = resolveGeminiApiKey();
   if (key.length <= 5) return null;
   return new GoogleGenAI({
     apiKey: key,
@@ -281,8 +282,8 @@ export async function discoverAvailableModels(options: {
     candidates.push(c);
   };
 
-  // A. Google Gemini discovery (server-side GEMINI_API_KEY only)
-  const hasGeminiKey = Boolean((process.env.GEMINI_API_KEY || '').trim().length > 5) || Boolean(options.geminiClient);
+  // A. Google Gemini discovery (server-side GEMINI_API_KEY / CUSTOM_GEMINI_API_KEY only)
+  const hasGeminiKey = Boolean(resolveGeminiApiKey().length > 5) || Boolean(options.geminiClient);
   const ai = createGeminiClient(options.geminiClient);
   let geminiLiveListed = false;
 
@@ -440,7 +441,7 @@ function resolveCandidateFromState(
   if (direct) return direct;
 
   if (candidateIdOrEngineId === 'gemini-4-hydrogen' || candidateIdOrEngineId === 'gemini-3.1-flash-lite') {
-    const hasKey = Boolean((process.env.GEMINI_API_KEY || '').trim().length > 5);
+    const hasKey = Boolean(resolveGeminiApiKey().length > 5);
     return {
       candidateId: `gemini:${candidateIdOrEngineId}`,
       engineId: candidateIdOrEngineId,
@@ -510,7 +511,7 @@ export function evaluateModelCandidate(
   const compatible = VALID_REASONING_ENGINES.includes(candidate.engineId) && candidate.capabilities.text;
 
   if (candidate.engineId === 'gemini-4-hydrogen' || candidate.engineId === 'gemini-3.1-flash-lite') {
-    const hasKey = Boolean((process.env.GEMINI_API_KEY || '').trim().length > 5);
+    const hasKey = Boolean(resolveGeminiApiKey().length > 5);
     credentialsSatisfied = hasKey;
     if (!hasKey) {
       available = false;

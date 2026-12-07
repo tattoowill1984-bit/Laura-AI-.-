@@ -44,7 +44,7 @@ interface AssistantHubPanelProps {
   onCommitmentDone: (id: string) => void;
   onNoticeAction: (id: string, action: 'acknowledged' | 'dismissed') => void;
   onConnectGmail: () => void;
-  onOpenOperationsDrawer: (tab?: 'tasks' | 'logistics' | 'comms' | 'continuity' | 'runtime') => void;
+  onOpenOperationsDrawer: (tab?: 'tasks' | 'logistics' | 'comms' | 'continuity' | 'runtime' | 'learning') => void;
 }
 
 export const AssistantHubPanel: React.FC<AssistantHubPanelProps> = ({

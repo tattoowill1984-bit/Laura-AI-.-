@@ -23,6 +23,7 @@ import {
   isQuotaError,
   recordGeminiProviderStatus,
   recordGeminiQuotaError,
+  resolveGeminiApiKey,
   type ClassifiedProviderError,
   type ProviderFailureCategory
 } from './gemini_quota_guard.js';
@@ -117,7 +118,7 @@ export function resolveSafeModelName(rawModel: string | undefined, fallback: str
 }
 
 export function listReasoningEngines(options: { customLocalUrl?: string } = {}): ReasoningEngineDescriptor[] {
-  const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 5);
+  const hasGeminiKey = Boolean(resolveGeminiApiKey().length > 5);
   const geminiQuotaExhausted = isGeminiQuotaExhausted();
   const cooldownSec = getQuotaRemainingCooldownSec();
   const lastGeminiStatus = getLastGeminiProviderStatus();
@@ -373,14 +374,21 @@ export function resolveGeminiCandidateModels(options: {
   autoFallbackEnabled?: boolean;
   nasTopModel?: string;
   requestedEngineId?: string;
+  discoveredModels?: string[];
 }): string[] {
-  const defaultModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+  const defaultModels = [
+    'gemini-4-hydrogen',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash'
+  ];
   const isValidGeminiModel = (m?: string): m is string =>
     Boolean(
       m &&
         m.startsWith('gemini-') &&
         !isCredentialLikeModelValue(m) &&
-        !/gemini-1\.5|gemini-2\.0/i.test(m)
+        !/gemini-1\.5|gemini-2\.0|gemini-2\.5-flash/i.test(m)
     );
 
   const primaryList: string[] = [];
@@ -410,10 +418,13 @@ export function resolveGeminiCandidateModels(options: {
     (id): id is 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite' =>
       id === 'gemini-4-hydrogen' || id === 'gemini-3.1-flash-lite'
   );
+  const validDiscovered = Array.isArray(options.discoveredModels)
+    ? options.discoveredModels.filter((m) => isValidGeminiModel(m))
+    : [];
   const validNas = isValidGeminiModel(options.nasTopModel) ? [options.nasTopModel] : [];
 
   return Array.from(
-    new Set([...primaryList, ...configuredGeminiFallbacks, ...defaultModels, ...validNas])
+    new Set([...primaryList, ...configuredGeminiFallbacks, ...defaultModels, ...validDiscovered, ...validNas])
   );
 }
 
@@ -868,11 +879,12 @@ async function callGeminiWithFallback(
     };
   }
 
+  const resolvedGeminiKey = resolveGeminiApiKey();
   const ai =
     geminiClient ||
-    (process.env.GEMINI_API_KEY
+    (resolvedGeminiKey
       ? new GoogleGenAI({
-          apiKey: process.env.GEMINI_API_KEY,
+          apiKey: resolvedGeminiKey,
           httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
         })
       : null);
@@ -1286,6 +1298,16 @@ export async function executeSwappableReasoningTurn(
           : engineCandidate;
       const geminiModels: string[] =
         preferredModel !== engineCandidate ? [preferredModel, engineCandidate] : [engineCandidate];
+      if (
+        allowFallback &&
+        engineCandidate === 'gemini-3.1-flash-lite'
+      ) {
+        for (const extraModel of ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash']) {
+          if (!geminiModels.includes(extraModel)) {
+            geminiModels.push(extraModel);
+          }
+        }
+      }
       const gemAttempt = await callGeminiWithFallback(
         geminiModels,
         input.prompt,

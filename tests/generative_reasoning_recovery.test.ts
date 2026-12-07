@@ -672,4 +672,81 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
     assert.ok(listReminders().some((r) => r.id === rem.reminder.id));
     deleteReminder(rem.reminder.id);
   });
+
+  it('13. Cascades past HTTP 503 high-demand on gemini-4-hydrogen and gemini-3.1-flash-lite to live gemini-3.5-flash', async () => {
+    process.env.GEMINI_API_KEY = 'AIzaSyFakeHighDemandCascadeTestKey123456';
+
+    const candidates = resolveGeminiCandidateModels({
+      activeEngineProfile: 'gemini-4-hydrogen',
+      activeModelName: 'gemini-4-hydrogen',
+      fallbackOrder: ['gemini-3.1-flash-lite', 'local-openai-compatible', 'deterministic-manifest-engine'],
+      autoFallbackEnabled: true,
+      discoveredModels: ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-2.5-flash']
+    });
+    assert.equal(candidates[0], 'gemini-4-hydrogen');
+    assert.equal(candidates[1], 'gemini-3.1-flash-lite');
+    assert.ok(candidates.includes('gemini-3.5-flash'));
+    assert.ok(candidates.includes('gemini-3.5-flash-lite'));
+    assert.ok(candidates.includes('gemini-3.6-flash'));
+    assert.equal(candidates.includes('gemini-2.5-flash'), false);
+
+    const streamingAttempts: string[] = [];
+    const mockStreamingAi: any = {
+      models: {
+        generateContentStream: async (req: any) => {
+          streamingAttempts.push(req.model);
+          if (req.model === 'gemini-4-hydrogen' || req.model === 'gemini-3.1-flash-lite') {
+            const err: any = new Error('{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}');
+            err.status = 503;
+            throw err;
+          }
+          return makeStream([{ text: 'Streaming recovered via gemini-3.5-flash.' }]);
+        }
+      }
+    };
+
+    const streamResult = await executeGeminiStreamingTurn({
+      ai: mockStreamingAi,
+      candidateModels: candidates,
+      baseContents: [{ role: 'user', parts: [{ text: 'Whats up' }] }],
+      systemInstruction: 'Test',
+      temperature: 0.7,
+      thinkingLevel: ThinkingLevel.LOW,
+      isSearchInquiry: false,
+      tools: [],
+      executeTool: async () => ({ success: true })
+    });
+
+    assert.equal(streamResult.streamedSuccessfully, true);
+    assert.equal(streamResult.successfulEngine, 'gemini-3.5-flash');
+    assert.deepEqual(streamingAttempts, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-3.5-flash']);
+
+    const swappableAttempts: string[] = [];
+    const mockSwappableAi: any = {
+      models: {
+        generateContent: async (req: any) => {
+          swappableAttempts.push(req.model);
+          if (req.model === 'gemini-4-hydrogen' || req.model === 'gemini-3.1-flash-lite') {
+            const err: any = new Error('HTTP 503 UNAVAILABLE: high demand');
+            err.status = 503;
+            throw err;
+          }
+          return { text: 'Swappable turn recovered on gemini-3.5-flash.' };
+        }
+      }
+    };
+
+    const swappableTurn = await executeSwappableReasoningTurn({
+      prompt: 'Explain current health status',
+      engineId: 'gemini-4-hydrogen',
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockSwappableAi
+    });
+
+    assert.equal(swappableTurn.usedFallback, true);
+    assert.equal(swappableTurn.modelUsed, 'gemini-3.5-flash');
+    assert.ok(swappableTurn.responseText.includes('Swappable turn recovered on gemini-3.5-flash.'));
+    assert.deepEqual(swappableAttempts, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-3.5-flash']);
+  });
 });
+
