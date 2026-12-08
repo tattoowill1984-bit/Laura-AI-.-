@@ -46,7 +46,8 @@ const AUTONOMOUS_INTERNAL_TOOLS = new Set([
   'larua_manage_logistics',
   'larua_get_unified_briefing',
   'larua_coordinate_workflow',
-  'larua_autonomous_learning'
+  'larua_autonomous_learning',
+  'larua_bluetooth_manage'
 ]);
 
 const OWNER_AUTHORIZED_WORKSPACE_TOOLS = new Set([
@@ -247,6 +248,12 @@ export function classifyToolTier(toolName: string, toolArgs?: Record<string, any
   }
   if (OWNER_AUTHORIZED_WORKSPACE_TOOLS.has(toolName)) {
     return 'owner_authorized_workspace';
+  }
+  if (toolName === 'larua_bluetooth_manage') {
+    const btAction = String(toolArgs?.action || '').toLowerCase();
+    return btAction === 'write_characteristic'
+      ? 'owner_authorized_workspace'
+      : 'autonomous_internal';
   }
   if (AUTONOMOUS_INTERNAL_TOOLS.has(toolName)) {
     return 'autonomous_internal';

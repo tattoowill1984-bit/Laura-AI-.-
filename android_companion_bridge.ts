@@ -312,6 +312,7 @@ export function recordCompanionHeartbeat(
     isCharging?: boolean;
     networkType?: string;
     phoneNumber?: string;
+    capabilities?: string[];
   } = {},
   customBaseDir?: string
 ): { success: boolean; device?: AndroidCompanionDevice; error?: string } {
@@ -330,6 +331,9 @@ export function recordCompanionHeartbeat(
   if (telemetry.phoneNumber) {
     const norm = normalizePhoneNumber(telemetry.phoneNumber);
     if (norm) device.phoneNumber = norm;
+  }
+  if (Array.isArray(telemetry.capabilities) && telemetry.capabilities.length > 0) {
+    device.capabilities = Array.from(new Set([...device.capabilities, ...telemetry.capabilities.map(String)]));
   }
   device.updatedAt = new Date().toISOString();
 

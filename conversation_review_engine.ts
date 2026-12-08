@@ -290,6 +290,10 @@ function extractSignalsDeterministically(content: string, role: string): Extract
       /\b(actually|changed my mind|instead of|no longer|switched from|switch to|not anymore|replace .* with)\b/i.test(
         clause
       );
+    const isBehavioralCorrection =
+      /\b(that'?s not (?:what|exactly what) i meant|not what i (?:asked|meant)|stop (?:doing|asking|saying|telling me)|don'?t (?:make me|ask me|tell me)|an assistant (?:that|should|you have to)|can'?t learn|you didn'?t|you missed|why did you (?:ask|say|tell|make|fail|skip|give)|why are you still|fix your)\b/i.test(
+        clause
+      );
 
     // 1. Stated communication or tooling preference
     const prefMatch = clause.match(
@@ -304,11 +308,14 @@ function extractSignalsDeterministically(content: string, role: string): Extract
         ? 'schedule_timing'
         : target;
       signals.push({
-        kind: isCorrection ? 'correction' : 'stated_preference',
+        kind: isCorrection || isBehavioralCorrection ? 'correction' : 'stated_preference',
         normalizedTopic: normalizeTopicKey(topicSeed),
         valueSummary: clause.slice(0, 180),
         verbatimExcerpt: clause.slice(0, 220),
-        polarity: isCorrection || /\b(don'?t|avoid|no longer)\b/i.test(clause) ? 'corrective' : 'affirmative',
+        polarity:
+          isCorrection || isBehavioralCorrection || /\b(don'?t|avoid|no longer)\b/i.test(clause)
+            ? 'corrective'
+            : 'affirmative',
         isExplicitConfirmation: true
       });
       continue;
@@ -362,8 +369,8 @@ function extractSignalsDeterministically(content: string, role: string): Extract
       });
     }
 
-    // 5. Explicit correction / shift in existing context
-    if (isCorrection && !prefMatch && !decisionMatch) {
+    // 5. Explicit correction / behavioral pushback in existing context
+    if ((isCorrection || isBehavioralCorrection) && !prefMatch && !decisionMatch) {
       signals.push({
         kind: 'correction',
         normalizedTopic: normalizeTopicKey(clause),

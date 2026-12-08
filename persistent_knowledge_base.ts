@@ -943,22 +943,43 @@ export function distillInteractionIntoKnowledge(
     setUserPreferenceMemory(`user_pref_${slug}`, userPrompt.trim().slice(0, 200));
   }
 
-  // 3. Problem solving episode -> Record Episodic Experience
-  if (actionsTaken && actionsTaken.length > 0 && modelResponse.length > 200) {
-    if (lower.includes('fix') || lower.includes('build') || lower.includes('investigate') || lower.includes('solve')) {
-      const title = userPrompt.slice(0, 60).trim();
+  // 3. Behavioral correction -> Persist operational guidance in KB
+  const isBehaviorCorrection =
+    /\b(that'?s not (?:what|exactly what) i meant|not what i (?:asked|meant)|stop (?:doing|asking|saying)|don'?t (?:make me|ask me|tell me)|an assistant (?:that|should|you have to)|why did you (?:ask|say|tell|make|fail)|why are you still|fix your)\b/i.test(
+      lower
+    );
+  if (isBehaviorCorrection && trimmed.length >= 12) {
+    const slug = lower.slice(0, 32).replace(/[^a-z0-9]/g, '_').replace(/^_+|_+$/g, '');
+    setUserPreferenceMemory(`user_correction_${slug || 'behavior'}`, trimmed.slice(0, 240));
+  }
+
+  // 4. Substantive executed workflow -> Record concrete Episodic Experience (no boilerplate)
+  if (actionsTaken && actionsTaken.length > 0 && modelResponse.length > 160) {
+    const firstOutcomeSentence =
+      modelResponse
+        .replace(/\s+/g, ' ')
+        .trim()
+        .split(/(?<=[.!?])\s+/)[0]
+        ?.slice(0, 180) || '';
+    const title = userPrompt.slice(0, 60).trim();
+    const meaningfulActions = actionsTaken
+      .filter((a) => !/^Synchronized stream of consciousness/i.test(a))
+      .slice(0, 4);
+    if (meaningfulActions.length > 0 || lower.includes('fix') || lower.includes('build') || lower.includes('investigate') || lower.includes('solve')) {
       addKnowledgeExperience({
-        title: `Resolution: ${title}`,
+        title: `Resolved: ${title}`,
         episodeType: 'task_execution',
         context: userPrompt.slice(0, 300),
-        actionsTaken,
+        actionsTaken: meaningfulActions.length > 0 ? meaningfulActions : actionsTaken.slice(0, 4),
         outcome: 'success',
         lessonsLearned: [
-          `Addressed inquiry "${title}" using sovereign autonomous execution.`,
-          `Executed ${actionsTaken.length} verified operations.`
+          firstOutcomeSentence ? `Outcome: ${firstOutcomeSentence}` : `Completed "${title}"`,
+          ...(meaningfulActions.length > 0
+            ? [`Effective sequence: ${meaningfulActions.join(' -> ')}`]
+            : [])
         ],
-        retrospectiveAnalysis: 'Action plan completed with zero manual confirmations.',
-        confidence: 0.95,
+        retrospectiveAnalysis: `Completed across ${meaningfulActions.length || actionsTaken.length} runtime step(s).`,
+        confidence: 0.9,
         authorityLevel: 'LEVEL_1_EPISODIC_EXPERIENCE'
       });
     }

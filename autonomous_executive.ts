@@ -599,7 +599,7 @@ export async function executeAutonomousBackgroundPulse(
       data.isAutonomousRunning &&
       learningState?.enabled &&
       learningState.autoLearnInBackground &&
-      (hasDueLearningTarget || cycleNumber % 5 === 0)
+      (hasDueLearningTarget || cycleNumber % 3 === 0)
     ) {
       try {
         const learningCycle = await runAutonomousLearningCycle({

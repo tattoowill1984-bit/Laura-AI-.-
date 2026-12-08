@@ -138,6 +138,40 @@ export class LaruaBridgeClient {
     return this.executeTool('delete_memory', { key, hardDelete });
   }
 
+  async getBluetoothStatus() {
+    return this.request('/bluetooth/status', { method: 'GET' });
+  }
+
+  async getBluetoothPeripheral(address: string) {
+    return this.request(`/bluetooth/devices/${encodeURIComponent(address)}`, { method: 'GET' });
+  }
+
+  async executeBluetooth(payload: {
+    action:
+      | 'status'
+      | 'list_devices'
+      | 'gatt_profile'
+      | 'adapter_status'
+      | 'scan'
+      | 'discover_services'
+      | 'read_characteristic'
+      | 'write_characteristic';
+    deviceId?: string;
+    targetAddress?: string;
+    serviceUuid?: string;
+    characteristicUuid?: string;
+    writeValueHex?: string;
+    writeValueText?: string;
+    scanDurationMs?: number;
+    nameFilter?: string;
+    waitMs?: number;
+  }) {
+    return this.request('/bluetooth/execute', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
   async executeTool(action: string, params: Record<string, any> = {}) {
     return this.request('/execute', {
       method: 'POST',

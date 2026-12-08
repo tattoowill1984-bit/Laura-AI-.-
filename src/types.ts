@@ -2373,6 +2373,8 @@ export interface LogisticsReadinessBrief {
 
 export type LearningTargetSource =
   | 'user_explicit'
+  | 'user_correction'
+  | 'turn_failure'
   | 'contradiction_branch'
   | 'emergent_awareness'
   | 'reflection_directive'
@@ -2443,6 +2445,19 @@ export interface LearningEvaluationResult {
   stopReason: string;
 }
 
+export interface LearnedBehavioralRule {
+  id: string;
+  slug: string;
+  trigger: string;
+  rule: string;
+  source: 'user_correction' | 'turn_failure' | 'autonomous_research' | 'workflow_success';
+  confidence: number; // 0..1
+  appliedCount: number;
+  learnedAt: string;
+  updatedAt: string;
+  cycleId?: string;
+}
+
 export interface LearningCycleRecord {
   id: string;
   cycleNumber: number;
@@ -2473,6 +2488,8 @@ export interface LearningCycleRecord {
     portableNoteKey?: string;
     historicalSeq?: number;
     contradictionBranched?: boolean;
+    synthesizedConclusion?: string;
+    learnedRule?: string;
     reason: string;
   };
   report?: {
@@ -2519,7 +2536,109 @@ export interface AutonomousLearningState {
   topicCooldowns: Record<string, string>;
   targets: LearningTargetItem[];
   cycles: LearningCycleRecord[];
+  learnedRules: LearnedBehavioralRule[];
 }
+
+// -------------------------------------------------------------
+// BLUETOOTH / BLE GATT COMPANION BRIDGE
+// -------------------------------------------------------------
+
+export type BluetoothTransport = 'ble' | 'classic' | 'dual' | 'web_bluetooth';
+export type BluetoothJobAction =
+  | 'adapter_status'
+  | 'scan'
+  | 'discover_services'
+  | 'read_characteristic'
+  | 'write_characteristic';
+
+export interface BluetoothGattCharacteristicRecord {
+  uuid: string;
+  properties: string[];
+  descriptors?: string[];
+  valueHex?: string;
+  valueUtf8?: string;
+  lastReadAt?: string;
+}
+
+export interface BluetoothGattServiceRecord {
+  uuid: string;
+  serviceType?: 'primary' | 'secondary';
+  characteristics: BluetoothGattCharacteristicRecord[];
+}
+
+export interface BluetoothDeviceRecord {
+  address: string;
+  name?: string;
+  rssi?: number;
+  bondState?: 'none' | 'bonding' | 'bonded';
+  transport: BluetoothTransport;
+  connectable?: boolean;
+  manufacturerDataHex?: string;
+  advertisedServiceUuids?: string[];
+  sourceDeviceId?: string;
+  sourceDeviceName?: string;
+  lastSeenAt: string;
+  lastGattInspectedAt?: string;
+  gattServices?: BluetoothGattServiceRecord[];
+}
+
+export interface BluetoothAdapterState {
+  enabled: boolean;
+  adapterName?: string;
+  adapterAddress?: string;
+  bleSupported?: boolean;
+  scanSupported?: boolean;
+  bondedDevicesCount?: number;
+  permissionsGranted?: string[];
+}
+
+export interface BluetoothBridgeJob {
+  id: string;
+  deviceId?: string;
+  action: BluetoothJobAction;
+  targetAddress?: string;
+  serviceUuid?: string;
+  characteristicUuid?: string;
+  writeValueHex?: string;
+  scanDurationMs?: number;
+  nameFilter?: string;
+  status: 'queued' | 'in_flight' | 'completed' | 'failed';
+  attempts: number;
+  adapterState?: BluetoothAdapterState;
+  discoveredDevices?: BluetoothDeviceRecord[];
+  gattServices?: BluetoothGattServiceRecord[];
+  readValueHex?: string;
+  readValueUtf8?: string;
+  resultSummary?: string;
+  error?: string;
+  receiptId?: string;
+  queuedAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  updatedAt: string;
+}
+
+export interface BluetoothBridgeStatus {
+  bridgeReady: boolean;
+  pairedBluetoothDevicesCount: number;
+  activeBluetoothDevicesCount: number;
+  queuedJobsCount: number;
+  inFlightJobsCount: number;
+  discoveredPeripheralsCount: number;
+  gattProfilesCount: number;
+  lastScanAt?: string;
+  lastResultAt?: string;
+  devices: BluetoothDeviceRecord[];
+  recentJobs: BluetoothBridgeJob[];
+  companionAdapters: Array<{
+    deviceId: string;
+    name: string;
+    status: string;
+    capabilities: string[];
+    lastSeenAt: string;
+  }>;
+}
+
 
 
 

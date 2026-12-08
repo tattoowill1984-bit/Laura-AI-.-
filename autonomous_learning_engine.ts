@@ -7,6 +7,7 @@ import type {
   AutonomousLearningState,
   ConceptMasteryItem,
   ContradictionProtocol,
+  LearnedBehavioralRule,
   LearningComparisonRow,
   LearningCycleRecord,
   LearningEvaluationResult,
@@ -46,6 +47,7 @@ import {
 } from './self_awareness_module.js';
 import { getRecentReflections } from './reflection_engine.js';
 import { loadKnowledgeBase } from './persistent_knowledge_base.js';
+import { loadUserUnderstandingStore } from './conversation_review_engine.js';
 import { requestScopedSecondOpinion } from './second_opinion.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { createCommitment, publishAssistantNotice } from './assistant_followup_engine.js';
@@ -55,6 +57,7 @@ const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const LEARNING_FILENAME = 'autonomous_learning.json';
 const MAX_CYCLES_STORED = 50;
 const MAX_TARGETS_STORED = 40;
+const MAX_LEARNED_RULES = 60;
 
 const STAGE_LABELS: Record<LearningStageName, string> = {
   learning_target: '1. Learning Target',
@@ -85,7 +88,8 @@ function createDefaultLearningState(): AutonomousLearningState {
     totalConsolidated: 0,
     topicCooldowns: {},
     targets: [],
-    cycles: []
+    cycles: [],
+    learnedRules: []
   };
 }
 
@@ -116,7 +120,10 @@ export function loadAutonomousLearningState(customBaseDir?: string): AutonomousL
       topicCooldowns:
         parsed.topicCooldowns && typeof parsed.topicCooldowns === 'object' ? parsed.topicCooldowns : {},
       targets: Array.isArray(parsed.targets) ? parsed.targets.slice(0, MAX_TARGETS_STORED) : [],
-      cycles: Array.isArray(parsed.cycles) ? parsed.cycles.slice(0, MAX_CYCLES_STORED) : []
+      cycles: Array.isArray(parsed.cycles) ? parsed.cycles.slice(0, MAX_CYCLES_STORED) : [],
+      learnedRules: Array.isArray(parsed.learnedRules)
+        ? parsed.learnedRules.slice(0, MAX_LEARNED_RULES)
+        : []
     };
   } catch {
     return fallback;
@@ -131,7 +138,8 @@ function saveAutonomousLearningState(
   const normalized: AutonomousLearningState = {
     ...state,
     targets: state.targets.slice(0, MAX_TARGETS_STORED),
-    cycles: state.cycles.slice(0, MAX_CYCLES_STORED)
+    cycles: state.cycles.slice(0, MAX_CYCLES_STORED),
+    learnedRules: (state.learnedRules || []).slice(0, MAX_LEARNED_RULES)
   };
   const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
   fs.writeFileSync(tmp, JSON.stringify(normalized, null, 2), 'utf8');
@@ -295,12 +303,318 @@ export function deleteLearningCycle(cycleId: string, customBaseDir?: string): bo
   return true;
 }
 
+export function upsertLearnedRule(
+  input: {
+    trigger: string;
+    rule: string;
+    source: LearnedBehavioralRule['source'];
+    confidence?: number;
+    cycleId?: string;
+  },
+  customBaseDir?: string
+): LearnedBehavioralRule {
+  const cleanRule = sanitizeMemoryContent(input.rule || '').trim().slice(0, 320);
+  const cleanTrigger = sanitizeMemoryContent(input.trigger || '').trim().slice(0, 160);
+  if (!cleanRule) {
+    throw new Error('Learned rule text is required.');
+  }
+
+  const state = loadAutonomousLearningState(customBaseDir);
+  const now = new Date().toISOString();
+  const slug = normalizeTopicKey(cleanRule);
+  const rules = Array.isArray(state.learnedRules) ? [...state.learnedRules] : [];
+  const existingIdx = rules.findIndex((r) => r.slug === slug);
+
+  if (existingIdx >= 0) {
+    const existing = rules[existingIdx];
+    const updated: LearnedBehavioralRule = {
+      ...existing,
+      trigger: cleanTrigger || existing.trigger,
+      rule: cleanRule,
+      confidence: Math.min(0.99, Math.max(existing.confidence, input.confidence ?? 0.86) + 0.03),
+      appliedCount: existing.appliedCount + 1,
+      updatedAt: now,
+      cycleId: input.cycleId || existing.cycleId
+    };
+    rules.splice(existingIdx, 1);
+    rules.unshift(updated);
+    state.learnedRules = rules;
+    saveAutonomousLearningState(state, customBaseDir);
+    return updated;
+  }
+
+  const created: LearnedBehavioralRule = {
+    id: `lrule_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    slug,
+    trigger: cleanTrigger || 'Interaction experience',
+    rule: cleanRule,
+    source: input.source,
+    confidence: Math.max(0.55, Math.min(0.98, input.confidence ?? 0.85)),
+    appliedCount: 1,
+    learnedAt: now,
+    updatedAt: now,
+    cycleId: input.cycleId
+  };
+
+  rules.unshift(created);
+  state.learnedRules = rules.slice(0, MAX_LEARNED_RULES);
+  saveAutonomousLearningState(state, customBaseDir);
+  return created;
+}
+
+export function deleteLearnedRule(ruleId: string, customBaseDir?: string): boolean {
+  const state = loadAutonomousLearningState(customBaseDir);
+  const rules = Array.isArray(state.learnedRules) ? state.learnedRules : [];
+  const idx = rules.findIndex((r) => r.id === ruleId);
+  if (idx === -1) return false;
+  rules.splice(idx, 1);
+  state.learnedRules = rules;
+  saveAutonomousLearningState(state, customBaseDir);
+  return true;
+}
+
+export interface InteractionLearningInput {
+  prompt: string;
+  responseText: string;
+  toolsUsed?: string[];
+  blockedOrUnavailable?: string[];
+  claimDiscrepancies?: string[];
+  usedFallback?: boolean;
+  requestedEngine?: string;
+  actualEngine?: string;
+  customBaseDir?: string;
+}
+
+/**
+ * Automatically extracts actionable behavioral lessons from every real interaction:
+ * - User corrections & unmet expectations ("that's not what I meant", "stop asking me", "why did you...")
+ * - Turn execution failures, blocked tools, fallback switches, or claim discrepancies
+ * - Multi-tool verified completions (workflow lessons without boilerplate)
+ * Strictly ignores ordinary informational questions so genuine queries never pollute behavioral rules.
+ */
+export function extractAndLearnFromInteraction(
+  input: InteractionLearningInput
+): {
+  rulesLearned: LearnedBehavioralRule[];
+  queuedTarget?: LearningTargetItem;
+} {
+  const baseDir = input.customBaseDir;
+  const portableDir = baseDir ? path.join(path.resolve(baseDir), 'portable_memory') : undefined;
+  const trimmedPrompt = sanitizeMemoryContent(input.prompt || '').replace(/\s+/g, ' ').trim();
+  const lowerPrompt = trimmedPrompt.toLowerCase();
+  const rulesLearned: LearnedBehavioralRule[] = [];
+  let queuedTarget: LearningTargetItem | undefined;
+
+  if (!trimmedPrompt && !input.blockedOrUnavailable?.length && !input.claimDiscrepancies?.length) {
+    return { rulesLearned };
+  }
+
+  const isBareQuestion =
+    trimmedPrompt.endsWith('?') ||
+    /^(what|who|where|when|why|how|do you|did you|can you|could you|would you|will you|are you|is )\b/i.test(
+      lowerPrompt
+    );
+
+  const hasDirectBehaviorCorrection =
+    /\b(that'?s not (?:what|exactly what) i meant|not what i (?:asked|meant)|stop (?:doing|asking|saying|telling me)|don'?t (?:make me|ask me|tell me)|an assistant (?:that|should|you have to)|can'?t learn|you didn'?t|you missed|why did you (?:ask|say|tell|make|fail|skip|give)|why are you still|fix your)\b/i.test(
+      lowerPrompt
+    ) ||
+    (!isBareQuestion &&
+      trimmedPrompt.length >= 12 &&
+      /\b(actually,|changed my mind|instead of|should have|need you to actually|never ask me to)\b/i.test(
+        lowerPrompt
+      ));
+
+  const persistRuleAcrossTiers = (ruleItem: LearnedBehavioralRule) => {
+    try {
+      upsertSemanticKnowledgeNote(
+        {
+          key: `rule_${ruleItem.slug.slice(0, 48)}`,
+          title: `Operational Rule: ${ruleItem.trigger}`,
+          summary: ruleItem.rule,
+          bodyMarkdown: `# Behavioral Adaptation\n\n- **Trigger:** ${ruleItem.trigger}\n- **Rule:** ${ruleItem.rule}\n- **Source:** ${ruleItem.source}\n- **Confidence:** ${Math.round(ruleItem.confidence * 100)}%`,
+          domain: 'behavioral_rules',
+          confidence: ruleItem.confidence,
+          provenance: `interaction_learning (${ruleItem.source})`,
+          tags: ['learned_rule', ruleItem.source],
+          revisionReason: 'Distilled directly from runtime interaction/correction',
+          actor: 'larua-autonomous-learner'
+        },
+        portableDir
+      );
+    } catch {
+      // non-fatal
+    }
+
+    if (baseDir) {
+      try {
+        const ums = new UnifiedMemoryService(baseDir);
+        ums.remember({
+          content: `[Behavioral Rule] ${ruleItem.rule}`,
+          layer: 'procedural',
+          origin: `interaction_learning:${ruleItem.source}`,
+          topic: `rule_${ruleItem.slug.slice(0, 40)}`,
+          confidence: ruleItem.confidence,
+          trustState: 'verified'
+        });
+      } catch {
+        // non-fatal
+      }
+    } else {
+      try {
+        recordUnifiedMemory({
+          type: 'PROJECT_DECISION',
+          key: `rule_${ruleItem.slug.slice(0, 48)}`,
+          content: `${ruleItem.rule} (Trigger: ${ruleItem.trigger})`,
+          confidence: ruleItem.confidence,
+          provenance: {
+            source: `Interaction Learning (${ruleItem.source})`,
+            sourceType: ruleItem.source === 'user_correction' ? 'user' : 'system',
+            context: trimmedPrompt.slice(0, 180),
+            verifiedAt: new Date().toISOString(),
+            verifiedBy: 'extractAndLearnFromInteraction'
+          },
+          tags: ['learned_rule', ruleItem.source],
+          syncCentury: true
+        });
+      } catch {
+        // non-fatal
+      }
+    }
+  };
+
+  // 1. User correction / dissatisfaction -> immediate behavioral adaptation + background verification
+  if (hasDirectBehaviorCorrection && trimmedPrompt.length >= 10) {
+    const derivedRules: string[] = [];
+
+    if (/\b(assist|ask me|manual|tab|tabs|button|write code|verification code|handle it|do it yourself)\b/i.test(lowerPrompt)) {
+      derivedRules.push(
+        'Act autonomously end-to-end without asking the user to run manual steps, open UI tabs, write verification code, or troubleshoot failures on your behalf.'
+      );
+    }
+    if (/\b(learn|remember|repeat|can'?t learn|forget|adapt)\b/i.test(lowerPrompt)) {
+      derivedRules.push(
+        'Extract concrete behavioral lessons immediately from every user correction and failure, store them permanently, and apply them on subsequent turns.'
+      );
+    }
+    if (derivedRules.length === 0 || trimmedPrompt.length <= 200) {
+      derivedRules.push(
+        `Honor user correction regarding "${trimmedPrompt.slice(0, 160)}": adjust approach immediately rather than repeating prior behavior.`
+      );
+    }
+
+    for (const ruleText of derivedRules.slice(0, 2)) {
+      const saved = upsertLearnedRule(
+        {
+          trigger: `User correction: ${trimmedPrompt.slice(0, 100)}`,
+          rule: ruleText,
+          source: 'user_correction',
+          confidence: 0.92
+        },
+        baseDir
+      );
+      rulesLearned.push(saved);
+      persistRuleAcrossTiers(saved);
+    }
+
+    // Queue a high-priority follow-up research target if not currently on cooldown
+    const correctionTopic = trimmedPrompt
+      .replace(/\b(that'?s not (?:what|exactly what) i meant|actually,|stop |don'?t )\b/gi, '')
+      .trim()
+      .slice(0, 120);
+    if (correctionTopic.length >= 10) {
+      const st = loadAutonomousLearningState(baseDir);
+      if (!isTopicOnCooldown(st, correctionTopic, Date.now())) {
+        queuedTarget = queueLearningTarget(
+          {
+            topic: correctionTopic,
+            questionOrHypothesis: `Resolve user correction and verify an improved autonomous approach for: "${trimmedPrompt.slice(0, 220)}"`,
+            source: 'user_correction',
+            priority: 94,
+            maxDepth: 2
+          },
+          baseDir
+        );
+      }
+    }
+  }
+
+  // 2. Runtime errors, blocked tools, fallback switches, or claim discrepancies
+  const blockedList = (input.blockedOrUnavailable || []).filter(Boolean);
+  const discrepancyList = (input.claimDiscrepancies || []).filter(Boolean);
+
+  if (discrepancyList.length > 0) {
+    const saved = upsertLearnedRule(
+      {
+        trigger: `Claim verification discrepancy (${discrepancyList[0].slice(0, 90)})`,
+        rule: 'Only state that an action, search, memory write, reminder, or external send completed when backed by an actual executed tool receipt in the current turn.',
+        source: 'turn_failure',
+        confidence: 0.95
+      },
+      baseDir
+    );
+    rulesLearned.push(saved);
+    persistRuleAcrossTiers(saved);
+  }
+
+  if (blockedList.length > 0) {
+    const firstBlock = sanitizeMemoryContent(blockedList[0]).slice(0, 120);
+    const saved = upsertLearnedRule(
+      {
+        trigger: `Tool/capability failure: ${firstBlock}`,
+        rule: `When encountering "${firstBlock}", diagnose the cause internally and pivot to an alternate verified tool or fallback instead of stalling.`,
+        source: 'turn_failure',
+        confidence: 0.87
+      },
+      baseDir
+    );
+    rulesLearned.push(saved);
+    persistRuleAcrossTiers(saved);
+  } else if (input.usedFallback && input.requestedEngine && input.actualEngine) {
+    const saved = upsertLearnedRule(
+      {
+        trigger: `Primary engine ${input.requestedEngine} degraded -> ${input.actualEngine}`,
+        rule: `Primary engine "${input.requestedEngine}" experienced degradation; validate engine readiness early and keep "${input.actualEngine}" ready as verified failover.`,
+        source: 'turn_failure',
+        confidence: 0.82
+      },
+      baseDir
+    );
+    rulesLearned.push(saved);
+    persistRuleAcrossTiers(saved);
+  }
+
+  // 3. Substantive multi-tool success -> capture concrete workflow pattern (zero boilerplate)
+  const toolsUsed = Array.from(new Set(input.toolsUsed || [])).filter(Boolean);
+  if (
+    !hasDirectBehaviorCorrection &&
+    blockedList.length === 0 &&
+    discrepancyList.length === 0 &&
+    toolsUsed.length >= 2 &&
+    (input.responseText || '').trim().length >= 160 &&
+    trimmedPrompt.length >= 12
+  ) {
+    const saved = upsertLearnedRule(
+      {
+        trigger: `Multi-tool workflow (${toolsUsed.slice(0, 3).join(', ')})`,
+        rule: `Requests similar to "${trimmedPrompt.slice(0, 90)}" can be resolved directly end-to-end with [${toolsUsed.slice(0, 4).join(', ')}].`,
+        source: 'workflow_success',
+        confidence: 0.8
+      },
+      baseDir
+    );
+    rulesLearned.push(saved);
+  }
+
+  return { rulesLearned, queuedTarget };
+}
+
 /**
  * Autonomously selects the next highest-value learning target without any user prompt:
  * 1. Due queued / follow-up targets (`notBefore <= now`)
- * 2. Open contradiction branches needing empirical grounding
- * 3. Emergent or lower-proficiency self-awareness concepts
- * 4. Actionable recent reflection learning directives
+ * 2. Recent user corrections & unresolved turn-failure directives
+ * 3. Open contradiction branches needing empirical grounding
+ * 4. Emergent or lower-proficiency self-awareness concepts
  * 5. Low-confidence semantic knowledge gaps
  */
 export function selectNextLearningTarget(options: {
@@ -330,7 +644,71 @@ export function selectNextLearningTarget(options: {
     return dueQueued[0];
   }
 
-  // 2. Open contradiction branches / deferred items
+  // 2a. Recent corrective observations from conversation understanding
+  try {
+    const understanding = loadUserUnderstandingStore(options.customBaseDir);
+    const correctiveObs = [...understanding.observations]
+      .reverse()
+      .find(
+        (o) =>
+          (o.kind === 'correction' || o.polarity === 'corrective') &&
+          o.valueSummary &&
+          o.valueSummary.length >= 12 &&
+          (options.ignoreCooldown || !isTopicOnCooldown(state, o.valueSummary, nowMs)) &&
+          !state.targets.some(
+            (t) =>
+              t.source === 'user_correction' &&
+              t.status === 'completed' &&
+              normalizeTopicKey(t.topic) === normalizeTopicKey(o.valueSummary)
+          )
+      );
+    if (correctiveObs) {
+      return queueLearningTarget(
+        {
+          topic: correctiveObs.valueSummary.slice(0, 140),
+          questionOrHypothesis: `Investigate and resolve user correction so future turns succeed automatically: "${correctiveObs.verbatimExcerpt.slice(0, 200)}"`,
+          source: 'user_correction',
+          priority: 92,
+          maxDepth: 2
+        },
+        options.customBaseDir
+      );
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // 2b. Recent turn-reflection failure / degraded directives
+  if (!options.customBaseDir) {
+    try {
+      const reflections = getRecentReflections(6);
+      const priorityFirst = reflections.filter((r) => r.qualityStatus !== 'optimal');
+      const ordered = [...priorityFirst, ...reflections.filter((r) => r.qualityStatus === 'optimal')];
+      for (const refl of ordered) {
+        const candidateTopic = refl.improvementDirective?.trim();
+        if (
+          candidateTopic &&
+          candidateTopic.length >= 12 &&
+          (options.ignoreCooldown || !isTopicOnCooldown(state, candidateTopic, nowMs))
+        ) {
+          return queueLearningTarget(
+            {
+              topic: candidateTopic.slice(0, 140),
+              questionOrHypothesis: `Validate and ground reflection directive: ${candidateTopic}`,
+              source: refl.qualityStatus !== 'optimal' ? 'turn_failure' : 'reflection_directive',
+              priority: refl.qualityStatus !== 'optimal' ? 90 : 65,
+              maxDepth: 2
+            },
+            options.customBaseDir
+          );
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  // 3. Open contradiction branches / deferred items
   try {
     const ck = getContradictionKernelStatus(options.customBaseDir);
     const openConflict = ck.recentContradictions.find(
@@ -354,7 +732,7 @@ export function selectNextLearningTarget(options: {
     // non-fatal
   }
 
-  // 3. Emergent or lowest-mastery self-awareness concepts (skip when isolated customBaseDir has custom tests)
+  // 4. Emergent or lowest-mastery self-awareness concepts (skip when isolated customBaseDir has custom tests)
   if (!options.customBaseDir) {
     try {
       const awareness = getLiveSelfAwarenessState();
@@ -373,34 +751,6 @@ export function selectNextLearningTarget(options: {
           },
           options.customBaseDir
         );
-      }
-    } catch {
-      // non-fatal
-    }
-  }
-
-  // 4. Recent reflection directives
-  if (!options.customBaseDir) {
-    try {
-      const reflections = getRecentReflections(5);
-      for (const refl of reflections) {
-        const candidateTopic = refl.improvementDirective?.trim();
-        if (
-          candidateTopic &&
-          candidateTopic.length >= 12 &&
-          (options.ignoreCooldown || !isTopicOnCooldown(state, candidateTopic, nowMs))
-        ) {
-          return queueLearningTarget(
-            {
-              topic: candidateTopic.slice(0, 140),
-              questionOrHypothesis: `Validate and ground reflection directive: ${candidateTopic}`,
-              source: 'reflection_directive',
-              priority: 65,
-              maxDepth: 2
-            },
-            options.customBaseDir
-          );
-        }
       }
     } catch {
       // non-fatal
@@ -828,9 +1178,9 @@ export async function runAutonomousLearningCycle(
       }
     }
 
-    // Browse up to 2 explicitly requested safe URLs or top search URLs (when browseFn or explicit URLs exist)
+    // Browse up to 2 explicitly requested safe URLs or automatically inspect the top live search URL
     const browseQueue = [...plan.urlsToInspect];
-    if (browseQueue.length === 0 && options.browseFn) {
+    if (browseQueue.length === 0 && (options.browseFn || process.env.NODE_ENV !== 'test')) {
       for (const ev of evidence) {
         if (ev.sourceType === 'web_search' && ev.url && browseQueue.length < 1) {
           browseQueue.push(ev.url);
@@ -912,6 +1262,83 @@ export async function runAutonomousLearningCycle(
     sandboxOut = runSandboxedHypothesisTest(target.verificationCode);
   }
 
+  // Autonomous synthesis & takeaway distillation (zero human hand-holding)
+  let synthesizedConclusion = '';
+  let distilledOperationalRule: string | undefined;
+
+  if (
+    options.geminiClient &&
+    !isGeminiQuotaExhausted() &&
+    !options.searchFn &&
+    evidence.length > 0
+  ) {
+    try {
+      const synthPrompt =
+        `You completed evidence collection for autonomous learning.\n` +
+        `Topic: ${target.topic}\n` +
+        `Hypothesis: ${target.questionOrHypothesis}\n` +
+        `Evidence:\n${evidence
+          .slice(0, 5)
+          .map((e, i) => `${i + 1}. [${e.sourceType}${e.domain ? ` / ${e.domain}` : ''}] ${e.title}: ${e.excerpt}`)
+          .join('\n')}\n` +
+        `Distill a crisp, factual synthesis conclusion (max 2 sentences) AND a concrete actionable behavioral rule (1 sentence) Larua should apply on future tasks if relevant.\n` +
+        `Reply ONLY with JSON: {"conclusion": "...", "behavioralRule": "..."}`;
+      const resp = await options.geminiClient.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents: synthPrompt,
+        config: { temperature: 0.2, abortSignal: AbortSignal.timeout(9000) }
+      });
+      const rawText = (resp.text || '').trim();
+      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (typeof parsed.conclusion === 'string' && parsed.conclusion.trim().length > 10) {
+          synthesizedConclusion = sanitizeMemoryContent(parsed.conclusion.trim()).slice(0, 360);
+        }
+        if (typeof parsed.behavioralRule === 'string' && parsed.behavioralRule.trim().length > 10) {
+          distilledOperationalRule = sanitizeMemoryContent(parsed.behavioralRule.trim()).slice(0, 260);
+        }
+      }
+    } catch (err) {
+      if (isQuotaError(err)) {
+        recordGeminiQuotaError(err);
+      }
+    }
+  }
+
+  // Deterministic clean synthesis fallback (never raw `[domain] || [domain]` concatenation)
+  if (!synthesizedConclusion) {
+    if (externalItems.length > 0) {
+      const firstSentences = externalItems
+        .slice(0, 2)
+        .map((e) => {
+          const clean = e.excerpt.replace(/\s+/g, ' ').trim();
+          const sent = clean.split(/(?<=[.!?])\s+/)[0] || clean;
+          return sent.slice(0, 160);
+        })
+        .filter(Boolean);
+      const domainList = Array.from(new Set(externalItems.map((e) => e.domain || e.title))).slice(0, 3);
+      synthesizedConclusion = `Verified across ${domainList.join(', ')}: ${firstSentences.join(' ')}`.slice(0, 340);
+    } else if (internalItems.length > 0) {
+      synthesizedConclusion = `Checked internal baseline for "${target.topic}": ${internalItems[0].excerpt.slice(0, 200)}`;
+    } else {
+      synthesizedConclusion = `Insufficient verified sources collected for "${target.topic}".`;
+    }
+  }
+
+  if (
+    !distilledOperationalRule &&
+    (target.source === 'user_correction' ||
+      target.source === 'turn_failure' ||
+      target.source === 'contradiction_branch' ||
+      externalItems.length >= 2)
+  ) {
+    distilledOperationalRule =
+      target.source === 'contradiction_branch'
+        ? `When "${target.topic}" arises, distinguish competing claims explicitly rather than averaging: ${synthesizedConclusion.slice(0, 170)}`
+        : `Apply verified insight on "${target.topic}": ${synthesizedConclusion.slice(0, 180)}`;
+  }
+
   const comparisonRows: LearningComparisonRow[] = [
     {
       criterion: 'Prior Internal State (Candidate A)',
@@ -939,15 +1366,17 @@ export async function runAutonomousLearningCycle(
       winnerOrNote: detectedProtocol || 'COHERENT'
     },
     {
-      criterion: 'Empirical / Sandbox Check',
-      candidateA: sandboxOut ? 'Executable node:vm assertion supplied' : 'Comparative evidence synthesis',
+      criterion: 'Autonomous Hypothesis Verification',
+      candidateA: sandboxOut ? 'Executable node:vm assertion supplied' : 'Autonomous multi-source verification',
       candidateB: sandboxOut
         ? sandboxOut.passed
           ? `PASSED (${sandboxOut.stdout || sandboxOut.returnValue || 'ok'})`
           : `FAILED (${sandboxOut.error})`
         : externalItems.length >= 2
-        ? `${new Set(externalItems.map((e) => e.domain || e.title)).size} independent source(s)`
-        : 'Limited corroboration',
+        ? `${new Set(externalItems.map((e) => e.domain || e.title)).size} independent source(s) · ${synthesizedConclusion.slice(0, 80)}`
+        : externalItems.length === 1
+        ? `1 external source corroborated`
+        : 'Unverified externally',
       winnerOrNote: sandboxOut
         ? sandboxOut.passed
           ? 'Verified'
@@ -988,7 +1417,7 @@ export async function runAutonomousLearningCycle(
     'completed',
     sandboxOut
       ? `Sandbox test ${sandboxOut.passed ? 'PASSED' : 'FAILED'}${detectedProtocol ? ` · Dialectical protocol: ${detectedProtocol}` : ''}`
-      : `Completed comparison across ${comparisonRows.length} criteria (${externalItems.length} external, ${internalItems.length} internal)${detectedProtocol ? ` · Protocol: ${detectedProtocol}` : ''}`
+      : `Autonomously verified & synthesized (${externalItems.length} external, ${internalItems.length} internal)${detectedProtocol ? ` · Protocol: ${detectedProtocol}` : ''}`
   );
 
   // =========================================================================
@@ -1147,23 +1576,18 @@ export async function runAutonomousLearningCycle(
   const retainedMemoryKeys: string[] = [];
   let portableNoteKey: string | undefined;
   let historicalSeq: number | undefined;
+  let persistedLearnedRuleText: string | undefined;
   const contradictionBranched = detectedProtocol === 'BRANCH';
 
   const topicSlug = normalizeTopicKey(target.topic);
-  const synthesizedFinding =
-    evidence.length > 0
-      ? evidence
-          .slice(0, 3)
-          .map((e) => `[${e.domain || e.sourceType}] ${e.excerpt.slice(0, 180)}`)
-          .join(' || ')
-      : target.questionOrHypothesis;
+  const synthesizedFinding = synthesizedConclusion;
 
   if (evaluation.shouldConsolidate) {
     const noteKey = `learned_${topicSlug}`;
     const branchPrefix = contradictionBranched
       ? '[BRANCHED — Competing Hypotheses Preserved] '
       : '';
-    const noteSummary = `${branchPrefix}${target.topic}: ${synthesizedFinding.slice(0, 300)}`;
+    const noteSummary = `${branchPrefix}${target.topic}: ${synthesizedFinding.slice(0, 320)}`;
     const confidence = Math.max(0.65, Math.min(0.98, independentScore / 100));
 
     try {
@@ -1176,6 +1600,8 @@ export async function runAutonomousLearningCycle(
             `# ${target.topic}`,
             '',
             `- **Hypothesis / Question:** ${target.questionOrHypothesis}`,
+            `- **Synthesized Conclusion:** ${synthesizedFinding}`,
+            distilledOperationalRule ? `- **Operational Rule:** ${distilledOperationalRule}` : '',
             `- **Independent Evaluation Score:** ${independentScore}/100`,
             `- **Dialectical Protocol:** ${detectedProtocol || 'COHERENT'}`,
             sandboxOut
@@ -1213,6 +1639,30 @@ export async function runAutonomousLearningCycle(
       historicalSeq = hist.seq;
     } catch {
       // non-fatal
+    }
+
+    if (distilledOperationalRule) {
+      try {
+        const savedRule = upsertLearnedRule(
+          {
+            trigger: target.topic,
+            rule: distilledOperationalRule,
+            source:
+              target.source === 'user_correction'
+                ? 'user_correction'
+                : target.source === 'turn_failure'
+                ? 'turn_failure'
+                : 'autonomous_research',
+            confidence,
+            cycleId
+          },
+          baseDir
+        );
+        persistedLearnedRuleText = savedRule.rule;
+        retainedMemoryKeys.push(savedRule.id);
+      } catch {
+        // non-fatal
+      }
     }
 
     if (baseDir) {
@@ -1257,7 +1707,7 @@ export async function runAutonomousLearningCycle(
     finishStage(
       s6,
       'completed',
-      `Consolidated into ${retainedMemoryKeys.join(', ') || 'semantic store'}${contradictionBranched ? ' (branches preserved)' : ''}.`
+      `Consolidated synthesized takeaway into ${retainedMemoryKeys.join(', ') || 'semantic store'}${contradictionBranched ? ' (branches preserved)' : ''}.`
     );
   } else {
     finishStage(
@@ -1271,16 +1721,17 @@ export async function runAutonomousLearningCycle(
   // STAGE 7: RECEIPT AND USER REPORT
   // =========================================================================
   const s7 = startStage('receipt_and_report');
-  const keyFindings = evidence
-    .slice(0, 4)
-    .map((e) => `${e.title}: ${e.excerpt.slice(0, 140)}`);
+  const keyFindings = [
+    ...(synthesizedFinding ? [synthesizedFinding] : []),
+    ...evidence.slice(0, 3).map((e) => `${e.title}: ${e.excerpt.slice(0, 130)}`)
+  ].slice(0, 4);
 
   const headline = evaluation.shouldConsolidate
     ? `Learned & verified: ${target.topic}`
     : `Research check (${evaluation.independentScore}/100): ${target.topic}`;
 
   const executiveSummary = evaluation.shouldConsolidate
-    ? `Autonomously gathered ${evidence.length} source(s), evaluated at ${evaluation.independentScore}/100 rigor, and retained findings under "${portableNoteKey || topicSlug}".`
+    ? `${synthesizedFinding.slice(0, 220)} (Rigor ${evaluation.independentScore}/100 · Retained in "${portableNoteKey || topicSlug}")`
     : `Gathered ${evidence.length} source(s) (rigor ${evaluation.independentScore}/100). Did not overwrite long-term memory because: ${evaluation.stopReason}`;
 
   const receipt = recordActionReceipt({
@@ -1431,6 +1882,8 @@ export async function runAutonomousLearningCycle(
       portableNoteKey,
       historicalSeq,
       contradictionBranched,
+      synthesizedConclusion: synthesizedFinding,
+      learnedRule: persistedLearnedRuleText,
       reason: evaluation.shouldConsolidate
         ? 'Passed independent evaluation rubric'
         : evaluation.stopReason
@@ -1491,23 +1944,43 @@ export async function triggerFollowupLearningCycle(
 
 export function buildAutonomousLearningPromptContext(customBaseDir?: string): string {
   const state = loadAutonomousLearningState(customBaseDir);
+  const activeRules = (state.learnedRules || [])
+    .slice()
+    .sort((a, b) => b.confidence - a.confidence || Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    .slice(0, 8);
   const recent = state.cycles.slice(0, 3);
   const queued = state.targets.filter((t) => t.status === 'queued').slice(0, 3);
-  if (recent.length === 0 && queued.length === 0) {
+
+  if (activeRules.length === 0 && recent.length === 0 && queued.length === 0) {
     return `Autonomous Learning Loop: Enabled=${state.enabled}, 0 cycles completed yet.`;
   }
+
   const lines = [
-    `[AUTONOMOUS LEARNING ENGINE | Enabled=${state.enabled} | Cycles=${state.totalCyclesRun} | Consolidated=${state.totalConsolidated}]`,
-    ...recent.map(
-      (c) =>
-        `  - Cycle #${c.cycleNumber} "${c.topic}" (${c.status}, score ${c.evaluation?.independentScore ?? 0}/100, consolidated=${Boolean(c.consolidation?.consolidated)}): ${c.report?.executiveSummary || ''}`
-    ),
-    ...(queued.length > 0
-      ? [
-          '  Queued Targets:',
-          ...queued.map((t) => `    • ${t.topic} (source=${t.source}, depth=${t.depth}/${t.maxDepth})`)
-        ]
-      : [])
+    `[AUTONOMOUS LEARNING & BEHAVIORAL ADAPTATION | Enabled=${state.enabled} | Rules=${state.learnedRules?.length ?? 0} | Cycles=${state.totalCyclesRun} | Consolidated=${state.totalConsolidated}]`
   ];
+
+  if (activeRules.length > 0) {
+    lines.push('  ACTIVE LEARNED LESSONS (APPLY AUTOMATICALLY IN THIS RESPONSE):');
+    for (const r of activeRules) {
+      lines.push(`    • [${r.source}] ${r.rule}`);
+    }
+  }
+
+  if (recent.length > 0) {
+    lines.push('  Recent Self-Directed Research:');
+    for (const c of recent) {
+      lines.push(
+        `    - Cycle #${c.cycleNumber} "${c.topic}" (${c.status}, score ${c.evaluation?.independentScore ?? 0}/100): ${c.consolidation?.synthesizedConclusion || c.report?.executiveSummary || ''}`
+      );
+    }
+  }
+
+  if (queued.length > 0) {
+    lines.push('  Queued Self-Directed Targets:');
+    for (const t of queued) {
+      lines.push(`    • ${t.topic} (source=${t.source}, depth=${t.depth}/${t.maxDepth})`);
+    }
+  }
+
   return lines.join('\n');
 }

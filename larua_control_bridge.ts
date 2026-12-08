@@ -1483,7 +1483,9 @@ export function getOpenApiSpec(appBaseUrl: string = 'http://localhost:3000'): Re
                         'run_command',
                         'write_file',
                         'restore_file',
-                        'get_audit_trail'
+                        'get_audit_trail',
+                        'bluetooth_status',
+                        'bluetooth_execute'
                       ],
                       description: 'Target action to execute'
                     },
@@ -1496,6 +1498,76 @@ export function getOpenApiSpec(appBaseUrl: string = 'http://localhost:3000'): Re
           },
           responses: {
             '200': { description: 'Structured execution outcome' }
+          }
+        }
+      },
+      '/bluetooth/status': {
+        get: {
+          summary: 'Inspect Android Bluetooth & BLE GATT Bridge Status (INSPECT)',
+          description: 'List paired Android Bluetooth adapters, discovered BLE peripherals, cached GATT profiles, and recent Bluetooth jobs.',
+          operationId: 'laruaGetBluetoothStatus',
+          responses: {
+            '200': { description: 'Bluetooth bridge status returned' }
+          }
+        }
+      },
+      '/bluetooth/devices/{address}': {
+        get: {
+          summary: 'Inspect Cached GATT Profile for Peripheral (INSPECT)',
+          description: 'Retrieve discovered GATT services, characteristics, and decoded characteristic values for a Bluetooth device address.',
+          operationId: 'laruaGetBluetoothDeviceProfile',
+          parameters: [
+            { name: 'address', in: 'path', required: true, schema: { type: 'string' }, description: 'Peripheral MAC address or Web Bluetooth ID' }
+          ],
+          responses: {
+            '200': { description: 'Peripheral GATT profile returned' },
+            '404': { description: 'Peripheral not found' }
+          }
+        }
+      },
+      '/bluetooth/execute': {
+        post: {
+          summary: 'Execute or Queue Android Bluetooth & GATT Operation (OPERATE)',
+          description: 'Queue BLE scan, adapter status, GATT service discovery, or characteristic read/write for the paired Android companion.',
+          operationId: 'laruaExecuteBluetooth',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    action: {
+                      type: 'string',
+                      enum: [
+                        'status',
+                        'list_devices',
+                        'gatt_profile',
+                        'adapter_status',
+                        'scan',
+                        'discover_services',
+                        'read_characteristic',
+                        'write_characteristic'
+                      ]
+                    },
+                    deviceId: { type: 'string' },
+                    targetAddress: { type: 'string' },
+                    serviceUuid: { type: 'string' },
+                    characteristicUuid: { type: 'string' },
+                    writeValueHex: { type: 'string' },
+                    writeValueText: { type: 'string' },
+                    scanDurationMs: { type: 'integer' },
+                    nameFilter: { type: 'string' },
+                    waitMs: { type: 'integer' }
+                  },
+                  required: ['action']
+                }
+              }
+            }
+          },
+          responses: {
+            '200': { description: 'Bluetooth operation queued or completed' },
+            '400': { description: 'Validation error or Android companion not paired' }
           }
         }
       }
@@ -1631,6 +1703,42 @@ export function getAiToolsSchema(): Array<Record<string, any>> {
             maxItems: { type: 'number', description: 'Maximum media items to analyze (default 4)' }
           },
           required: ['pageUrl']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'larua_bluetooth_manage',
+        description: 'Inspect or execute Android Bluetooth & BLE GATT operations through the paired Android phone companion bridge.',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: {
+              type: 'string',
+              enum: [
+                'status',
+                'list_devices',
+                'gatt_profile',
+                'adapter_status',
+                'scan',
+                'discover_services',
+                'read_characteristic',
+                'write_characteristic'
+              ],
+              description: 'Bluetooth bridge action'
+            },
+            deviceId: { type: 'string', description: 'Optional paired Android companion device ID' },
+            targetAddress: { type: 'string', description: 'Bluetooth peripheral address or Web Bluetooth ID' },
+            serviceUuid: { type: 'string', description: 'GATT service UUID' },
+            characteristicUuid: { type: 'string', description: 'GATT characteristic UUID' },
+            writeValueHex: { type: 'string', description: 'Hex bytes for characteristic write' },
+            writeValueText: { type: 'string', description: 'UTF-8 string for characteristic write' },
+            scanDurationMs: { type: 'integer', description: 'BLE scan duration in ms (1500-20000)' },
+            nameFilter: { type: 'string', description: 'Optional device name substring filter' },
+            waitMs: { type: 'integer', description: 'Optional wait window in ms for Android companion completion' }
+          },
+          required: ['action']
         }
       }
     }
@@ -2448,10 +2556,143 @@ export function createLaruaBridgeRouter(): Router {
         return;
       }
 
+      case 'bluetooth_status': {
+        const { getBluetoothBridgeStatus } = await import('./bluetooth_bridge.js');
+        const btStatus = getBluetoothBridgeStatus();
+        logBridgeAudit({
+          clientIdentity: auth.identity,
+          clientIp,
+          requestedOperation: 'EXECUTE bluetooth_status',
+          requiredPermission: 'INSPECT',
+          clientPermission: auth.role,
+          decision: 'GRANTED',
+          details: {
+            pairedAdapters: btStatus.pairedBluetoothDevicesCount,
+            discoveredPeripherals: btStatus.discoveredPeripheralsCount
+          },
+          durationMs: 1,
+          success: true
+        });
+        res.json({ success: true, ...btStatus });
+        return;
+      }
+
+      case 'bluetooth_execute': {
+        if (!hasSufficientPermission(auth.role, 'OPERATE')) {
+          res.status(403).json({
+            success: false,
+            error: 'FORBIDDEN',
+            message: 'bluetooth_execute requires OPERATE permission level'
+          });
+          return;
+        }
+        const btOutcome = await executeBluetoothBridgeOperation(params || {});
+        logBridgeAudit({
+          clientIdentity: auth.identity,
+          clientIp,
+          requestedOperation: `EXECUTE bluetooth_execute [${params?.action || 'unknown'}]`,
+          requiredPermission: 'OPERATE',
+          clientPermission: auth.role,
+          decision: 'GRANTED',
+          denialReason: btOutcome.error,
+          details: {
+            action: params?.action,
+            targetAddress: params?.targetAddress,
+            jobId: btOutcome.job?.id
+          },
+          durationMs: 1,
+          success: btOutcome.success
+        });
+        res.status(btOutcome.statusCode).json(btOutcome.body);
+        return;
+      }
+
       default:
         res.status(400).json({ success: false, error: `Unknown action: "${action}"` });
     }
   });
+
+  async function executeBluetoothBridgeOperation(
+    rawInput: Record<string, any>,
+    customBaseDir?: string
+  ): Promise<{ statusCode: number; success: boolean; job?: any; error?: string; body: Record<string, any> }> {
+    const {
+      getBluetoothBridgeStatus,
+      getBluetoothPeripheralProfile,
+      queueBluetoothJob,
+      waitForBluetoothJobCompletion
+    } = await import('./bluetooth_bridge.js');
+    const btAction = typeof rawInput.action === 'string' ? rawInput.action.trim() : '';
+    if (btAction === 'status' || btAction === 'list_devices') {
+      const status = getBluetoothBridgeStatus(customBaseDir);
+      return { statusCode: 200, success: true, body: { success: true, ...status } };
+    }
+    if (btAction === 'gatt_profile') {
+      const addr = typeof (rawInput.targetAddress || rawInput.address) === 'string'
+        ? String(rawInput.targetAddress || rawInput.address).trim()
+        : '';
+      if (!addr) {
+        return {
+          statusCode: 400,
+          success: false,
+          error: 'targetAddress is required for gatt_profile',
+          body: { success: false, error: 'INVALID_BT_ADDRESS', message: 'targetAddress is required for gatt_profile' }
+        };
+      }
+      const profile = getBluetoothPeripheralProfile(addr, customBaseDir);
+      if (!profile) {
+        return {
+          statusCode: 404,
+          success: false,
+          error: `Bluetooth peripheral not found: ${addr}`,
+          body: { success: false, error: 'PERIPHERAL_NOT_FOUND', message: `No Bluetooth peripheral cached for "${addr}".` }
+        };
+      }
+      return { statusCode: 200, success: true, body: { success: true, device: profile } };
+    }
+
+    const queued = queueBluetoothJob(
+      {
+        action: btAction as any,
+        deviceId: typeof rawInput.deviceId === 'string' ? rawInput.deviceId : undefined,
+        targetAddress: typeof rawInput.targetAddress === 'string' ? rawInput.targetAddress : undefined,
+        serviceUuid: typeof rawInput.serviceUuid === 'string' ? rawInput.serviceUuid : undefined,
+        characteristicUuid:
+          typeof rawInput.characteristicUuid === 'string' ? rawInput.characteristicUuid : undefined,
+        writeValueHex: typeof rawInput.writeValueHex === 'string' ? rawInput.writeValueHex : undefined,
+        writeValueText: typeof rawInput.writeValueText === 'string' ? rawInput.writeValueText : undefined,
+        scanDurationMs: typeof rawInput.scanDurationMs === 'number' ? rawInput.scanDurationMs : undefined,
+        nameFilter: typeof rawInput.nameFilter === 'string' ? rawInput.nameFilter : undefined
+      },
+      customBaseDir
+    );
+    if (!queued.success || !queued.job) {
+      return {
+        statusCode: 400,
+        success: false,
+        error: queued.error,
+        body: { success: false, errorCode: queued.errorCode, error: queued.error || 'Failed to queue Bluetooth job' }
+      };
+    }
+
+    const waitMs =
+      typeof rawInput.waitMs === 'number' && Number.isFinite(rawInput.waitMs)
+        ? Math.max(0, Math.min(rawInput.waitMs, 15000))
+        : 0;
+    const job =
+      waitMs > 0 ? (await waitForBluetoothJobCompletion(queued.job.id, waitMs, customBaseDir)) || queued.job : queued.job;
+
+    return {
+      statusCode: 200,
+      success: true,
+      job,
+      body: {
+        success: true,
+        queued: true,
+        job
+      }
+    };
+  }
 
   // 14. Ransomware Defense Telemetry & Status
   router.get('/defense/status', enforceRole('INSPECT'), (_req: Request, res: Response) => {
@@ -2476,6 +2717,81 @@ export function createLaruaBridgeRouter(): Router {
     const confirmation = req.body?.confirmation;
     const outcome = resetDefenseStateToVerifiedNormal(confirmation);
     res.status(outcome.success ? 200 : 400).json(outcome);
+  });
+
+  // 18. Bluetooth & BLE GATT Companion Bridge Routes
+  router.get('/bluetooth/status', enforceRole('INSPECT'), async (req: Request, res: Response) => {
+    const { getBluetoothBridgeStatus } = await import('./bluetooth_bridge.js');
+    const auth = (req as any).bridgeAuth;
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const btStatus = getBluetoothBridgeStatus();
+    logBridgeAudit({
+      clientIdentity: auth.identity,
+      clientIp,
+      requestedOperation: 'GET /bluetooth/status',
+      requiredPermission: 'INSPECT',
+      clientPermission: auth.role,
+      decision: 'GRANTED',
+      details: {
+        pairedAdapters: btStatus.pairedBluetoothDevicesCount,
+        discoveredPeripherals: btStatus.discoveredPeripheralsCount
+      },
+      durationMs: 1,
+      success: true
+    });
+    res.json({ success: true, ...btStatus });
+  });
+
+  router.get('/bluetooth/devices/:address', enforceRole('INSPECT'), async (req: Request, res: Response) => {
+    const { getBluetoothPeripheralProfile } = await import('./bluetooth_bridge.js');
+    const auth = (req as any).bridgeAuth;
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const profile = getBluetoothPeripheralProfile(req.params.address);
+    logBridgeAudit({
+      clientIdentity: auth.identity,
+      clientIp,
+      requestedOperation: `GET /bluetooth/devices/${req.params.address}`,
+      requiredPermission: 'INSPECT',
+      clientPermission: auth.role,
+      decision: 'GRANTED',
+      denialReason: profile ? undefined : 'PERIPHERAL_NOT_FOUND',
+      details: { address: req.params.address },
+      durationMs: 1,
+      success: Boolean(profile)
+    });
+    if (!profile) {
+      res.status(404).json({
+        success: false,
+        error: 'PERIPHERAL_NOT_FOUND',
+        message: `No Bluetooth peripheral cached for "${req.params.address}".`
+      });
+      return;
+    }
+    res.json({ success: true, device: profile });
+  });
+
+  router.post('/bluetooth/execute', enforceRole('OPERATE'), async (req: Request, res: Response) => {
+    const auth = (req as any).bridgeAuth;
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const startTime = Date.now();
+    const outcome = await executeBluetoothBridgeOperation(req.body || {});
+    logBridgeAudit({
+      clientIdentity: auth.identity,
+      clientIp,
+      requestedOperation: `POST /bluetooth/execute [${req.body?.action || 'unknown'}]`,
+      requiredPermission: 'OPERATE',
+      clientPermission: auth.role,
+      decision: 'GRANTED',
+      denialReason: outcome.error,
+      details: {
+        action: req.body?.action,
+        targetAddress: req.body?.targetAddress,
+        jobId: outcome.job?.id
+      },
+      durationMs: Date.now() - startTime,
+      success: outcome.success
+    });
+    res.status(outcome.statusCode).json(outcome.body);
   });
 
   return router;
@@ -4166,6 +4482,61 @@ export const AUTONOMOUS_LEARNING_TOOL_DECLARATIONS = [
   }
 ];
 
+export const BLUETOOTH_TOOL_DECLARATIONS = [
+  {
+    name: 'larua_bluetooth_manage',
+    description:
+      'Inspect or operate Bluetooth & BLE GATT on the paired Android phone companion: check bridge/device status, inspect cached GATT service/characteristic profiles, queue BLE discovery scans, discover GATT services, or read/write a GATT characteristic.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          description:
+            'One of: status, list_devices, gatt_profile, adapter_status, scan, discover_services, read_characteristic, write_characteristic.'
+        },
+        deviceId: {
+          type: 'STRING',
+          description: 'Optional paired Android companion device ID.'
+        },
+        targetAddress: {
+          type: 'STRING',
+          description: 'Bluetooth peripheral MAC address or Web Bluetooth ID (required for discover_services, read_characteristic, write_characteristic, gatt_profile).'
+        },
+        serviceUuid: {
+          type: 'STRING',
+          description: 'Target GATT service UUID (required for read_characteristic and write_characteristic).'
+        },
+        characteristicUuid: {
+          type: 'STRING',
+          description: 'Target GATT characteristic UUID (required for read_characteristic and write_characteristic).'
+        },
+        writeValueHex: {
+          type: 'STRING',
+          description: 'Hex bytes payload for write_characteristic (e.g. "01ff").'
+        },
+        writeValueText: {
+          type: 'STRING',
+          description: 'UTF-8 string payload for write_characteristic.'
+        },
+        scanDurationMs: {
+          type: 'INTEGER',
+          description: 'BLE scan duration in milliseconds (1500-20000).'
+        },
+        nameFilter: {
+          type: 'STRING',
+          description: 'Optional BLE peripheral name filter.'
+        },
+        waitMs: {
+          type: 'INTEGER',
+          description: 'Optional wait window in milliseconds (0-15000) for Android companion completion.'
+        }
+      },
+      required: ['action']
+    }
+  }
+];
+
 export async function dispatchCompanionChatTool(
   toolName: string,
   rawArgs: any,
@@ -5210,6 +5581,114 @@ export async function dispatchCompanionChatTool(
           success: false,
           error:
             'INVALID_ARGUMENTS: action must be run_cycle, auto_pick_and_run, queue_target, list_cycles, trigger_followup, toggle_autonomy, or stop_target'
+        };
+      }
+
+      case 'larua_bluetooth_manage': {
+        const {
+          getBluetoothBridgeStatus,
+          getBluetoothPeripheralProfile,
+          queueBluetoothJob,
+          waitForBluetoothJobCompletion
+        } = await import('./bluetooth_bridge.js');
+        const action = typeof args.action === 'string' ? args.action.trim() : '';
+        const baseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+
+        if (!action) {
+          return {
+            success: false,
+            error:
+              'INVALID_ARGUMENTS: action is required (status, list_devices, gatt_profile, adapter_status, scan, discover_services, read_characteristic, write_characteristic)'
+          };
+        }
+
+        if (action === 'status' || action === 'list_devices') {
+          const btStatus = getBluetoothBridgeStatus(baseDir);
+          logBridgeAudit({
+            clientIdentity,
+            clientIp,
+            requestedOperation: `COMPANION_TOOL [larua_bluetooth_manage] (${action})`,
+            requiredPermission: 'INSPECT',
+            clientPermission: 'OPERATE',
+            decision: 'GRANTED',
+            details: {
+              pairedAdapters: btStatus.pairedBluetoothDevicesCount,
+              discoveredPeripherals: btStatus.discoveredPeripheralsCount
+            },
+            durationMs: Date.now() - startTime,
+            success: true
+          });
+          return { success: true, data: btStatus };
+        }
+
+        if (action === 'gatt_profile') {
+          const targetAddress = typeof args.targetAddress === 'string' ? args.targetAddress.trim() : '';
+          if (!targetAddress) {
+            return { success: false, error: 'INVALID_ARGUMENTS: targetAddress is required for gatt_profile' };
+          }
+          const profile = getBluetoothPeripheralProfile(targetAddress, baseDir);
+          if (!profile) {
+            return { success: false, error: `PERIPHERAL_NOT_FOUND: No peripheral cached for ${targetAddress}` };
+          }
+          return { success: true, data: { device: profile } };
+        }
+
+        const queued = queueBluetoothJob(
+          {
+            action: action as any,
+            deviceId: typeof args.deviceId === 'string' ? args.deviceId : undefined,
+            targetAddress: typeof args.targetAddress === 'string' ? args.targetAddress : undefined,
+            serviceUuid: typeof args.serviceUuid === 'string' ? args.serviceUuid : undefined,
+            characteristicUuid: typeof args.characteristicUuid === 'string' ? args.characteristicUuid : undefined,
+            writeValueHex: typeof args.writeValueHex === 'string' ? args.writeValueHex : undefined,
+            writeValueText: typeof args.writeValueText === 'string' ? args.writeValueText : undefined,
+            scanDurationMs: typeof args.scanDurationMs === 'number' ? args.scanDurationMs : undefined,
+            nameFilter: typeof args.nameFilter === 'string' ? args.nameFilter : undefined
+          },
+          baseDir
+        );
+
+        if (!queued.success || !queued.job) {
+          return {
+            success: false,
+            error: queued.errorCode ? `${queued.errorCode}: ${queued.error}` : queued.error || 'Failed to queue Bluetooth job'
+          };
+        }
+
+        const btStatusBefore = getBluetoothBridgeStatus(baseDir);
+        const requestedWait =
+          typeof args.waitMs === 'number' && Number.isFinite(args.waitMs)
+            ? Math.max(0, Math.min(args.waitMs, 15000))
+            : btStatusBefore.activeBluetoothDevicesCount > 0
+            ? 2500
+            : 0;
+        const job =
+          requestedWait > 0
+            ? (await waitForBluetoothJobCompletion(queued.job.id, requestedWait, baseDir)) || queued.job
+            : queued.job;
+        const latestStatus = getBluetoothBridgeStatus(baseDir);
+
+        logBridgeAudit({
+          clientIdentity,
+          clientIp,
+          requestedOperation: `COMPANION_TOOL [larua_bluetooth_manage] (${action})`,
+          requiredPermission: 'OPERATE',
+          clientPermission: 'OPERATE',
+          decision: 'GRANTED',
+          details: { jobId: job.id, status: job.status, targetAddress: job.targetAddress },
+          durationMs: Date.now() - startTime,
+          success: job.status !== 'failed'
+        });
+
+        return {
+          success: true,
+          data: {
+            queued: true,
+            job,
+            bridgeStatus: latestStatus
+          }
         };
       }
 

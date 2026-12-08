@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   ActionReceipt,
   AssistantContact,
+  BluetoothBridgeStatus,
   BoundedTask,
   CommunicationMessageRecord,
   CommunicationProviderStatus,
@@ -47,7 +48,8 @@ import {
   Smartphone,
   Activity,
   ShieldCheck,
-  BookOpen
+  BookOpen,
+  Bluetooth
 } from 'lucide-react';
 import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
 import { clearGoogleAccessToken, getGoogleAuthHeaders } from '../lib/googleWorkspaceAuth';
@@ -258,6 +260,21 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   const [pairingResult, setPairingResult] = useState<{ pin: string; expiresAt: string; instructions: string } | null>(null);
   const [androidFeedback, setAndroidFeedback] = useState<string | null>(null);
   const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
+  const [bluetoothStatus, setBluetoothStatus] = useState<BluetoothBridgeStatus | null>(null);
+  const [isLoadingBluetooth, setIsLoadingBluetooth] = useState(false);
+  const [isRunningWebBle, setIsRunningWebBle] = useState(false);
+  const [isQueueingBtJob, setIsQueueingBtJob] = useState(false);
+  const [btScanNameFilter, setBtScanNameFilter] = useState('');
+  const [btFeedback, setBtFeedback] = useState<string | null>(null);
+  const [btBrowserToken, setBtBrowserToken] = useState<string>(() => {
+    try {
+      return typeof window !== 'undefined'
+        ? window.localStorage?.getItem('larua_web_bt_companion_token') || ''
+        : '';
+    } catch {
+      return '';
+    }
+  });
   const [pendingCommsPreview, setPendingCommsPreview] = useState<OutboundApprovalProposal | null>(null);
   const [isLoadingCommsPreview, setIsLoadingCommsPreview] = useState(false);
   const [newContactName, setNewContactName] = useState(initialDrafts.newContactName || '');
@@ -406,13 +423,34 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     }
   }, []);
 
+  const loadBluetoothStatus = useCallback(async () => {
+    setIsLoadingBluetooth(true);
+    try {
+      const res = await fetch('/api/comms/android/bluetooth/status', {
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success) {
+          setBluetoothStatus(data);
+        }
+      }
+    } catch {
+      // ignore transient errors
+    } finally {
+      setIsLoadingBluetooth(false);
+    }
+  }, []);
+
   const loadCommsOverview = useCallback(async () => {
     try {
       const headers = getLaruaAuthHeaders(getGoogleAuthHeaders());
       const [statusRes, contactsRes, histRes] = await Promise.all([
         fetch('/api/comms/status', { credentials: 'include', headers }),
         fetch('/api/comms/contacts', { credentials: 'include', headers }),
-        fetch('/api/comms/history?limit=30', { credentials: 'include', headers })
+        fetch('/api/comms/history?limit=30', { credentials: 'include', headers }),
+        loadBluetoothStatus()
       ]);
       if (statusRes.ok) {
         const sData = await statusRes.json();
@@ -438,7 +476,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     } catch {
       // ignore transient load failures
     }
-  }, [onGmailServerStatusChange]);
+  }, [loadBluetoothStatus, onGmailServerStatusChange]);
 
   const loadGmailInbox = useCallback(async () => {
     if (!isGmailConnected && !commsStatus?.gasRelay?.configured) {
@@ -1188,6 +1226,219 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       setAndroidFeedback(err?.message || 'Failed to revoke Android device');
     } finally {
       setRevokingDeviceId(null);
+    }
+  };
+
+  const ensureBrowserCompanionToken = async (): Promise<string> => {
+    if (btBrowserToken) return btBrowserToken;
+    const pairRes = await fetch('/api/comms/android/pair', {
+      method: 'POST',
+      credentials: 'include',
+      headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ name: 'Android Chrome Web Bluetooth' })
+    });
+    const pairData = await pairRes.json();
+    if (!pairRes.ok || !pairData.success || !pairData.pin) {
+      throw new Error(pairData.error || 'Failed to start companion pairing session');
+    }
+    const completeRes = await fetch('/api/comms/android/pair/complete', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pin: pairData.pin,
+        deviceName: 'Android Chrome Web Bluetooth',
+        appVersion: 'web-bluetooth-1.0',
+        capabilities: ['bluetooth_scan', 'bluetooth_gatt', 'web_bluetooth']
+      })
+    });
+    const completeData = await completeRes.json();
+    if (!completeRes.ok || !completeData.success || !completeData.deviceToken) {
+      throw new Error(completeData.error || 'Failed to complete companion pairing');
+    }
+    const token = String(completeData.deviceToken);
+    setBtBrowserToken(token);
+    try {
+      window.localStorage?.setItem('larua_web_bt_companion_token', token);
+    } catch {}
+    return token;
+  };
+
+  const handleRunWebBluetoothDiscovery = async () => {
+    if (isRunningWebBle) return;
+    setBtFeedback(null);
+    const navBt = typeof navigator !== 'undefined' ? (navigator as any).bluetooth : undefined;
+    if (!navBt || typeof navBt.requestDevice !== 'function') {
+      setBtFeedback(
+        'Web Bluetooth is unavailable in this browser. Open LARUA in Chrome on your Android phone (HTTPS) or use the Android Kotlin companion app.'
+      );
+      return;
+    }
+
+    setIsRunningWebBle(true);
+    try {
+      const device = await navBt.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: [
+          'generic_access',
+          'generic_attribute',
+          'device_information',
+          'battery_service',
+          'heart_rate',
+          'environmental_sensing'
+        ]
+      });
+
+      const gattServices: any[] = [];
+      let server: any = null;
+      if (device?.gatt && typeof device.gatt.connect === 'function') {
+        server = await device.gatt.connect();
+        const primaryServices = await server.getPrimaryServices();
+        for (const svc of primaryServices) {
+          const charsOut: any[] = [];
+          try {
+            const chars = await svc.getCharacteristics();
+            for (const ch of chars) {
+              const props: string[] = [];
+              if (ch.properties?.read) props.push('read');
+              if (ch.properties?.write) props.push('write');
+              if (ch.properties?.writeWithoutResponse) props.push('write_no_response');
+              if (ch.properties?.notify) props.push('notify');
+              if (ch.properties?.indicate) props.push('indicate');
+
+              let valueHex: string | undefined;
+              let valueUtf8: string | undefined;
+              if (ch.properties?.read) {
+                try {
+                  const dataView: DataView = await ch.readValue();
+                  const bytes = new Uint8Array(dataView.buffer, dataView.byteOffset, dataView.byteLength);
+                  valueHex = Array.from(bytes)
+                    .map((b) => b.toString(16).padStart(2, '0'))
+                    .join('');
+                  const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes).replace(/\0+$/g, '');
+                  if (decoded && /^[\x20-\x7E\r\n\t]+$/.test(decoded)) {
+                    valueUtf8 = decoded;
+                  }
+                } catch {
+                  // Characteristic read may require bonding or be temporarily busy
+                }
+              }
+
+              charsOut.push({
+                uuid: String(ch.uuid),
+                properties: props,
+                valueHex,
+                valueUtf8
+              });
+            }
+          } catch {
+            // Skip unreadable characteristics list
+          }
+          gattServices.push({
+            uuid: String(svc.uuid),
+            serviceType: 'primary',
+            characteristics: charsOut
+          });
+        }
+        try {
+          if (server?.connected) server.disconnect();
+        } catch {}
+      }
+
+      let token = await ensureBrowserCompanionToken();
+      let pushRes = await fetch('/api/comms/android/bluetooth/snapshot', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-companion-token': token
+        },
+        body: JSON.stringify({
+          peripheral: {
+            address: String(device.id || `webbt_${Date.now()}`),
+            name: device.name || 'Unnamed BLE Peripheral',
+            transport: 'web_bluetooth',
+            gattServices
+          },
+          summary: `Phone Web Bluetooth inspected ${device.name || device.id} (${gattServices.length} GATT services)`
+        })
+      });
+
+      if (pushRes.status === 401) {
+        setBtBrowserToken('');
+        try {
+          window.localStorage?.removeItem('larua_web_bt_companion_token');
+        } catch {}
+        token = await ensureBrowserCompanionToken();
+        pushRes = await fetch('/api/comms/android/bluetooth/snapshot', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-companion-token': token
+          },
+          body: JSON.stringify({
+            peripheral: {
+              address: String(device.id || `webbt_${Date.now()}`),
+              name: device.name || 'Unnamed BLE Peripheral',
+              transport: 'web_bluetooth',
+              gattServices
+            }
+          })
+        });
+      }
+
+      const pushData = await pushRes.json();
+      if (!pushRes.ok || !pushData.success) {
+        throw new Error(pushData.error || 'Failed to upload BLE GATT inspection to LARUA bridge');
+      }
+
+      setBtFeedback(
+        `Synced ${device.name || device.id}: ${gattServices.length} GATT service(s) recorded via authenticated bridge.`
+      );
+      await Promise.all([loadCommsOverview(), loadReceipts()]);
+    } catch (err: any) {
+      if (err?.name === 'NotFoundError') {
+        setBtFeedback('Bluetooth device chooser cancelled.');
+      } else {
+        setBtFeedback(err?.message || 'Web Bluetooth hardware test failed');
+      }
+    } finally {
+      setIsRunningWebBle(false);
+    }
+  };
+
+  const handleQueueBluetoothAction = async (
+    action: 'scan' | 'discover_services',
+    targetAddress?: string
+  ) => {
+    if (isQueueingBtJob) return;
+    setIsQueueingBtJob(true);
+    setBtFeedback(null);
+    try {
+      const res = await fetch('/api/comms/android/bluetooth/jobs', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          action,
+          targetAddress,
+          nameFilter: action === 'scan' ? btScanNameFilter.trim() || undefined : undefined,
+          waitMs: 1500
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to queue Bluetooth bridge job');
+      }
+      setBtFeedback(
+        data.job?.status === 'completed'
+          ? data.job?.resultSummary || `Completed Bluetooth ${action}.`
+          : `Queued ${action} (${data.job?.id}) for paired Android companion.`
+      );
+      await Promise.all([loadBluetoothStatus(), loadReceipts()]);
+    } catch (err: any) {
+      setBtFeedback(err?.message || 'Unable to queue Bluetooth job');
+    } finally {
+      setIsQueueingBtJob(false);
     }
   };
 
@@ -2354,6 +2605,125 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                         )}
                       </div>
                     ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Bluetooth & BLE GATT Companion Extension */}
+              <div className="pt-2.5 border-t border-white/10 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-medium text-slate-100 flex items-center gap-1.5">
+                    <Bluetooth className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Bluetooth &amp; BLE GATT Bridge</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono text-[10px] px-2 py-0.5 rounded border bg-white/5 border-white/10 text-slate-300 tabular-nums whitespace-nowrap">
+                      {bluetoothStatus?.discoveredPeripheralsCount || 0} Devices · {bluetoothStatus?.gattProfilesCount || 0} GATT
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => loadBluetoothStatus()}
+                      disabled={isLoadingBluetooth}
+                      className="p-1 rounded bg-white/5 hover:bg-white/10 text-slate-300 cursor-pointer"
+                      title="Refresh Bluetooth bridge status"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isLoadingBluetooth ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Uses the authenticated Android Companion bridge to execute BLE discovery and GATT reads/writes directly on your phone (via Android Chrome Web Bluetooth or <code className="font-mono text-slate-300">android_companion/</code> Kotlin app).
+                </p>
+
+                <div className="flex flex-col sm:flex-row gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleRunWebBluetoothDiscovery}
+                    disabled={isRunningWebBle}
+                    className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    <Bluetooth className="w-3.5 h-3.5" />
+                    <span>{isRunningWebBle ? 'Inspecting BLE GATT...' : 'Phone Web BLE Scan & GATT Read'}</span>
+                  </button>
+                </div>
+
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={btScanNameFilter}
+                    onChange={(e) => setBtScanNameFilter(e.target.value)}
+                    placeholder="Queue scan filter (optional)"
+                    className="flex-1 min-w-0 bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleQueueBluetoothAction('scan')}
+                    disabled={isQueueingBtJob}
+                    className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-200 cursor-pointer whitespace-nowrap"
+                  >
+                    {isQueueingBtJob ? 'Queueing...' : 'Queue Phone Scan'}
+                  </button>
+                </div>
+
+                {btFeedback && <div className="text-[11px] text-cyan-300">{btFeedback}</div>}
+
+                {bluetoothStatus?.devices && bluetoothStatus.devices.length > 0 && (
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {bluetoothStatus.devices.map((dev) => (
+                      <div
+                        key={dev.address}
+                        className="p-2 rounded bg-[#18181F] border border-white/10 space-y-1 text-[10px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-medium text-slate-100 truncate">
+                              {dev.name || 'Unnamed Peripheral'}
+                            </div>
+                            <div className="font-mono text-slate-400 truncate">
+                              {dev.address} · {dev.transport}
+                              {typeof dev.rssi === 'number' ? ` · ${dev.rssi} dBm` : ''}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleQueueBluetoothAction('discover_services', dev.address)}
+                            disabled={isQueueingBtJob}
+                            className="px-2 py-0.5 rounded bg-white/5 hover:bg-cyan-500/20 text-slate-300 hover:text-cyan-200 cursor-pointer shrink-0 whitespace-nowrap"
+                          >
+                            Discover GATT
+                          </button>
+                        </div>
+
+                        {dev.gattServices && dev.gattServices.length > 0 && (
+                          <div className="pt-1 border-t border-white/5 space-y-1">
+                            {dev.gattServices.map((svc) => (
+                              <div key={svc.uuid} className="text-[10px] text-slate-300">
+                                <div className="font-mono text-cyan-300 truncate">Service {svc.uuid}</div>
+                                {svc.characteristics.map((ch) => (
+                                  <div key={ch.uuid} className="pl-2 font-mono text-slate-400 truncate">
+                                    └ {ch.uuid} [{ch.properties.join(',')}]
+                                    {ch.valueUtf8
+                                      ? ` = "${ch.valueUtf8}"`
+                                      : ch.valueHex
+                                      ? ` = 0x${ch.valueHex}`
+                                      : ''}
+                                  </div>
+                                ))}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {bluetoothStatus?.recentJobs && bluetoothStatus.recentJobs.length > 0 && (
+                  <div className="text-[10px] text-slate-400 font-mono truncate">
+                    Last job: {bluetoothStatus.recentJobs[0].action} · {bluetoothStatus.recentJobs[0].status}
+                    {bluetoothStatus.recentJobs[0].resultSummary
+                      ? ` (${bluetoothStatus.recentJobs[0].resultSummary})`
+                      : ''}
                   </div>
                 )}
               </div>

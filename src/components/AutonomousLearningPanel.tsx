@@ -6,9 +6,9 @@ import {
   ChevronRight,
   Clock,
   ExternalLink,
-  Play,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Square,
   StepForward,
   Terminal,
@@ -22,6 +22,13 @@ interface AutonomousLearningPanelProps {
   onReviewInChat?: (prompt: string) => void;
 }
 
+const RULE_SOURCE_LABELS: Record<string, string> = {
+  user_correction: 'From User Correction',
+  turn_failure: 'From Turn Failure',
+  autonomous_research: 'From Self-Directed Research',
+  workflow_success: 'From Workflow Pattern'
+};
+
 export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = ({
   onReviewInChat
 }) => {
@@ -33,12 +40,10 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const [topic, setTopic] = useState('');
-  const [hypothesis, setHypothesis] = useState('');
-  const [verificationCode, setVerificationCode] = useState('');
-  const [urlsText, setUrlsText] = useState('');
-  const [maxDepth, setMaxDepth] = useState<number>(2);
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  // Optional collapsed steering drawer (never required for Larua to learn)
+  const [showSteer, setShowSteer] = useState(false);
+  const [steerTopic, setSteerTopic] = useState('');
+  const [steerHypothesis, setSteerHypothesis] = useState('');
 
   const loadState = useCallback(async () => {
     setIsLoading(true);
@@ -70,98 +75,6 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
     loadState();
   }, [loadState]);
 
-  const parseUrls = (raw: string): string[] | undefined => {
-    const list = raw
-      .split(/[\n,]+/)
-      .map((u) => u.trim())
-      .filter((u) => /^https?:\/\//i.test(u));
-    return list.length > 0 ? list.slice(0, 3) : undefined;
-  };
-
-  const handleRunCycle = async (autoPick = false, targetId?: string) => {
-    if (isRunning) return;
-    if (!autoPick && !targetId && !topic.trim()) return;
-    setIsRunning(true);
-    setErrorMsg(null);
-    setFeedback(null);
-    try {
-      const res = await fetch('/api/learning/run', {
-        method: 'POST',
-        credentials: 'include',
-        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(
-          targetId
-            ? { targetId }
-            : autoPick
-            ? { autoPick: true }
-            : {
-                topic: topic.trim(),
-                questionOrHypothesis: hypothesis.trim() || undefined,
-                verificationCode: verificationCode.trim() || undefined,
-                urlsToInspect: parseUrls(urlsText),
-                maxDepth
-              }
-        )
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Learning cycle failed');
-      }
-      if (data.state) setState(data.state);
-      if (data.cycle) {
-        setSelectedCycleId(data.cycle.id);
-        setFeedback(data.cycle.report?.headline || `Completed learning cycle on "${data.cycle.topic}".`);
-      } else {
-        setFeedback('No eligible unprompted target needed learning right now (topic cooldown active).');
-      }
-      if (!autoPick && !targetId) {
-        setTopic('');
-        setHypothesis('');
-        setVerificationCode('');
-        setUrlsText('');
-      }
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Learning cycle failed');
-    } finally {
-      setIsRunning(false);
-    }
-  };
-
-  const handleQueueTarget = async () => {
-    if (!topic.trim() || isRunning) return;
-    setIsRunning(true);
-    setErrorMsg(null);
-    setFeedback(null);
-    try {
-      const res = await fetch('/api/learning/targets', {
-        method: 'POST',
-        credentials: 'include',
-        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          topic: topic.trim(),
-          questionOrHypothesis: hypothesis.trim() || undefined,
-          verificationCode: verificationCode.trim() || undefined,
-          urlsToInspect: parseUrls(urlsText),
-          maxDepth
-        })
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to queue target');
-      }
-      if (data.state) setState(data.state);
-      setTopic('');
-      setHypothesis('');
-      setVerificationCode('');
-      setUrlsText('');
-      setFeedback(`Queued learning target "${data.target?.topic}".`);
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Failed to queue target');
-    } finally {
-      setIsRunning(false);
-    }
-  };
-
   const handleToggle = async (patch: { enabled?: boolean; autoLearnInBackground?: boolean }) => {
     if (isToggling) return;
     setIsToggling(true);
@@ -179,6 +92,36 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
       setErrorMsg(err?.message || 'Failed to update settings');
     } finally {
       setIsToggling(false);
+    }
+  };
+
+  const handleSteerQueue = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!steerTopic.trim() || isRunning) return;
+    setIsRunning(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/learning/targets', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          topic: steerTopic.trim(),
+          questionOrHypothesis: steerHypothesis.trim() || undefined
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to add topic');
+      if (data.state) setState(data.state);
+      setSteerTopic('');
+      setSteerHypothesis('');
+      setShowSteer(false);
+      setFeedback(`Added "${data.target?.topic}" to Larua's background learning queue.`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to add topic');
+    } finally {
+      setIsRunning(false);
     }
   };
 
@@ -223,6 +166,22 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
     }
   };
 
+  const handleDeleteRule = async (ruleId: string) => {
+    try {
+      const res = await fetch(`/api/learning/rules/${encodeURIComponent(ruleId)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: getLaruaAuthHeaders()
+      });
+      const data = await res.json();
+      if (res.ok && data.success && data.state) {
+        setState(data.state);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const handleDeleteCycle = async (cycleId: string) => {
     try {
       const res = await fetch(`/api/learning/cycles/${encodeURIComponent(cycleId)}`, {
@@ -242,22 +201,23 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
     }
   };
 
+  const learnedRules = state?.learnedRules || [];
   const queuedTargets = (state?.targets || []).filter((t) => t.status === 'queued');
   const cycles = state?.cycles || [];
   const activeCycle = cycles.find((c) => c.id === selectedCycleId) || cycles[0] || null;
 
   return (
     <div className="space-y-4 text-xs text-slate-200">
-      {/* Header & Controls */}
+      {/* Summary Header */}
       <div className="p-3.5 bg-white/[0.03] border border-white/10 rounded-xl space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="font-medium text-slate-100 flex items-center gap-1.5">
               <BookOpen className="w-3.5 h-3.5 text-indigo-300" />
-              <span>Autonomous Learning Loop</span>
+              <span>Autonomous Learning &amp; Adaptation</span>
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Selects targets, gathers bounded evidence, runs sandboxed tests or comparisons, evaluates rigor independently, retains verified knowledge, and schedules follow-up or stops.
+              Larua learns continuously from your corrections, turn failures, and background verification — adapting future responses without manual prompting.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -271,14 +231,22 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
                   : 'bg-white/5 border-white/10 text-slate-300'
               }`}
             >
-              {state?.autoLearnInBackground ? 'Background Auto-Learn: On' : 'Background Auto-Learn: Off'}
+              {state?.autoLearnInBackground ? 'Auto-Learn: On' : 'Auto-Learn: Off'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSteer((v) => !v)}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {showSteer ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+              <span>Steer Focus</span>
             </button>
             <button
               type="button"
               onClick={loadState}
               disabled={isLoading}
               className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 cursor-pointer shrink-0"
-              aria-label="Refresh learning state"
+              aria-label="Refresh learning feed"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
             </button>
@@ -287,118 +255,104 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
 
         <div className="grid grid-cols-3 gap-2 text-[11px] tabular-nums">
           <div className="p-2 rounded-lg bg-[#18181F] border border-white/10">
-            <div className="text-slate-400 text-[10px]">Cycles Completed</div>
+            <div className="text-slate-400 text-[10px]">Active Learned Rules</div>
+            <div className="text-sm font-semibold text-indigo-300">{learnedRules.length}</div>
+          </div>
+          <div className="p-2 rounded-lg bg-[#18181F] border border-white/10">
+            <div className="text-slate-400 text-[10px]">Research Cycles</div>
             <div className="text-sm font-semibold text-white">{state?.totalCyclesRun ?? 0}</div>
           </div>
           <div className="p-2 rounded-lg bg-[#18181F] border border-white/10">
-            <div className="text-slate-400 text-[10px]">Retained in Memory</div>
+            <div className="text-slate-400 text-[10px]">Retained Findings</div>
             <div className="text-sm font-semibold text-emerald-300">{state?.totalConsolidated ?? 0}</div>
           </div>
-          <div className="p-2 rounded-lg bg-[#18181F] border border-white/10">
-            <div className="text-slate-400 text-[10px]">Queued Targets</div>
-            <div className="text-sm font-semibold text-indigo-300">{queuedTargets.length}</div>
-          </div>
-        </div>
-      </div>
-
-      {/* Run / Queue Learning Target */}
-      <div className="p-3.5 bg-white/[0.03] border border-white/10 rounded-xl space-y-2.5">
-        <div className="font-medium text-slate-100">Start or Queue Learning Target</div>
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-          <input
-            type="text"
-            value={topic}
-            onChange={(e) => setTopic(e.target.value)}
-            placeholder="Topic to investigate (e.g. SQLite WAL concurrency limits)"
-            className="sm:col-span-3 bg-[#18181F] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
-          />
-          <select
-            value={maxDepth}
-            onChange={(e) => setMaxDepth(Number(e.target.value))}
-            aria-label="Max follow-up depth"
-            className="bg-[#18181F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
-          >
-            <option value={1}>Max Depth: 1</option>
-            <option value={2}>Max Depth: 2</option>
-            <option value={3}>Max Depth: 3</option>
-            <option value={4}>Max Depth: 4</option>
-          </select>
         </div>
 
-        <input
-          type="text"
-          value={hypothesis}
-          onChange={(e) => setHypothesis(e.target.value)}
-          placeholder="Optional question or hypothesis to test & compare..."
-          className="w-full bg-[#18181F] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
-        />
-
-        <button
-          type="button"
-          onClick={() => setShowAdvanced((v) => !v)}
-          className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
-        >
-          {showAdvanced ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-          <span>Optional Sandbox Assertion Code &amp; URLs</span>
-        </button>
-
-        {showAdvanced && (
-          <div className="space-y-2 pt-1">
-            <textarea
-              rows={3}
-              value={verificationCode}
-              onChange={(e) => setVerificationCode(e.target.value)}
-              placeholder="Optional JS assertion executed in isolated node:vm sandbox (e.g. assert(2 + 2 === 4); return 'ok';)"
-              className="w-full bg-[#18181F] border border-white/10 rounded-lg px-3 py-1.5 text-[11px] font-mono text-slate-100 placeholder:text-slate-500"
-            />
-            <input
-              type="text"
-              value={urlsText}
-              onChange={(e) => setUrlsText(e.target.value)}
-              placeholder="Optional comma-separated public URLs to inspect (https://...)"
-              className="w-full bg-[#18181F] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
-            />
-          </div>
+        {showSteer && (
+          <form onSubmit={handleSteerQueue} className="pt-2 border-t border-white/10 space-y-2">
+            <div className="text-[11px] text-slate-300">
+              Optional: suggest a topic for Larua to investigate in the background.
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={steerTopic}
+                onChange={(e) => setSteerTopic(e.target.value)}
+                placeholder="Topic to investigate autonomously..."
+                className="flex-1 min-w-[200px] bg-[#18181F] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
+              />
+              <input
+                type="text"
+                value={steerHypothesis}
+                onChange={(e) => setSteerHypothesis(e.target.value)}
+                placeholder="Optional angle or hypothesis..."
+                className="flex-1 min-w-[180px] bg-[#18181F] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
+              />
+              <button
+                type="submit"
+                disabled={isRunning || !steerTopic.trim()}
+                className="flex items-center gap-1 px-3 py-1.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add to Queue</span>
+              </button>
+            </div>
+          </form>
         )}
-
-        <div className="flex flex-wrap items-center gap-2 pt-0.5">
-          <button
-            type="button"
-            disabled={isRunning || !topic.trim()}
-            onClick={() => handleRunCycle(false)}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Play className="w-3.5 h-3.5" />
-            <span>{isRunning ? 'Running...' : 'Run Learning Cycle'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={isRunning}
-            onClick={() => handleRunCycle(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-white/8 hover:bg-white/15 disabled:opacity-40 border border-white/10 text-slate-100 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <StepForward className="w-3.5 h-3.5 text-indigo-300" />
-            <span>Auto-Pick Topic</span>
-          </button>
-          <button
-            type="button"
-            disabled={isRunning || !topic.trim()}
-            onClick={handleQueueTarget}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-slate-200 rounded-lg text-xs cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Queue</span>
-          </button>
-        </div>
 
         {feedback && <div className="text-[11px] text-emerald-300">{feedback}</div>}
         {errorMsg && <div className="text-[11px] text-red-300">{errorMsg}</div>}
       </div>
 
-      {/* Queued Targets */}
+      {/* Learned Behavioral Rules Applied Automatically in Chat */}
+      <div className="p-3.5 bg-white/[0.02] border border-white/10 rounded-xl space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="font-medium text-slate-200 flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-300" />
+            <span>Applied Behavioral Rules ({learnedRules.length})</span>
+          </div>
+          <span className="text-[10px] text-slate-400">Injected automatically on every turn</span>
+        </div>
+
+        {learnedRules.length === 0 ? (
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            No turn-derived rules recorded yet. As you talk with Larua, correct mistakes, or as background research verifies findings, behavioral rules appear here automatically.
+          </p>
+        ) : (
+          <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+            {learnedRules.map((rule) => (
+              <div
+                key={rule.id}
+                className="p-2.5 rounded-lg bg-[#18181F] border border-white/10 flex items-start justify-between gap-2"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-slate-100 leading-snug">{rule.rule}</div>
+                  <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-x-2 tabular-nums">
+                    <span>{RULE_SOURCE_LABELS[rule.source] || rule.source}</span>
+                    <span>· {Math.round(rule.confidence * 100)}% confidence</span>
+                    <span>· Trigger: {rule.trigger}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteRule(rule.id)}
+                  className="p-1 rounded hover:bg-red-500/20 text-slate-500 hover:text-red-200 cursor-pointer shrink-0"
+                  aria-label="Remove learned rule"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Self-Queued Follow-Up & Investigation Backlog */}
       {queuedTargets.length > 0 && (
         <div className="p-3.5 bg-white/[0.02] border border-white/10 rounded-xl space-y-2">
-          <div className="font-medium text-slate-200">Queued Targets ({queuedTargets.length})</div>
+          <div className="font-medium text-slate-200">
+            Self-Initiated Queue ({queuedTargets.length})
+          </div>
           <div className="space-y-1.5">
             {queuedTargets.map((t) => (
               <div
@@ -408,40 +362,30 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
                 <div className="min-w-0 flex-1">
                   <div className="font-medium text-slate-100 truncate">{t.topic}</div>
                   <div className="text-[10px] text-slate-400 truncate tabular-nums">
-                    Source: {t.source} · Depth {t.depth}/{t.maxDepth} · Priority {t.priority}
+                    Origin: {t.source.replace(/_/g, ' ')} · Depth {t.depth}/{t.maxDepth} · Priority {t.priority}
                     {t.notBefore ? ` · Scheduled ${new Date(t.notBefore).toLocaleTimeString()}` : ''}
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    disabled={isRunning}
-                    onClick={() => handleRunCycle(false, t.id)}
-                    className="px-2.5 py-1 rounded bg-purple-600/80 hover:bg-purple-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-40 whitespace-nowrap"
-                  >
-                    Run Now
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleStopTarget(t.id)}
-                    className="px-2 py-1 rounded bg-white/5 hover:bg-red-500/20 text-slate-300 hover:text-red-200 text-[11px] cursor-pointer whitespace-nowrap"
-                  >
-                    Stop
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => handleStopTarget(t.id)}
+                  className="px-2 py-1 rounded bg-white/5 hover:bg-red-500/20 text-slate-300 hover:text-red-200 text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Dismiss
+                </button>
               </div>
             ))}
           </div>
         </div>
       )}
 
-      {/* Cycle History Selector & 8-Stage Pipeline Inspector */}
+      {/* Cycle History & 8-Stage Pipeline Inspector */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
         <div className="p-3 bg-white/[0.02] border border-white/10 rounded-xl space-y-2">
-          <div className="font-medium text-slate-200">Recent Cycles ({cycles.length})</div>
+          <div className="font-medium text-slate-200">Self-Directed Cycles ({cycles.length})</div>
           {cycles.length === 0 ? (
             <p className="text-[11px] text-slate-400 leading-relaxed">
-              No learning cycles recorded yet. Enter a topic above or click &ldquo;Auto-Pick Topic&rdquo; to run all 8 stages.
+              No background research cycles finished yet. Larua runs these automatically on background pulses when corrections, contradictions, or knowledge gaps emerge.
             </p>
           ) : (
             <div className="space-y-1.5 max-h-[420px] overflow-y-auto pr-1">
@@ -467,9 +411,9 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
                       </span>
                     </div>
                     <div className="flex items-center justify-between text-[10px] text-slate-400 tabular-nums">
-                      <span>{c.status.replace('_', ' ')}</span>
+                      <span>{c.status.replace(/_/g, ' ')}</span>
                       <span>
-                        D{c.depth}/{c.maxDepth} · {c.consolidation?.consolidated ? 'Saved' : 'Not saved'}
+                        D{c.depth}/{c.maxDepth} · {c.consolidation?.consolidated ? 'Retained' : 'Unverified'}
                       </span>
                     </div>
                   </button>
@@ -482,7 +426,7 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
         <div className="lg:col-span-2 p-3.5 bg-white/[0.02] border border-white/10 rounded-xl space-y-3">
           {!activeCycle ? (
             <div className="py-10 text-center text-slate-400 text-[11px]">
-              Select a learning cycle to inspect its 8 pipeline stages, evidence sources, test comparisons, and retained memory keys.
+              Select a completed cycle to inspect its synthesized takeaway, 8-stage execution log, evidence sources, and memory keys.
             </div>
           ) : (
             <>
@@ -492,8 +436,13 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
                     {activeCycle.report?.headline || activeCycle.topic}
                   </div>
                   <div className="text-[11px] text-slate-400 mt-0.5">
-                    {activeCycle.questionOrHypothesis}
+                    {activeCycle.consolidation?.synthesizedConclusion || activeCycle.questionOrHypothesis}
                   </div>
+                  {activeCycle.consolidation?.learnedRule && (
+                    <div className="mt-1.5 text-[11px] text-emerald-300">
+                      Rule learned: {activeCycle.consolidation.learnedRule}
+                    </div>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                   {activeCycle.depth < activeCycle.maxDepth && (
@@ -504,7 +453,7 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
                       className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-40 whitespace-nowrap"
                     >
                       <StepForward className="w-3 h-3" />
-                      <span>Run Follow-Up</span>
+                      <span>Deepen</span>
                     </button>
                   )}
                   {onReviewInChat && (
@@ -512,12 +461,12 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
                       type="button"
                       onClick={() =>
                         onReviewInChat(
-                          `Review the findings from autonomous learning cycle #${activeCycle.cycleNumber} on "${activeCycle.topic}" (score ${activeCycle.evaluation?.independentScore ?? 0}/100): ${activeCycle.report?.executiveSummary || ''}`
+                          `Discuss what you learned in cycle #${activeCycle.cycleNumber} on "${activeCycle.topic}": ${activeCycle.consolidation?.synthesizedConclusion || activeCycle.report?.executiveSummary || ''}`
                         )
                       }
                       className="px-2.5 py-1 rounded-lg bg-white/8 hover:bg-white/15 text-slate-100 text-[11px] cursor-pointer whitespace-nowrap"
                     >
-                      Review in Chat
+                      Discuss in Chat
                     </button>
                   )}
                   <button
@@ -563,31 +512,13 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
                 </div>
               </div>
 
-              {/* Sandbox Output & Comparison Matrix */}
+              {/* Hypothesis Verification & Comparison */}
               {activeCycle.testResult && (
                 <div className="space-y-2 pt-1">
                   <div className="text-[11px] font-medium text-slate-300 flex items-center gap-1.5">
                     <Terminal className="w-3.5 h-3.5 text-cyan-300" />
-                    <span>Test &amp; Comparison ({activeCycle.testResult.mode.replace('_', ' ')})</span>
+                    <span>Verification &amp; Comparison ({activeCycle.testResult.mode.replace('_', ' ')})</span>
                   </div>
-
-                  {(activeCycle.testResult.sandboxStdout ||
-                    activeCycle.testResult.sandboxReturnValue ||
-                    activeCycle.testResult.sandboxError) && (
-                    <div className="p-2 rounded-lg bg-black/40 border border-white/10 font-mono text-[10px] space-y-0.5">
-                      {activeCycle.testResult.sandboxStdout && (
-                        <div className="text-slate-200">stdout: {activeCycle.testResult.sandboxStdout}</div>
-                      )}
-                      {activeCycle.testResult.sandboxReturnValue && (
-                        <div className="text-emerald-300">
-                          return: {activeCycle.testResult.sandboxReturnValue}
-                        </div>
-                      )}
-                      {activeCycle.testResult.sandboxError && (
-                        <div className="text-red-300">error: {activeCycle.testResult.sandboxError}</div>
-                      )}
-                    </div>
-                  )}
 
                   {activeCycle.testResult.comparisonRows && activeCycle.testResult.comparisonRows.length > 0 && (
                     <div className="overflow-x-auto rounded-lg border border-white/10">
@@ -595,8 +526,8 @@ export const AutonomousLearningPanel: React.FC<AutonomousLearningPanelProps> = (
                         <thead>
                           <tr className="bg-white/[0.04] border-b border-white/10 text-slate-300">
                             <th className="p-2 font-medium">Criterion</th>
-                            <th className="p-2 font-medium">Prior / Candidate A</th>
-                            <th className="p-2 font-medium">Fresh / Candidate B</th>
+                            <th className="p-2 font-medium">Prior / Baseline</th>
+                            <th className="p-2 font-medium">Fresh / Verified</th>
                             <th className="p-2 font-medium">Outcome</th>
                           </tr>
                         </thead>

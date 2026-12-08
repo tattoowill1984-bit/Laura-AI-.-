@@ -10,6 +10,38 @@ import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 
+export interface BluetoothJobPayload {
+  id: string;
+  action: 'adapter_status' | 'scan' | 'discover_services' | 'read_characteristic' | 'write_characteristic';
+  targetAddress?: string;
+  serviceUuid?: string;
+  characteristicUuid?: string;
+  writeValueHex?: string;
+  scanDurationMs?: number;
+  nameFilter?: string;
+}
+
+export interface BluetoothExecutionResult {
+  status: 'completed' | 'failed';
+  adapterState?: {
+    enabled: boolean;
+    adapterName?: string;
+    adapterAddress?: string;
+    bleSupported?: boolean;
+    scanSupported?: boolean;
+    bondedDevicesCount?: number;
+    permissionsGranted?: string[];
+  };
+  discoveredDevices?: any[];
+  gattServices?: any[];
+  readValueHex?: string;
+  readValueUtf8?: string;
+  resultSummary?: string;
+  error?: string;
+}
+
+export type BluetoothExecutionHandler = (job: BluetoothJobPayload) => Promise<BluetoothExecutionResult>;
+
 export interface CompanionConfig {
   baseUrl: string;
   deviceToken?: string;
@@ -60,8 +92,8 @@ export class AndroidCompanionClient {
         pin,
         deviceName: this.deviceName,
         phoneNumber: this.phoneNumber,
-        appVersion: '1.0.0',
-        capabilities: ['sms_read', 'sms_send', 'sms_sync', 'mms']
+        appVersion: '1.1.0',
+        capabilities: ['sms_read', 'sms_send', 'sms_sync', 'mms', 'bluetooth_scan', 'bluetooth_gatt']
       })
     });
     if (res.success && res.deviceToken) {
@@ -71,7 +103,14 @@ export class AndroidCompanionClient {
     return { success: false, error: res.error || 'Pairing failed' };
   }
 
-  async sendHeartbeat(telemetry: { batteryPercent?: number; isCharging?: boolean; networkType?: string } = {}) {
+  async sendHeartbeat(
+    telemetry: {
+      batteryPercent?: number;
+      isCharging?: boolean;
+      networkType?: string;
+      capabilities?: string[];
+    } = {}
+  ) {
     return this.request('/api/comms/android/heartbeat', {
       method: 'POST',
       body: JSON.stringify({
@@ -110,6 +149,41 @@ export class AndroidCompanionClient {
         body: JSON.stringify({ messages })
       }
     );
+  }
+
+  async pullBluetoothJobs(limit = 5) {
+    return this.request<{ success: boolean; jobs: BluetoothJobPayload[] }>(
+      `/api/comms/android/bluetooth/jobs?limit=${limit}`,
+      { method: 'GET' }
+    );
+  }
+
+  async submitBluetoothResult(jobId: string, result: BluetoothExecutionResult) {
+    return this.request('/api/comms/android/bluetooth/result', {
+      method: 'POST',
+      body: JSON.stringify({
+        jobId,
+        ...result
+      })
+    });
+  }
+
+  async pushBluetoothSnapshot(snapshot: {
+    devices?: any[];
+    peripheral?: {
+      address: string;
+      name?: string;
+      transport?: 'ble' | 'classic' | 'dual' | 'web_bluetooth';
+      rssi?: number;
+      gattServices?: any[];
+    };
+    adapterState?: BluetoothExecutionResult['adapterState'];
+    summary?: string;
+  }) {
+    return this.request('/api/comms/android/bluetooth/snapshot', {
+      method: 'POST',
+      body: JSON.stringify(snapshot)
+    });
   }
 
   async dispatchPendingOutbox(
@@ -151,9 +225,44 @@ export class AndroidCompanionClient {
     }
   }
 
+  async dispatchPendingBluetoothJobs(bluetoothHandler?: BluetoothExecutionHandler) {
+    try {
+      const pulled = await this.pullBluetoothJobs(5);
+      if (!pulled.success || !Array.isArray(pulled.jobs) || pulled.jobs.length === 0) {
+        return 0;
+      }
+
+      let processed = 0;
+      for (const job of pulled.jobs) {
+        if (!bluetoothHandler) {
+          await this.submitBluetoothResult(job.id, {
+            status: 'failed',
+            error: 'No local Android Bluetooth execution handler configured on companion client.'
+          });
+          processed++;
+          continue;
+        }
+        try {
+          const outcome = await bluetoothHandler(job);
+          await this.submitBluetoothResult(job.id, outcome);
+        } catch (err: any) {
+          await this.submitBluetoothResult(job.id, {
+            status: 'failed',
+            error: err?.message || 'Bluetooth job execution error'
+          });
+        }
+        processed++;
+      }
+      return processed;
+    } catch {
+      return 0;
+    }
+  }
+
   start(
     sendSmsHandler?: (to: string, body: string) => Promise<{ success: boolean; carrierId?: string; error?: string }>,
-    onTick?: () => Promise<void>
+    onTick?: () => Promise<void>,
+    bluetoothHandler?: BluetoothExecutionHandler
   ) {
     if (this.isRunning) return;
     this.isRunning = true;
@@ -163,6 +272,7 @@ export class AndroidCompanionClient {
       try {
         await this.sendHeartbeat();
         await this.dispatchPendingOutbox(sendSmsHandler);
+        await this.dispatchPendingBluetoothJobs(bluetoothHandler);
         if (onTick) await onTick();
       } catch {
         // keep polling
@@ -223,6 +333,84 @@ async function pollTermuxInbound(client: AndroidCompanionClient): Promise<void> 
   }
 }
 
+async function executeBluetoothLocally(job: BluetoothJobPayload): Promise<BluetoothExecutionResult> {
+  const customBin = (process.env.LARUA_BT_EXEC_BIN || '').trim();
+  if (customBin) {
+    try {
+      const { stdout } = await execFileAsync(customBin, [JSON.stringify(job)], { timeout: 25000 });
+      const parsed = JSON.parse(stdout || '{}');
+      return {
+        status: parsed.status === 'failed' ? 'failed' : 'completed',
+        adapterState: parsed.adapterState,
+        discoveredDevices: Array.isArray(parsed.discoveredDevices) ? parsed.discoveredDevices : undefined,
+        gattServices: Array.isArray(parsed.gattServices) ? parsed.gattServices : undefined,
+        readValueHex: parsed.readValueHex,
+        readValueUtf8: parsed.readValueUtf8,
+        resultSummary: parsed.resultSummary,
+        error: parsed.error
+      };
+    } catch (err: any) {
+      return {
+        status: 'failed',
+        error: `LARUA_BT_EXEC_BIN (${customBin}) execution failed: ${err?.message || 'unknown error'}`
+      };
+    }
+  }
+
+  // Honest probe for Linux BlueZ bluetoothctl when running on a Linux/chroot host with BT hardware
+  try {
+    if (job.action === 'adapter_status') {
+      const { stdout } = await execFileAsync('bluetoothctl', ['show'], { timeout: 6000 });
+      const powered = /Powered:\s+yes/i.test(stdout);
+      const nameMatch = stdout.match(/Name:\s+(.+)/i);
+      const addrMatch = stdout.match(/Controller\s+([0-9A-Fa-f:]{17})/i);
+      return {
+        status: 'completed',
+        adapterState: {
+          enabled: powered,
+          adapterName: nameMatch?.[1]?.trim(),
+          adapterAddress: addrMatch?.[1]?.trim(),
+          bleSupported: true,
+          scanSupported: powered
+        },
+        resultSummary: `Local bluetoothctl controller ${addrMatch?.[1] || 'unknown'} (powered=${powered})`
+      };
+    }
+    if (job.action === 'scan') {
+      const timeoutSec = Math.max(2, Math.min(12, Math.round((job.scanDurationMs || 5000) / 1000)));
+      await execFileAsync('bluetoothctl', ['--timeout', String(timeoutSec), 'scan', 'on'], {
+        timeout: (timeoutSec + 4) * 1000
+      });
+      const { stdout } = await execFileAsync('bluetoothctl', ['devices'], { timeout: 5000 });
+      const devices = stdout
+        .split('\n')
+        .map((line) => line.match(/^Device\s+([0-9A-Fa-f:]{17})\s*(.*)$/))
+        .filter((m): m is RegExpMatchArray => Boolean(m))
+        .map((m) => ({
+          address: m[1],
+          name: m[2]?.trim() || undefined,
+          transport: 'ble' as const
+        }))
+        .filter((d) => !job.nameFilter || (d.name || '').toLowerCase().includes(job.nameFilter.toLowerCase()));
+      return {
+        status: 'completed',
+        discoveredDevices: devices,
+        resultSummary: `Discovered ${devices.length} Bluetooth device(s) via bluetoothctl`
+      };
+    }
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') {
+      return { status: 'failed', error: err?.message || 'bluetoothctl failed' };
+    }
+  }
+
+  return {
+    status: 'failed',
+    error:
+      'Native Android Bluetooth hardware access requires the LARUA Android Companion Kotlin app (android_companion/) or Android Chrome Web Bluetooth bridge on your phone.'
+  };
+}
+
 async function runCli(): Promise<void> {
   const baseUrl = (process.env.LARUA_BASE_URL || process.env.LUNA_BASE_URL || 'http://127.0.0.1:3000').trim();
   const pairingPin = (process.env.LARUA_PAIRING_PIN || process.env.LUNA_PAIRING_PIN || '').trim();
@@ -253,8 +441,8 @@ async function runCli(): Promise<void> {
     console.log(paired.deviceToken);
   }
 
-  console.log(`Starting LARUA Android Companion bridge against ${baseUrl}...`);
-  client.start(sendViaTermuxApi, () => pollTermuxInbound(client));
+  console.log(`Starting LARUA Android Companion bridge (SMS + Bluetooth) against ${baseUrl}...`);
+  client.start(sendViaTermuxApi, () => pollTermuxInbound(client), executeBluetoothLocally);
 }
 
 const isDirectExecution =

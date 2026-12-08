@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   buildAutonomousLearningPromptContext,
+  deleteLearnedRule,
+  extractAndLearnFromInteraction,
   loadAutonomousLearningState,
   queueLearningTarget,
   runAutonomousLearningCycle,
@@ -320,6 +322,97 @@ test('Test 4: Tool declarations preserve existing arrays and larua_autonomous_le
     queueLearningTarget({ topic: 'Prompt context verification' }, baseDir);
     const ctx = buildAutonomousLearningPromptContext(baseDir);
     assert.match(ctx, /Prompt context verification/);
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('Test 5: Interaction learning extracts concrete rules from user corrections & tool failures, ignores benign questions, and injects rules into prompt context', () => {
+  const baseDir = createTempStateDir('larua-learn-interact-');
+  try {
+    // 1. Benign informational question must NOT pollute learned behavioral rules
+    const benign = extractAndLearnFromInteraction({
+      prompt: 'Why is my name is failing to load?',
+      responseText: 'Checking your config now.',
+      customBaseDir: baseDir
+    });
+    assert.equal(benign.rulesLearned.length, 0);
+
+    // 2. Direct user correction -> immediate rule extraction + background target + prompt injection
+    const corr = extractAndLearnFromInteraction({
+      prompt: "That's not what I meant. Stop asking me to open tabs or write verification code.",
+      responseText: 'Understood, I will handle that directly without manual steps.',
+      customBaseDir: baseDir
+    });
+    assert.ok(corr.rulesLearned.length >= 1, 'User correction must produce persistent behavioral rule');
+    assert.ok(corr.queuedTarget, 'Unresolved user correction should queue high-priority follow-up');
+    assert.equal(corr.queuedTarget?.source, 'user_correction');
+
+    // 3. Tool / discrepancy failure -> operational rule stored
+    const failLearn = extractAndLearnFromInteraction({
+      prompt: 'Check my deployment status',
+      responseText: 'Attempted status lookup.',
+      blockedOrUnavailable: ['Tool larua_web_search failed: network timeout'],
+      claimDiscrepancies: ['email_send: No external send occurred in this turn'],
+      customBaseDir: baseDir
+    });
+    assert.ok(failLearn.rulesLearned.length >= 2);
+
+    // Verify prompt context injects active learned behavioral rules automatically
+    const promptCtx = buildAutonomousLearningPromptContext(baseDir);
+    assert.match(promptCtx, /ACTIVE LEARNED LESSONS/);
+    assert.match(promptCtx, /Act autonomously end-to-end/);
+    assert.match(promptCtx, /executed tool receipt/i);
+
+    // Verify selectNextLearningTarget prioritizes user correction cleanly
+    const next = selectNextLearningTarget({ customBaseDir: baseDir });
+    assert.ok(next);
+    assert.equal(next.source, 'user_correction');
+
+    // Verify rule deletion works cleanly
+    const firstRuleId = corr.rulesLearned[0].id;
+    assert.equal(deleteLearnedRule(firstRuleId, baseDir), true);
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('Test 6: Autonomous cycle without human verificationCode synthesizes clean conclusion & behavioral rule rather than raw snippet dumps', async () => {
+  const baseDir = createTempStateDir('larua-learn-synth-');
+  try {
+    const cycle = await runAutonomousLearningCycle({
+      topic: 'PostgreSQL advisory lock semantics',
+      questionOrHypothesis: 'Session-level advisory locks persist until unlock or disconnect.',
+      customBaseDir: baseDir,
+      searchFn: async () => ({
+        success: true,
+        source: 'mock_search',
+        summary: 'PostgreSQL docs on advisory locks',
+        results: [
+          {
+            title: 'PostgreSQL Explicit Locking Docs',
+            url: 'https://www.postgresql.org/docs/current/explicit-locking.html',
+            domain: 'postgresql.org',
+            snippet: 'Session-level advisory locks must be explicitly released by the session or are released on disconnect.'
+          },
+          {
+            title: 'Transaction Advisory Locks Guide',
+            url: 'https://wiki.postgresql.org/wiki/Lock_Monitoring',
+            domain: 'wiki.postgresql.org',
+            snippet: 'Transaction-level advisory locks automatically release at transaction end without manual unlock.'
+          }
+        ]
+      })
+    });
+
+    assert.ok(cycle);
+    assert.equal(cycle.evaluation?.shouldConsolidate, true);
+    assert.ok(cycle.consolidation?.synthesizedConclusion);
+    assert.equal(cycle.consolidation?.synthesizedConclusion?.includes('||'), false, 'Must synthesize clean conclusion instead of raw || join');
+    assert.ok(cycle.consolidation?.learnedRule, 'Multi-source verified research should yield an operational rule');
+
+    const st = loadAutonomousLearningState(baseDir);
+    assert.ok(st.learnedRules.some((r) => r.cycleId === cycle.id));
   } finally {
     fs.rmSync(baseDir, { recursive: true, force: true });
   }

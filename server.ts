@@ -156,6 +156,7 @@ import {
   PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
   UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
   AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
+  BLUETOOTH_TOOL_DECLARATIONS,
   TELEGRAM_TOOL_DECLARATIONS,
   dispatchChatAutonomyTool,
   dispatchCompanionChatTool,
@@ -165,7 +166,9 @@ import {
 } from './larua_control_bridge';
 import {
   buildAutonomousLearningPromptContext,
+  deleteLearnedRule,
   deleteLearningCycle,
+  extractAndLearnFromInteraction,
   loadAutonomousLearningState,
   queueLearningTarget,
   runAutonomousLearningCycle,
@@ -395,6 +398,15 @@ import {
   ackOutboxMessage,
   syncInboundSmsBatch
 } from './android_companion_bridge';
+import {
+  getBluetoothBridgeStatus,
+  getBluetoothPeripheralProfile,
+  ingestBluetoothSnapshot,
+  pullPendingBluetoothJobs,
+  queueBluetoothJob,
+  submitBluetoothJobResult,
+  waitForBluetoothJobCompletion
+} from './bluetooth_bridge';
 import {
   CenturyMemorySystem,
   KeyVault,
@@ -1873,6 +1885,7 @@ You, Larua AI, are ONE cohesive personal assistant — not a collection of separ
 
 EXECUTION RULE (NO HAND-HOLDING & INTERNAL PROBLEM-SOLVING):
 - Solve problems internally before asking Will: when you encounter a missing detail, ambiguity, conflicting information, or a tool error, diagnose what happened, check your internal tools first (search persistent memory, contacts, reminders, logistics plans, workspace files, diagnostics, or run a web search), pick the best valid approach, and accomplish the work yourself. Never ask Will what you should do for internal reasoning, research, planning, retries, or troubleshooting.
+- You learn continuously on your own: NEVER ask the user to trigger research loops, supply test/verification code, troubleshoot your own errors, or manually click panels to make you learn. Extract lessons from mistakes and corrections automatically and apply your active learned rules directly.
 - When the user gives a compound request or asks for a briefing, triage, catch-up, or multi-step coordination ("check my messages and plan my week", "give me a morning briefing", "prepare for my Denver trip and remind me..."), call larua_coordinate_workflow or larua_get_unified_briefing (and any additional tools needed) right away instead of stopping after one narrow step.
 - When the user asks you to perform ordinary assistant work that your connected tools support (creating reminders, saving or searching memories, tracking follow-ups, reading/searching/summarizing/drafting/organizing Gmail, checking SMS status/history/contacts, web search/browse, reading/creating non-critical workspace files, bounded tasks), execute immediately without asking permission or saying "Should I proceed?".
 - ONLY ask Will or pause for confirmation at a true external boundary: (1) irreversible outbound external sends (larua_email_manage with action 'send' or 'reply', and larua_sms_manage with action 'send') requiring exact recipient, subject, body, attachments, and context approval, or (2) a required external credential/contact/personal choice that does not exist anywhere in memory, contacts, or workspace files. When an email/SMS send needs approval, call the tool once with exact parameters so the runtime renders the approval card automatically.
@@ -2488,7 +2501,8 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         ...ASSISTANT_CAPABILITY_TOOL_DECLARATIONS,
         ...PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
         ...UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
-        ...AUTONOMOUS_LEARNING_TOOL_DECLARATIONS
+        ...AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
+        ...BLUETOOTH_TOOL_DECLARATIONS
       ];
 
       const openAiTools = allChatToolDeclarations.map((decl: any) => ({
@@ -3301,8 +3315,20 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       // Stage 6: Epistemic Consolidation & Persistent Knowledge Distillation
       const consolidationStart = Date.now();
       let distillationOk = false;
+      let learnedCountThisTurn = 0;
       try {
         distillInteractionIntoKnowledge(prompt || '', accumulatedResponseText, turnActionsTaken);
+        const autoLearned = extractAndLearnFromInteraction({
+          prompt: prompt || '',
+          responseText: accumulatedResponseText,
+          toolsUsed: Array.from(new Set(turnToolsUsed)),
+          blockedOrUnavailable: turnBlocked,
+          claimDiscrepancies: claimValidation.discrepancies.map((d) => `${d.category}: ${d.actualRuntimeFact}`),
+          usedFallback: Boolean(successfulEngine && successfulEngine !== activeEngineProfile),
+          requestedEngine: activeEngineProfile,
+          actualEngine: successfulEngine || activeEngineProfile
+        });
+        learnedCountThisTurn = autoLearned.rulesLearned.length;
         distillationOk = true;
       } catch (distillErr) {
         console.warn('[KnowledgeBase] Distillation warning:', distillErr);
@@ -3315,11 +3341,15 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
         status: distillationOk ? 'completed' : 'alert',
         latencyMs: Math.max(0, Date.now() - consolidationStart),
         details: distillationOk
-          ? `Distilled interaction into Persistent Knowledge Base (${memorySyncedOk ? 'open memory synced' : 'open memory skipped'}).`
+          ? `Distilled interaction into Persistent Knowledge Base (${learnedCountThisTurn} behavioral lesson(s) captured; ${memorySyncedOk ? 'open memory synced' : 'open memory skipped'}).`
           : `Knowledge base distillation encountered an error; open memory ${memorySyncedOk ? 'synced' : 'not synced'}.`
       });
       if (distillationOk) {
-        turnActionsTaken.push('Synchronized stream of consciousness and post-training memory distillation');
+        turnActionsTaken.push(
+          learnedCountThisTurn > 0
+            ? `Learned ${learnedCountThisTurn} behavioral lesson(s) and synchronized memory distillation`
+            : 'Synchronized stream of consciousness and post-training memory distillation'
+        );
       }
 
       // Compute real integrity score from live cryptographic chain & defense containment checks
@@ -4612,6 +4642,25 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       res.json({ success: true, state: loadAutonomousLearningState() });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to delete learning cycle' });
+    }
+  });
+
+  app.delete('/api/learning/rules/:id', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Removing a learned rule requires OPERATE authorization.'
+        });
+      }
+      const ok = deleteLearnedRule(req.params.id);
+      if (!ok) {
+        return res.status(404).json({ success: false, error: 'Learned rule not found' });
+      }
+      res.json({ success: true, state: loadAutonomousLearningState() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to delete learned rule' });
     }
   });
 
@@ -7497,8 +7546,14 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       const companionToken =
         (typeof req.headers['x-companion-token'] === 'string' ? req.headers['x-companion-token'] : '') ||
         (authHeader && authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '');
-      const { batteryPercent, isCharging, networkType, phoneNumber } = req.body || {};
-      const result = recordCompanionHeartbeat(companionToken, { batteryPercent, isCharging, networkType, phoneNumber });
+      const { batteryPercent, isCharging, networkType, phoneNumber, capabilities } = req.body || {};
+      const result = recordCompanionHeartbeat(companionToken, {
+        batteryPercent,
+        isCharging,
+        networkType,
+        phoneNumber,
+        capabilities
+      });
       if (!result.success) {
         return res.status(401).json(result);
       }
@@ -7568,6 +7623,131 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Inbound sync error' });
+    }
+  });
+
+  // 6.5b Android Companion Bluetooth & BLE GATT Bridge Endpoints
+  app.get('/api/comms/android/bluetooth/jobs', (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      const companionToken =
+        (typeof req.headers['x-companion-token'] === 'string' ? req.headers['x-companion-token'] : '') ||
+        (authHeader && authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '');
+      const limit = Number(req.query.limit) || 5;
+      const result = pullPendingBluetoothJobs(companionToken, limit);
+      if (!result.success) {
+        return res.status(401).json(result);
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Bluetooth job pull error' });
+    }
+  });
+
+  app.post('/api/comms/android/bluetooth/result', (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      const companionToken =
+        (typeof req.headers['x-companion-token'] === 'string' ? req.headers['x-companion-token'] : '') ||
+        (authHeader && authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '');
+      const result = submitBluetoothJobResult(companionToken, req.body || {});
+      if (!result.success) {
+        const statusCode = result.error?.toLowerCase().includes('unauthorized') ? 401 : 400;
+        return res.status(statusCode).json(result);
+      }
+      executiveEvents.emit('bluetooth_update', {
+        jobId: result.job?.id,
+        status: result.job?.status,
+        action: result.job?.action,
+        devicesUpserted: result.devicesUpserted || 0
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Bluetooth result submission error' });
+    }
+  });
+
+  app.post('/api/comms/android/bluetooth/snapshot', (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      const companionToken =
+        (typeof req.headers['x-companion-token'] === 'string' ? req.headers['x-companion-token'] : '') ||
+        (authHeader && authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '');
+      const result = ingestBluetoothSnapshot(companionToken, req.body || {});
+      if (!result.success) {
+        const statusCode = result.error?.toLowerCase().includes('unauthorized') ? 401 : 400;
+        return res.status(statusCode).json(result);
+      }
+      executiveEvents.emit('bluetooth_update', {
+        snapshot: true,
+        devicesUpserted: result.devicesUpserted,
+        gattServicesRecorded: result.gattServicesRecorded
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Bluetooth snapshot ingestion error' });
+    }
+  });
+
+  app.get('/api/comms/android/bluetooth/status', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+      }
+      const status = getBluetoothBridgeStatus();
+      res.json({ success: true, ...status });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read Bluetooth bridge status' });
+    }
+  });
+
+  app.get('/api/comms/android/bluetooth/devices/:address', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+      }
+      const device = getBluetoothPeripheralProfile(req.params.address);
+      if (!device) {
+        return res.status(404).json({
+          success: false,
+          error: 'PERIPHERAL_NOT_FOUND',
+          message: `No Bluetooth peripheral cached for "${req.params.address}".`
+        });
+      }
+      res.json({ success: true, device });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read peripheral profile' });
+    }
+  });
+
+  app.post('/api/comms/android/bluetooth/jobs', async (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+        return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+      }
+      const body = req.body || {};
+      const queued = queueBluetoothJob({
+        action: body.action,
+        deviceId: body.deviceId,
+        targetAddress: body.targetAddress,
+        serviceUuid: body.serviceUuid,
+        characteristicUuid: body.characteristicUuid,
+        writeValueHex: body.writeValueHex,
+        writeValueText: body.writeValueText,
+        scanDurationMs: body.scanDurationMs,
+        nameFilter: body.nameFilter
+      });
+      if (!queued.success || !queued.job) {
+        return res.status(400).json(queued);
+      }
+      const waitMs =
+        typeof body.waitMs === 'number' && Number.isFinite(body.waitMs)
+          ? Math.max(0, Math.min(body.waitMs, 15000))
+          : 0;
+      const job = waitMs > 0 ? (await waitForBluetoothJobCompletion(queued.job.id, waitMs)) || queued.job : queued.job;
+      res.json({ success: true, job });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to queue Bluetooth job' });
     }
   });
 
@@ -8674,6 +8854,13 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       } catch {}
     };
 
+    const onBluetoothUpdate = (payload: any) => {
+      try {
+        res.write(`data: ${JSON.stringify({ type: 'bluetooth_update', ...payload })}\n\n`);
+        if (typeof (res as any).flush === 'function') (res as any).flush();
+      } catch {}
+    };
+
     executiveEvents.on('cycle_completed', onCycle);
     executiveEvents.on('state_change', onStateChange);
     executiveEvents.on('reminders_triggered', onRemindersTriggered);
@@ -8681,6 +8868,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
     executiveEvents.on('engine_disconnection', onEngineDisconnection);
     executiveEvents.on('heartbeat_recorded', onHeartbeatRecorded);
     executiveEvents.on('autonomous_learning_cycle', onLearningCycle);
+    executiveEvents.on('bluetooth_update', onBluetoothUpdate);
     runtimeBus.on('event', onRuntimeEvent);
 
     req.on('close', () => {
@@ -8691,6 +8879,7 @@ STRICT REASONING RULE: You are strictly forbidden from silently blending, mushin
       executiveEvents.off('engine_disconnection', onEngineDisconnection);
       executiveEvents.off('heartbeat_recorded', onHeartbeatRecorded);
       executiveEvents.off('autonomous_learning_cycle', onLearningCycle);
+      executiveEvents.off('bluetooth_update', onBluetoothUpdate);
       runtimeBus.off('event', onRuntimeEvent);
     });
   });
