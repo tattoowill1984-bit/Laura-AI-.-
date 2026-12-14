@@ -1,0 +1,260 @@
+import type {
+  CHAT_AUTONOMOUS_TOOL_DECLARATIONS,
+  COMPANION_CHAT_TOOL_DECLARATIONS,
+  TELEGRAM_TOOL_DECLARATIONS,
+  ASSISTANT_CAPABILITY_TOOL_DECLARATIONS,
+  PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
+  UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
+  AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
+  BLUETOOTH_TOOL_DECLARATIONS
+} from './larua_control_bridge.js';
+
+export type ChatTurnCategory = 'CONVERSATION' | 'RETRIEVAL' | 'ACTION';
+
+export type ActionDomain =
+  | 'communication'
+  | 'reminder'
+  | 'logistics'
+  | 'workspace'
+  | 'task'
+  | 'memory';
+
+export type RetrievalDomain =
+  | 'web_search'
+  | 'web_browse'
+  | 'memory_search'
+  | 'workspace_inspect'
+  | 'diagnostics';
+
+export interface ChatIntentResolution {
+  category: ChatTurnCategory;
+  domains: Array<ActionDomain | RetrievalDomain>;
+  isSearchInquiry: boolean;
+  reason: string;
+  matchedToolNames: string[];
+}
+
+// 1. Pure conversational patterns (greetings, social check-ins, small talk, gratitude)
+const GREETING_OR_CHITCHAT_REGEX =
+  /^(?:gm|good\s+morning|morning|good\s+afternoon|good\s+evening|good\s+day|g'day|gday|hello|hi|hey|howdy|yo|sup|what's\s+up|how\s+are\s+you|how\s+is\s+it\s+going|how\s+are\s+things|are\s+you\s+there|you\s+there|can\s+you\s+hear\s+me|ping|test|testing|hello\?|thanks|thank\s+you|thx|ty|appreciate\s+it|ok|okay|cool|nice|great|awesome|sounds\s+good|alright|sure|got\s+it|bye|goodbye|good\s+night|see\s+ya)[\s!.,?]*$/i;
+
+// 2. Action triggers (user requests an action, state change, or external communication)
+const COMMUNICATION_ACTION_REGEX =
+  /\b(?:send\s+(?:an?\s+)?email|draft\s+(?:an?\s+)?email|email\s+to\b|reply\s+to\s+(?:the\s+)?email|send\s+(?:an?\s+)?(?:sms|text)|text\s+(?:to\s+)?[a-z0-9+_-]+|send\s+(?:a\s+)?telegram|telegram\s+message)\b/i;
+
+const REMINDER_ACTION_REGEX =
+  /\b(?:remind\s+me\s+(?:to|in|at|on|tomorrow|tonight)|set\s+(?:a\s+)?reminder|create\s+(?:a\s+)?reminder|schedule\s+(?:a\s+)?reminder|snooze\s+reminder|complete\s+reminder|dismiss\s+reminder|delete\s+reminder|clear\s+reminder|list\s+(?:my\s+)?reminders|show\s+reminders)\b/i;
+
+const LOGISTICS_ACTION_REGEX =
+  /\b(?:plan\s+logistics|manage\s+logistics|schedule\s+conflicts?|logistics\s+readiness|readiness\s+brief|logistics\s+scan|coordinate\s+(?:my\s+)?(?:schedule|plans?|day|itinerary))\b/i;
+
+const WORKSPACE_MUTATION_REGEX =
+  /\b(?:write\s+file|create\s+file|save\s+file|delete\s+file|remove\s+file|move\s+file|rename\s+file|run\s+command|npm\s+(?:run\s+)?(?:test|lint|build)|git\s+(?:status|diff|log)|typecheck|run\s+tests?)\b/i;
+
+const TASK_OR_COORDINATION_REGEX =
+  /\b(?:create\s+(?:and\s+run\s+)?bounded\s+task|run\s+(?:bounded\s+)?task\s+bt_|execute\s+end-to-end|coordinate\s+workflow|triage\s+(?:all\s+)?(?:messages|communications|inbox)|autonomous\s+learning(?:\s+cycle)?)\b/i;
+
+const MEMORY_MUTATION_REGEX =
+  /\b(?:remember\s+that\b|record\s+memory|verify\s+memory|delete\s+memory|archive\s+memory)\b/i;
+
+// 3. Retrieval triggers (read-only inspection of web, files, memory, or diagnostics)
+const WEB_SEARCH_TRIGGER_REGEX =
+  /\b(?:web\s+search|search\s+(?:the\s+)?web|search\s+for|google(?:\s+for|\s+search)?|look\s+up\s+online|latest\s+news(?:\s+on|\s+about)?|weather\s+in|stock\s+price\s+of|live\s+score)\b/i;
+
+const MEMORY_SEARCH_TRIGGER_REGEX =
+  /\b(?:search\s+(?:my\s+)?memory|find\s+in\s+memory|recall\s+(?:what|who|when|where|why|how)|what\s+did\s+we\s+decide|check\s+(?:my\s+)?memory)\b/i;
+
+const WORKSPACE_INSPECT_TRIGGER_REGEX =
+  /\b(?:list\s+files|list\s+dir(?:ectory)?|\bls\b|inspect\s+file|read\s+file|\bcat\b\s+[\w.-]+|view\s+file|show\s+files|inspect\s+(?:package\.json|server\.ts|tsconfig|src\/))\b/i;
+
+const DIAGNOSTICS_TRIGGER_REGEX =
+  /\b(?:check\s+health|health\s+check|system\s+status|run\s+diagnostics|system\s+diagnostics|check\s+engine\s+health)\b/i;
+
+/**
+ * Classifies an incoming chat turn into CONVERSATION, RETRIEVAL, or ACTION,
+ * and returns the intentional, minimal subset of tool names required.
+ */
+export function classifyChatTurnIntent(
+  rawPrompt: string = '',
+  options: {
+    hasAttachments?: boolean;
+    hasUrl?: boolean;
+    searchGroundingToggle?: 'on' | 'off' | 'auto' | boolean;
+  } = {}
+): ChatIntentResolution {
+  const prompt = rawPrompt.trim();
+  if (!prompt) {
+    return {
+      category: 'CONVERSATION',
+      domains: [],
+      isSearchInquiry: false,
+      reason: 'Empty prompt defaults to conversational response',
+      matchedToolNames: []
+    };
+  }
+
+  // 1. Check pure greetings and conversational check-ins FIRST
+  if (GREETING_OR_CHITCHAT_REGEX.test(prompt)) {
+    return {
+      category: 'CONVERSATION',
+      domains: [],
+      isSearchInquiry: false,
+      reason: 'Greeting or conversational check-in: pure conversation path without tools',
+      matchedToolNames: []
+    };
+  }
+
+  const domains: Array<ActionDomain | RetrievalDomain> = [];
+  const toolNames = new Set<string>();
+
+  // 2. Action domain checks
+  let isAction = false;
+
+  if (COMMUNICATION_ACTION_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('communication');
+    toolNames.add('larua_email_manage');
+    toolNames.add('larua_sms_manage');
+    toolNames.add('larua_telegram_manage');
+    toolNames.add('larua_telegram_send');
+    toolNames.add('larua_search_memory');
+  }
+
+  if (REMINDER_ACTION_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('reminder');
+    toolNames.add('larua_create_reminder');
+    toolNames.add('larua_list_reminders');
+    toolNames.add('larua_manage_reminder');
+    toolNames.add('larua_manage_followup');
+  }
+
+  if (LOGISTICS_ACTION_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('logistics');
+    toolNames.add('larua_plan_logistics');
+    toolNames.add('larua_manage_logistics');
+    toolNames.add('larua_coordinate_workflow');
+    toolNames.add('larua_get_unified_briefing');
+    toolNames.add('larua_manage_followup');
+  }
+
+  if (WORKSPACE_MUTATION_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('workspace');
+    toolNames.add('larua_write_file');
+    toolNames.add('larua_delete_file');
+    toolNames.add('larua_move_file');
+    toolNames.add('larua_run_command');
+    toolNames.add('larua_inspect_file');
+    toolNames.add('larua_list_directory');
+  }
+
+  if (TASK_OR_COORDINATION_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('task');
+    toolNames.add('larua_create_bounded_task');
+    toolNames.add('larua_run_bounded_task');
+    toolNames.add('larua_coordinate_workflow');
+    toolNames.add('larua_get_unified_briefing');
+    toolNames.add('larua_autonomous_learning');
+  }
+
+  if (MEMORY_MUTATION_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('memory');
+    toolNames.add('larua_record_memory');
+    toolNames.add('larua_verify_memory');
+    toolNames.add('larua_delete_memory');
+    toolNames.add('larua_search_memory');
+  }
+
+  if (isAction) {
+    return {
+      category: 'ACTION',
+      domains,
+      isSearchInquiry: false,
+      reason: `Action intent detected for domains: ${domains.join(', ')}`,
+      matchedToolNames: Array.from(toolNames)
+    };
+  }
+
+  // 3. Retrieval domain checks (read-only inspection & search)
+  let isRetrieval = false;
+
+  const urlPresent = Boolean(options.hasUrl || /https?:\/\/\S+/i.test(prompt));
+  if (urlPresent) {
+    isRetrieval = true;
+    domains.push('web_browse');
+    toolNames.add('larua_web_browse');
+  }
+
+  const explicitSearch = options.searchGroundingToggle === true || options.searchGroundingToggle === 'on';
+  const naturalSearch =
+    options.searchGroundingToggle !== false &&
+    options.searchGroundingToggle !== 'off' &&
+    WEB_SEARCH_TRIGGER_REGEX.test(prompt);
+
+  if (explicitSearch || naturalSearch) {
+    isRetrieval = true;
+    domains.push('web_search');
+    toolNames.add('larua_web_search');
+    toolNames.add('web_search');
+    toolNames.add('larua_web_browse');
+  }
+
+  if (MEMORY_SEARCH_TRIGGER_REGEX.test(prompt)) {
+    isRetrieval = true;
+    domains.push('memory_search');
+    toolNames.add('larua_search_memory');
+  }
+
+  if (WORKSPACE_INSPECT_TRIGGER_REGEX.test(prompt)) {
+    isRetrieval = true;
+    domains.push('workspace_inspect');
+    toolNames.add('larua_list_directory');
+    toolNames.add('larua_inspect_file');
+  }
+
+  if (DIAGNOSTICS_TRIGGER_REGEX.test(prompt)) {
+    isRetrieval = true;
+    domains.push('diagnostics');
+    toolNames.add('larua_get_health');
+    toolNames.add('larua_get_diagnostics');
+  }
+
+  if (isRetrieval) {
+    return {
+      category: 'RETRIEVAL',
+      domains,
+      isSearchInquiry: domains.includes('web_search'),
+      reason: `Read-only retrieval intent detected for domains: ${domains.join(', ')}`,
+      matchedToolNames: Array.from(toolNames)
+    };
+  }
+
+  // 4. Default: Ordinary conversational discussion, conceptual Q&A, writing, advice
+  // Zero tools exposed, no executive authorization or approval checks required!
+  return {
+    category: 'CONVERSATION',
+    domains: [],
+    isSearchInquiry: false,
+    reason: 'Ordinary discussion, question, or explanation: direct conversational path without tools',
+    matchedToolNames: []
+  };
+}
+
+/**
+ * Filters the master catalog of tool declarations to only include
+ * the intentional tools matching the resolved intent.
+ */
+export function filterDeclarationsForIntent(
+  allDeclarations: any[],
+  allowedToolNames: string[]
+): any[] {
+  if (!Array.isArray(allowedToolNames) || allowedToolNames.length === 0) {
+    return [];
+  }
+  const allowedSet = new Set(allowedToolNames);
+  return allDeclarations.filter((decl) => decl && allowedSet.has(decl.name));
+}

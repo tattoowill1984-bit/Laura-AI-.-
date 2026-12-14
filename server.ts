@@ -285,6 +285,10 @@ import {
   loadStandingPermissionPolicy,
   updateStandingPermissionPolicy
 } from './permission_policy_evaluator';
+import {
+  classifyChatTurnIntent,
+  filterDeclarationsForIntent
+} from './chat_intent_router';
 import { listScheduledIdempotencyRecords } from './scheduled_idempotency';
 import {
   buildRedactedSecondOpinionPayload,
@@ -2426,7 +2430,20 @@ Persistent Knowledge & Memory Principles:
         ...BLUETOOTH_TOOL_DECLARATIONS
       ];
 
-      const openAiTools = allChatToolDeclarations.map((decl: any) => ({
+      // Intentional capability routing: only expose tools when the user's turn actually requires them.
+      // Pure conversation, greetings (like "GM"), conceptual questions, and discussions expose ZERO tools.
+      const turnIntent = classifyChatTurnIntent(prompt || '', {
+        hasAttachments: Array.isArray(attachments) && attachments.length > 0,
+        hasUrl: hasIncomingUrl,
+        searchGroundingToggle: useSearchGrounding
+      });
+
+      const intentionalChatToolDeclarations = filterDeclarationsForIntent(
+        allChatToolDeclarations,
+        turnIntent.matchedToolNames
+      );
+
+      const openAiTools = intentionalChatToolDeclarations.map((decl: any) => ({
         type: 'function' as const,
         function: {
           name: decl.name,
@@ -2847,7 +2864,7 @@ Persistent Knowledge & Memory Principles:
                 connState.activeEngineId === 'local-openai-compatible' ? connState.activeModelName : undefined,
               history: Array.isArray(history) ? history : undefined,
               attachments: Array.isArray(attachments) ? attachments : undefined,
-              tools: openAiTools,
+              tools: openAiTools.length > 0 ? openAiTools : undefined,
               executeTool: (fc) =>
                 executeTrackedChatTool(fc, 'larua-local-openai-agent', 'OpenAI-compatible function call dispatch')
             }
@@ -2928,24 +2945,12 @@ Persistent Knowledge & Memory Principles:
             : useSearchGrounding === 'off' || useSearchGrounding === false
             ? false
             : 'auto';
-        const hasAssistantOrWorkspaceToolIntent = Boolean(
-          prompt &&
-            /\b(file|files|dir|directory|folder|package\.json|server\.ts|src\/|tests\/|code|repo|workspace|memory|remember|forget|email|emails|gmail|inbox|draft|sms|text|texts|text\s+message|android|phone|contact|contacts|reminder|reminders|remind|follow-?up|commitment|bounded\s+task|task\s+bt_|logistics|schedule|conflict|itinerary|agenda|coordinate|coordination|briefing|catch\s+me\s+up|triage|readiness|prepare|prep|plan|appointment|vet|clinic|doctor|trip|meeting|diagnostic|diagnostics|health|audit|run\s+tests?|npm\s+test|lint|typecheck|build|git\s+(?:status|diff|log))\b/i.test(
-              prompt
-            )
-        );
         const isSearchInquiry =
           searchOverride === true
             ? true
             : searchOverride === false
             ? false
-            : Boolean(
-                prompt &&
-                  !hasAssistantOrWorkspaceToolIntent &&
-                  /\b(search|google|look up|latest|breaking|news|today|weather|current price|stock price|live score)\b/i.test(
-                    prompt
-                  )
-              );
+            : turnIntent.isSearchInquiry;
 
         if (isSearchInquiry && !urlMatch) {
           writeSSE({
@@ -2967,11 +2972,14 @@ Persistent Knowledge & Memory Principles:
               ? ThinkingLevel.MEDIUM
               : ThinkingLevel.LOW,
           isSearchInquiry,
-          tools: [
-            {
-              functionDeclarations: allChatToolDeclarations as any
-            }
-          ],
+          tools:
+            intentionalChatToolDeclarations.length > 0
+              ? [
+                  {
+                    functionDeclarations: intentionalChatToolDeclarations as any
+                  }
+                ]
+              : [],
           isClientDisconnected: () => isClientDisconnected,
           hasOpenAiCompatibleConfigured,
           promptStrategyName: promptStrategy.name,
@@ -3031,7 +3039,7 @@ Persistent Knowledge & Memory Principles:
               localEndpointOverride: connState.activeLocalEndpoint,
               history: Array.isArray(history) ? history : undefined,
               attachments: Array.isArray(attachments) ? attachments : undefined,
-              tools: openAiTools,
+              tools: openAiTools.length > 0 ? openAiTools : undefined,
               executeTool: (fc) =>
                 executeTrackedChatTool(fc, 'larua-tier3-openai-bridge', 'Tier 3 OpenAI-compatible function call dispatch')
             }

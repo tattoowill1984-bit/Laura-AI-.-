@@ -28,6 +28,7 @@ import { buildPersistentIdentityContinuitySnapshot } from './assistant_continuit
 import { buildScopedCommunicationContext } from './communications_engine.js';
 import { extractDocumentAttachment } from './document_analyzer.js';
 import { evaluateToolExecutionPolicy } from './permission_policy_evaluator.js';
+import { classifyChatTurnIntent } from './chat_intent_router.js';
 import type { ActionReceipt, AuthorizationScope } from './src/types.js';
 
 export interface SovereignBrowseSummary {
@@ -618,8 +619,8 @@ export async function synthesizeSovereignIntelligenceResponse(
   }
 
   // 5. Simple greetings, check-ins, acknowledgements & conversational warmth
-  if (/^(hi|hello|hey|good morning|good afternoon|good evening|howdy|yo)[\s!.,?]*$/i.test(cleanPrompt)) {
-    return `Hi! I'm **Larua**. You can ask me questions, have me explain topics step by step, ask me to remember things, share text or code files, paste a public link to read, or set reminders. What's on your mind?`;
+  if (/^(?:gm|good\s+morning|morning|good\s+afternoon|good\s+evening|good\s+day|g'day|gday|hi|hello|hey|howdy|yo|sup|what's\s+up)[\s!.,?]*$/i.test(cleanPrompt)) {
+    return `Hi! I'm **Larua**. Good morning! You can ask me questions, have me explain topics step by step, ask me to remember things, share text or code files, paste a public link to read, or set reminders. What's on your mind?`;
   }
 
   if (/^(how are you|how's it going|how are things|how do you feel)[\s?!.,]*$/i.test(cleanPrompt)) {
@@ -651,10 +652,14 @@ export async function synthesizeSovereignIntelligenceResponse(
   }
 
   // 5.5 Deterministic Tool Router (executes real tools + ActionReceipts when generative inference is unavailable)
-  // First check single-command exact matches so all legacy Tier 4 routes preserve exact output formatting,
-  // then check unified multi-feature coordination & briefing prompts.
-  const singleToolIntent = matchDeterministicToolIntent(cleanPrompt);
-  const coordIntent = singleToolIntent ? null : matchUnifiedCoordinatorIntent(cleanPrompt);
+  // Conversational turns (greetings, ordinary Q&A, small talk) skip tool routing completely!
+  const turnIntent = classifyChatTurnIntent(cleanPrompt, {
+    hasAttachments: Array.isArray(context?.attachments) && context.attachments.length > 0,
+    hasUrl: Boolean(context?.browseData?.url || /https?:\/\/\S+/i.test(cleanPrompt))
+  });
+  const allowTools = turnIntent.category !== 'CONVERSATION';
+  const singleToolIntent = allowTools ? matchDeterministicToolIntent(cleanPrompt) : null;
+  const coordIntent = singleToolIntent ? null : (allowTools ? matchUnifiedCoordinatorIntent(cleanPrompt) : null);
   if (coordIntent) {
     const result = await dispatchCompanionChatTool(coordIntent.toolName, coordIntent.args, {
       authorizedByUser: context?.authorizedByUser === true,
