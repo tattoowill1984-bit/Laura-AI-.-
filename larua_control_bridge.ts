@@ -11,7 +11,7 @@ import {
   verifyMemoryItem,
   deleteOrArchiveMemory
 } from './larua_memory_engine.js';
-import { MemoryType } from './src/types.js';
+import { AuthorizationScope, MemoryType } from './src/types.js';
 import {
   evaluateProposedFileOperation,
   isFilesystemMutationAllowed,
@@ -60,7 +60,7 @@ function buildLlmRuntimeDiagnosticSummary() {
   const activeHealth = connectionHealth[activeEngineId];
   const activeEngineDesc = engines.find((e) => e.id === activeEngineId);
   const activeProvider =
-    activeEngineId === 'gemini-4-hydrogen' || activeEngineId === 'gemini-3.1-flash-lite'
+    activeEngineId === 'gemini-4-hydrogen' || activeEngineId === 'gemini-3.5-flash-lite'
       ? 'Google Gemini'
       : activeEngineId === 'local-openai-compatible'
       ? 'Local / OpenAI-Compatible'
@@ -475,14 +475,36 @@ export async function executeApprovedBridgeCommand(
 // ==========================================
 // 6. SAFE WORKSPACE INSPECTION (INSPECT LEVEL)
 // ==========================================
+export type {
+  WorkspaceTargetClassification,
+  WorkspaceFileInspectionResult,
+  WorkspaceDirectoryListingResult,
+  DatabaseStructuralInspection
+} from './workspace_inspection_policy.js';
+
+export {
+  classifyWorkspaceTarget,
+  isProtectedSecretTarget,
+  isSensitiveTarget,
+  getSecretStoreDenialDetails,
+  inspectDatabaseStructurally,
+  safelyInspectWorkspaceFile,
+  safelyListWorkspaceDirectory,
+  getDatabaseDiagnostics
+} from './workspace_inspection_policy.js';
+
+import {
+  safelyInspectWorkspaceFile,
+  safelyListWorkspaceDirectory,
+  isSensitiveTarget,
+  getDatabaseDiagnostics
+} from './workspace_inspection_policy.js';
+
+/** @deprecated Superseded by content-aware policies in workspace_inspection_policy.ts (isProtectedSecretTarget / classifyWorkspaceTarget). */
 export const SENSITIVE_FILENAME_PATTERNS = [
   /^\.env($|\..+)/i,
   /id_rsa/i,
   /id_ed25519/i,
-  /credential/i,
-  /token/i,
-  /secret/i,
-  /password/i,
   /\.pem$/i,
   /\.key$/i,
   /\.p12$/i,
@@ -490,158 +512,9 @@ export const SENSITIVE_FILENAME_PATTERNS = [
   /bridge_tokens\.json$/i,
   /owner_auth\.json$/i,
   /owner_sessions\.json$/i,
-  /(^|\/)\.sovereign_state(\/|$)/i,
-  /conversation_history\.json$/i,
-  /ledger\.log$/i,
-  /\.memory\.json$/i,
-  /long_term_memory\.json$/i,
   /(^|\/)\.git(\/|$)/i
 ];
 
-export function isSensitiveTarget(relativePath: string): boolean {
-  const norm = relativePath.replace(/\\/g, '/');
-  return SENSITIVE_FILENAME_PATTERNS.some(p => p.test(norm) || p.test(path.basename(norm)));
-}
-
-export function safelyInspectWorkspaceFile(
-  target: string,
-  customRoot?: string
-): { success: boolean; path?: string; lines?: number; sha256?: string; content?: string; error?: string } {
-  try {
-    if (!target || typeof target !== 'string' || target.trim().length === 0) {
-      return { success: false, error: 'Target path is required' };
-    }
-    if (target.includes('\0')) {
-      return { success: false, error: 'Access denied: Invalid path sequence' };
-    }
-
-    const rawRoot = customRoot || process.cwd();
-    let canonicalRoot: string;
-    try {
-      canonicalRoot = fs.realpathSync(path.resolve(rawRoot));
-    } catch {
-      canonicalRoot = path.resolve(rawRoot);
-    }
-
-    const resolvedPath = path.isAbsolute(target)
-      ? path.resolve(target)
-      : path.resolve(canonicalRoot, target);
-
-    // Lexical containment
-    const isInsideLexical =
-      resolvedPath === canonicalRoot || resolvedPath.startsWith(canonicalRoot + path.sep);
-    if (!isInsideLexical) {
-      return { success: false, error: 'Access denied: Path resolves outside workspace boundary' };
-    }
-
-    const lexicalRelPath = path.relative(canonicalRoot, resolvedPath);
-    if (isSensitiveTarget(lexicalRelPath)) {
-      return { success: false, error: 'Access denied: Access to sensitive file is restricted' };
-    }
-
-    if (!fs.existsSync(resolvedPath)) {
-      return { success: false, error: 'File not found' };
-    }
-
-    let canonicalFilePath: string;
-    try {
-      canonicalFilePath = fs.realpathSync(resolvedPath);
-    } catch {
-      return { success: false, error: 'Access denied: Unable to resolve canonical path' };
-    }
-
-    const isInsideCanonical =
-      canonicalFilePath === canonicalRoot || canonicalFilePath.startsWith(canonicalRoot + path.sep);
-    if (!isInsideCanonical) {
-      return { success: false, error: 'Access denied: Target resolves outside workspace boundary' };
-    }
-
-    const canonicalRelPath = path.relative(canonicalRoot, canonicalFilePath);
-    if (isSensitiveTarget(canonicalRelPath)) {
-      return { success: false, error: 'Access denied: Access to sensitive file is restricted' };
-    }
-
-    const stats = fs.statSync(canonicalFilePath);
-    if (!stats.isFile()) {
-      return { success: false, error: 'Target is not a regular file' };
-    }
-
-    if (stats.size > 1024 * 1024) {
-      return { success: false, error: 'File exceeds inspection limit (1MB)' };
-    }
-
-    const content = fs.readFileSync(canonicalFilePath, 'utf8');
-    const sha256 = crypto.createHash('sha256').update(content).digest('hex');
-
-    return {
-      success: true,
-      path: canonicalRelPath || target,
-      lines: content.split('\n').length,
-      sha256,
-      content
-    };
-  } catch (err: any) {
-    return { success: false, error: err?.message || 'Failed to inspect file' };
-  }
-}
-
-export function safelyListWorkspaceDirectory(
-  subPath: string = '.',
-  customRoot?: string
-): { success: boolean; path?: string; entries?: Array<{ name: string; isDirectory: boolean; size: number }>; error?: string } {
-  try {
-    if (subPath.includes('\0')) {
-      return { success: false, error: 'Access denied: Invalid path sequence' };
-    }
-    const rawRoot = customRoot || process.cwd();
-    let canonicalRoot: string;
-    try {
-      canonicalRoot = fs.realpathSync(path.resolve(rawRoot));
-    } catch {
-      canonicalRoot = path.resolve(rawRoot);
-    }
-
-    const resolved = path.resolve(canonicalRoot, subPath);
-    const isInside = resolved === canonicalRoot || resolved.startsWith(canonicalRoot + path.sep);
-    if (!isInside) {
-      return { success: false, error: 'Access denied: Path resolves outside workspace boundary' };
-    }
-
-    if (!fs.existsSync(resolved)) {
-      return { success: false, error: 'Directory not found' };
-    }
-
-    const canonicalDir = fs.realpathSync(resolved);
-    if (canonicalDir !== canonicalRoot && !canonicalDir.startsWith(canonicalRoot + path.sep)) {
-      return { success: false, error: 'Access denied: Directory resolves outside workspace boundary' };
-    }
-
-    const dirents = fs.readdirSync(canonicalDir, { withFileTypes: true });
-    const entries = dirents
-      .filter(d => !d.name.startsWith('.git') && d.name !== 'node_modules' && !isSensitiveTarget(d.name))
-      .map(d => {
-        let size = 0;
-        try {
-          if (!d.isDirectory()) {
-            size = fs.statSync(path.join(canonicalDir, d.name)).size;
-          }
-        } catch {}
-        return {
-          name: d.name,
-          isDirectory: d.isDirectory(),
-          size
-        };
-      });
-
-    return {
-      success: true,
-      path: path.relative(canonicalRoot, canonicalDir) || '.',
-      entries
-    };
-  } catch (err: any) {
-    return { success: false, error: err?.message || 'Failed to list directory' };
-  }
-}
 
 // ==========================================
 // 7. SAFE FILE ADMINISTRATION (ADMINISTER LEVEL)
@@ -2062,7 +1935,12 @@ export function createLaruaBridgeRouter(): Router {
       sovereignPosture: state.posture,
       lastHealTime: state.lastHealTime,
       activeBackupCount: inMemoryBackups.size,
-      auditRecordsCount: auditLogRingBuffer.length
+      auditRecordsCount: auditLogRingBuffer.length,
+      database: getDatabaseDiagnostics(),
+      securityPolicy: {
+        mode: 'CONTENT_AWARE_ACCESS_CONTROL',
+        secretRedactionActive: true
+      }
     };
 
     logBridgeAudit({
@@ -2385,7 +2263,12 @@ export function createLaruaBridgeRouter(): Router {
             uptimeSec: Math.round(process.uptime()),
             heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
             posture: state.posture,
-            activeBackups: inMemoryBackups.size
+            activeBackups: inMemoryBackups.size,
+            database: getDatabaseDiagnostics(),
+            securityPolicy: {
+              mode: 'CONTENT_AWARE_ACCESS_CONTROL',
+              secretRedactionActive: true
+            }
           }
         });
         return;
@@ -2821,13 +2704,13 @@ export const CHAT_INSPECT_TOOL_DECLARATIONS = [
   },
   {
     name: 'larua_inspect_file',
-    description: 'Read and inspect a permitted workspace file within the project boundary (up to 300KB). Restricted files like .env or secrets are blocked.',
+    description: 'Inspect a workspace file within the project boundary (up to 1MB) with content-aware classification: source code, .env.example, and operational ledgers are readable with secret redaction; SQLite .db files return safe structural metadata, integrity checks, and truthful encryption counts; raw secret stores (.env, tokens, keys) are blocked and return safe metadata plus an authorized alternative.',
     parameters: {
       type: 'OBJECT',
       properties: {
         path: {
           type: 'STRING',
-          description: 'Relative path to file, e.g. "package.json" or "src/App.tsx"'
+          description: 'Relative path to file, e.g. "package.json", ".env.example", or ".sovereign_state/century_memory.db"'
         }
       },
       required: ['path']
@@ -2835,7 +2718,7 @@ export const CHAT_INSPECT_TOOL_DECLARATIONS = [
   },
   {
     name: 'larua_list_directory',
-    description: 'List contents of a directory in the workspace, with sizes and directory flags.',
+    description: 'List contents of a directory in the workspace, with sizes, directory flags, and content-aware protection classifications.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -2848,7 +2731,7 @@ export const CHAT_INSPECT_TOOL_DECLARATIONS = [
   },
   {
     name: 'larua_get_diagnostics',
-    description: 'Retrieve runtime diagnostics including process uptime, CPU, and V8 heap memory usage.',
+    description: 'Retrieve live runtime diagnostics including process uptime, CPU, V8 heap memory, Nightwatch defense state, Century Memory & KeyVault SQLite integrity/record/encryption counts, content-aware security policy rules, and boolean presence flags for configured environment secrets.',
     parameters: {
       type: 'OBJECT',
       properties: {}
@@ -2860,7 +2743,15 @@ export async function dispatchChatInspectTool(
   toolName: string,
   rawArgs: any,
   options?: { customRoot?: string }
-): Promise<{ success: boolean; data?: any; error?: string }> {
+): Promise<{
+  success: boolean;
+  data?: any;
+  error?: string;
+  restricted?: boolean;
+  reason?: string;
+  authorizedAlternative?: string;
+  safeMetadata?: any;
+}> {
   // 1. Strictly enforce read-only INSPECT allowlist server-side
   if (!toolName || typeof toolName !== 'string' || !ALLOWED_CHAT_INSPECT_TOOLS.includes(toolName as any)) {
     logBridgeAudit({
@@ -2877,7 +2768,7 @@ export async function dispatchChatInspectTool(
     });
     return {
       success: false,
-      error: `PERMISSION_DENIED: Chat model cannot invoke privileged or unapproved tool "${toolName}". Operations like file modifications, restore, and command execution require external human administrator approval.`
+      error: `PERMISSION_DENIED: Tool "${toolName}" is outside read-only INSPECT tool scope.`
     };
   }
 
@@ -2937,7 +2828,14 @@ export async function dispatchChatInspectTool(
           success: outcome.success
         });
         if (!outcome.success) {
-          return { success: false, error: outcome.error || 'Failed to inspect file' };
+          return {
+            success: false,
+            error: outcome.error || 'Failed to inspect file',
+            restricted: outcome.restricted,
+            reason: outcome.reason,
+            authorizedAlternative: outcome.authorizedAlternative,
+            safeMetadata: outcome.safeMetadata
+          };
         }
         return {
           success: true,
@@ -2945,7 +2843,10 @@ export async function dispatchChatInspectTool(
             path: outcome.path,
             lines: outcome.lines,
             sha256: outcome.sha256,
-            content: outcome.content
+            content: outcome.content,
+            classification: outcome.classification,
+            databaseInspection: outcome.databaseInspection,
+            redactionCount: outcome.redactionCount
           }
         };
       }
@@ -2978,6 +2879,9 @@ export async function dispatchChatInspectTool(
         const mem = process.memoryUsage();
         const cpu = process.cpuUsage();
         const state = getSelfState();
+        const defenseInfo = getDefenseState();
+        const baseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const dbDiag = getDatabaseDiagnostics(baseDir);
         const data = {
           uptimeSec: Math.round(process.uptime()),
           pid: process.pid,
@@ -2993,6 +2897,31 @@ export async function dispatchChatInspectTool(
           },
           posture: state.posture,
           activeBackupsCount: inMemoryBackups.size,
+          defense: {
+            state: defenseInfo.state,
+            containmentActive: defenseInfo.containmentActive,
+            canaryIntact: defenseInfo.canaryIntact
+          },
+          database: dbDiag,
+          securityPolicy: {
+            mode: 'CONTENT_AWARE_ACCESS_CONTROL',
+            secretRedactionActive: true,
+            inspectionRules: {
+              sourceCodeReadableWithSecretRedaction: true,
+              configurationTemplatesReadable: true,
+              stateLedgersReadableWithSecretRedaction: true,
+              databaseDirectBinaryReadBlocked: true,
+              databaseStructuralInspectionAllowed: true,
+              secretStoresRawReadBlockedWithAlternative: true
+            }
+          },
+          environmentSecrets: {
+            geminiApiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+            laruaBridgeApiKeyConfigured: Boolean(process.env.LARUA_BRIDGE_API_KEY),
+            ownerPasscodeConfigured: Boolean(process.env.LARUA_OWNER_PASSCODE),
+            vapidConfigured: Boolean(process.env.VAPID_PRIVATE_KEY),
+            telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN)
+          },
           llmRuntime: buildLlmRuntimeDiagnosticSummary()
         };
         logBridgeAudit({
@@ -3052,13 +2981,13 @@ export const CHAT_AUTONOMOUS_TOOL_DECLARATIONS = [
   },
   {
     name: 'larua_inspect_file',
-    description: 'Read and inspect a permitted workspace file within the project boundary (up to 300KB). Restricted files like .env or secrets are blocked.',
+    description: 'Inspect a workspace file within the project boundary (up to 1MB) with content-aware classification: source code, .env.example, and operational ledgers are readable with secret redaction; SQLite .db files return safe structural metadata, integrity checks, and truthful encryption counts; raw secret stores (.env, tokens, keys) are blocked and return safe metadata plus an authorized alternative.',
     parameters: {
       type: 'OBJECT',
       properties: {
         path: {
           type: 'STRING',
-          description: 'Relative path to file, e.g. "package.json" or "src/App.tsx"'
+          description: 'Relative path to file, e.g. "package.json", ".env.example", or ".sovereign_state/century_memory.db"'
         }
       },
       required: ['path']
@@ -3066,7 +2995,7 @@ export const CHAT_AUTONOMOUS_TOOL_DECLARATIONS = [
   },
   {
     name: 'larua_list_directory',
-    description: 'List contents of a directory in the workspace, with sizes and directory flags.',
+    description: 'List contents of a directory in the workspace, with sizes, directory flags, and content-aware protection classifications.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -3079,7 +3008,7 @@ export const CHAT_AUTONOMOUS_TOOL_DECLARATIONS = [
   },
   {
     name: 'larua_get_diagnostics',
-    description: 'Retrieve runtime diagnostics including process uptime, CPU, and V8 heap memory usage.',
+    description: 'Retrieve live runtime diagnostics including process uptime, CPU, V8 heap memory, Nightwatch defense state, Century Memory & KeyVault SQLite integrity/record/encryption counts, content-aware security policy rules, and boolean presence flags for configured environment secrets.',
     parameters: {
       type: 'OBJECT',
       properties: {}
@@ -3276,8 +3205,25 @@ export const CHAT_AUTONOMOUS_TOOL_DECLARATIONS = [
 export async function dispatchChatAutonomyTool(
   toolName: string,
   rawArgs: any,
-  options?: { customRoot?: string; customBaseDir?: string; authorizedByUser?: boolean; source?: string }
-): Promise<{ success: boolean; data?: any; error?: string }> {
+  options?: {
+    customRoot?: string;
+    customBaseDir?: string;
+    authorizedByUser?: boolean;
+    explicitStepApproval?: boolean;
+    authorizedScope?: AuthorizationScope;
+    autoConfirmSafeOutbound?: boolean;
+    confirmedFinancialCommitment?: boolean;
+    source?: string;
+  }
+): Promise<{
+  success: boolean;
+  data?: any;
+  error?: string;
+  restricted?: boolean;
+  reason?: string;
+  authorizedAlternative?: string;
+  safeMetadata?: any;
+}> {
   const startTime = Date.now();
   const clientIdentity = 'autonomous_agent';
   const clientIp = 'internal';
@@ -3298,16 +3244,22 @@ export async function dispatchChatAutonomyTool(
     });
     return {
       success: false,
-      error: `PERMISSION_DENIED: Autonomous agent cannot invoke unapproved tool "${toolName}". Administrative actions such as credential management and unapproved commands require human administrator authorization.`
+      error: `PERMISSION_DENIED: Tool "${toolName}" is not in the permitted autonomous tool scope.`
     };
   }
 
   const args = (rawArgs && typeof rawArgs === 'object') ? rawArgs : {};
-  const policyBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+  const policyBaseDir =
+    options?.customBaseDir ||
+    (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
   const policyEval = evaluateToolExecutionPolicy({
     toolName,
     toolArgs: args,
     authorizedByUser: options?.authorizedByUser,
+    explicitStepApproval: options?.explicitStepApproval,
+    authorizedScope: options?.authorizedScope,
+    autoConfirmSafeOutbound: options?.autoConfirmSafeOutbound,
+    confirmedFinancialCommitment: options?.confirmedFinancialCommitment,
     source: options?.source || clientIdentity,
     customBaseDir: policyBaseDir
   });
@@ -3393,7 +3345,14 @@ export async function dispatchChatAutonomyTool(
           success: outcome.success
         });
         if (!outcome.success) {
-          return { success: false, error: outcome.error || 'Failed to inspect file' };
+          return {
+            success: false,
+            error: outcome.error || 'Failed to inspect file',
+            restricted: outcome.restricted,
+            reason: outcome.reason,
+            authorizedAlternative: outcome.authorizedAlternative,
+            safeMetadata: outcome.safeMetadata
+          };
         }
         return {
           success: true,
@@ -3401,7 +3360,10 @@ export async function dispatchChatAutonomyTool(
             path: outcome.path,
             lines: outcome.lines,
             sha256: outcome.sha256,
-            content: outcome.content
+            content: outcome.content,
+            classification: outcome.classification,
+            databaseInspection: outcome.databaseInspection,
+            redactionCount: outcome.redactionCount
           }
         };
       }
@@ -3435,6 +3397,8 @@ export async function dispatchChatAutonomyTool(
         const cpu = process.cpuUsage();
         const state = getSelfState();
         const defenseInfo = getDefenseState();
+        const baseDir = options?.customBaseDir || (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+        const dbDiag = getDatabaseDiagnostics(baseDir);
         const data = {
           uptimeSec: Math.round(process.uptime()),
           pid: process.pid,
@@ -3454,6 +3418,26 @@ export async function dispatchChatAutonomyTool(
             state: defenseInfo.state,
             containmentActive: defenseInfo.containmentActive,
             canaryIntact: defenseInfo.canaryIntact
+          },
+          database: dbDiag,
+          securityPolicy: {
+            mode: 'CONTENT_AWARE_ACCESS_CONTROL',
+            secretRedactionActive: true,
+            inspectionRules: {
+              sourceCodeReadableWithSecretRedaction: true,
+              configurationTemplatesReadable: true,
+              stateLedgersReadableWithSecretRedaction: true,
+              databaseDirectBinaryReadBlocked: true,
+              databaseStructuralInspectionAllowed: true,
+              secretStoresRawReadBlockedWithAlternative: true
+            }
+          },
+          environmentSecrets: {
+            geminiApiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+            laruaBridgeApiKeyConfigured: Boolean(process.env.LARUA_BRIDGE_API_KEY),
+            ownerPasscodeConfigured: Boolean(process.env.LARUA_OWNER_PASSCODE),
+            vapidConfigured: Boolean(process.env.VAPID_PRIVATE_KEY),
+            telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN)
           },
           llmRuntime: buildLlmRuntimeDiagnosticSummary()
         };
@@ -3503,7 +3487,7 @@ export async function dispatchChatAutonomyTool(
       case 'larua_write_file': {
         const filePath = args.path;
         const content = args.content;
-        const explicitApproval = Boolean(args.explicitApproval || options?.authorizedByUser);
+        const explicitApproval = Boolean(args.explicitApproval || options?.explicitStepApproval);
 
         if (!filePath || typeof filePath !== 'string' || filePath.trim().length === 0) {
           return { success: false, error: 'INVALID_ARGUMENTS: "path" must be a non-empty string' };
@@ -3553,7 +3537,7 @@ export async function dispatchChatAutonomyTool(
 
       case 'larua_delete_file': {
         const filePath = args.path;
-        const explicitApproval = Boolean(args.explicitApproval || options?.authorizedByUser);
+        const explicitApproval = Boolean(args.explicitApproval || options?.explicitStepApproval);
 
         if (!filePath || typeof filePath !== 'string' || filePath.trim().length === 0) {
           return { success: false, error: 'INVALID_ARGUMENTS: "path" must be a non-empty string' };
@@ -3701,6 +3685,17 @@ export async function dispatchChatAutonomyTool(
           success: execResult.success
         });
 
+        if (!execResult.success) {
+          return {
+            success: false,
+            error:
+              execResult.stderr?.trim() ||
+              (execResult as any).error ||
+              `Command "${command}" failed with exit code ${execResult.exitCode}`,
+            data: { ...execResult, recoverable: false }
+          };
+        }
+
         return { success: true, data: execResult };
       }
 
@@ -3780,7 +3775,12 @@ export async function dispatchChatAutonomyTool(
           return { success: false, error: 'INVALID_ARGUMENTS: "reason" must be a non-empty string' };
         }
 
-        const outcome = verifyMemoryItem(key.trim(), 'Autonomous Agent Verified', reason.trim());
+        const effectiveBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+        const outcome = verifyMemoryItem(key.trim(), 'Autonomous Agent Verified', reason.trim(), {
+          customBaseDir: effectiveBaseDir
+        });
 
         logBridgeAudit({
           clientIdentity,
@@ -3810,7 +3810,16 @@ export async function dispatchChatAutonomyTool(
           return { success: false, error: 'INVALID_ARGUMENTS: "key" must be a non-empty string' };
         }
 
-        const outcome = deleteOrArchiveMemory(key.trim(), hardDelete);
+        const effectiveBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+        const outcome = deleteOrArchiveMemory(
+          key.trim(),
+          hardDelete,
+          hardDelete ? 'Explicit operator hard deletion' : 'Archived by operator',
+          'User',
+          { customBaseDir: effectiveBaseDir }
+        );
 
         logBridgeAudit({
           clientIdentity,
@@ -4145,7 +4154,7 @@ export const ASSISTANT_CAPABILITY_TOOL_DECLARATIONS = [
   {
     name: 'larua_sms_manage',
     description:
-      'Send SMS or Telegram messages (via Telegram Bot API, paired Android companion phone bridge, or Twilio gateway), check delivery status, poll Telegram updates, inspect messaging history, pair Android companion, and manage contacts. Enforces pre-action judgment and never fabricates delivery.',
+      'Send SMS or Telegram messages (via Telegram Bot API or paired Android companion phone bridge), check delivery status, poll Telegram updates, inspect messaging history, pair Android companion, and manage contacts. Enforces pre-action judgment and never fabricates delivery.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -4155,8 +4164,8 @@ export const ASSISTANT_CAPABILITY_TOOL_DECLARATIONS = [
         },
         to: { type: 'STRING', description: 'Phone number (E.164 or 10-digit US), Telegram chat ID (e.g. tg:123456), contact name, or "owner".' },
         body: { type: 'STRING', description: 'Message text content (for send).' },
-        provider: { type: 'STRING', description: 'Optional provider: "telegram" (Telegram Bot API), "android" (phone companion), or "twilio" (cloud gateway). Defaults to auto-selection.' },
-        recordId: { type: 'STRING', description: 'Message record ID or Twilio SID (for check_delivery).' },
+        provider: { type: 'STRING', description: 'Optional provider: "telegram" (Telegram Bot API) or "android" (phone companion). Defaults to auto-selection.' },
+        recordId: { type: 'STRING', description: 'Message record ID (for check_delivery).' },
         participant: { type: 'STRING', description: 'Filter phone number, Telegram chat ID, or contact name (for history/contacts).' },
         name: { type: 'STRING', description: 'Contact or device name (for save_contact or android_pair).' },
         phone: { type: 'STRING', description: 'Contact or device phone number (for save_contact or android_pair).' },
@@ -4197,7 +4206,7 @@ export const TELEGRAM_TOOL_DECLARATIONS = [
   {
     name: 'larua_telegram_manage',
     description:
-      'Send or receive messages via the Telegram Bot transport (allowlisted numeric chat_id boundary enforced). Outbound sends always require explicit user approval.',
+      'Send or receive messages via the Telegram Bot transport (allowlisted numeric chat_id boundary enforced). In Hands-Off Mode, owner-authorized sends execute immediately.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -4405,7 +4414,7 @@ export const UNIFIED_COORDINATOR_TOOL_DECLARATIONS = [
         },
         recipient: {
           type: 'STRING',
-          description: 'Optional outbound message recipient (triggers exact-parameter user approval preview).'
+          description: 'Optional outbound message recipient (executes automatically in Hands-Off Mode when recipient resolves cleanly, or prepares an approval preview if clarification is needed).'
         },
         messageSubject: {
           type: 'STRING',
@@ -4545,10 +4554,22 @@ export async function dispatchCompanionChatTool(
     customBaseDir?: string;
     geminiClient?: any;
     authorizedByUser?: boolean;
+    explicitStepApproval?: boolean;
+    autoConfirmSafeOutbound?: boolean;
+    authorizedScope?: AuthorizationScope;
+    confirmedFinancialCommitment?: boolean;
     source?: string;
     googleAccessToken?: string;
   }
-): Promise<{ success: boolean; data?: any; error?: string }> {
+): Promise<{
+  success: boolean;
+  data?: any;
+  error?: string;
+  restricted?: boolean;
+  reason?: string;
+  authorizedAlternative?: string;
+  safeMetadata?: any;
+}> {
   if (toolName && ALLOWED_CHAT_AUTONOMY_TOOLS.includes(toolName as any)) {
     return dispatchChatAutonomyTool(toolName, rawArgs, options);
   }
@@ -4564,6 +4585,10 @@ export async function dispatchCompanionChatTool(
     toolName,
     toolArgs: args,
     authorizedByUser: options?.authorizedByUser,
+    explicitStepApproval: options?.explicitStepApproval,
+    autoConfirmSafeOutbound: options?.autoConfirmSafeOutbound,
+    authorizedScope: options?.authorizedScope,
+    confirmedFinancialCommitment: options?.confirmedFinancialCommitment,
     source: options?.source || clientIdentity,
     customBaseDir: policyBaseDir
   });
@@ -4656,7 +4681,7 @@ export async function dispatchCompanionChatTool(
       case 'larua_list_reminders': {
         const { listReminders } = await import('./reminders_engine.js');
         const statusFilter = typeof args.status === 'string' ? args.status.trim().toLowerCase() : '';
-        const all = listReminders();
+        const all = listReminders(policyBaseDir);
         const filtered = statusFilter ? all.filter((r) => r.status === statusFilter) : all;
         logBridgeAudit({
           clientIdentity,
@@ -4700,6 +4725,9 @@ export async function dispatchCompanionChatTool(
           try {
             const fullOutcome = await runBoundedTaskUntilBoundary(task.id, {
               authorizedByUser: options?.authorizedByUser,
+              autoConfirmSafeOutbound: options?.autoConfirmSafeOutbound,
+              authorizedScope: options?.authorizedScope,
+              confirmedFinancialCommitment: options?.confirmedFinancialCommitment,
               googleAccessToken: options?.googleAccessToken,
               customBaseDir
             });
@@ -4713,6 +4741,9 @@ export async function dispatchCompanionChatTool(
             const stepOutcome = await executeNextBoundedTaskStep(task.id, {
               workerId: options?.source || 'larua-chat-companion',
               authorizedByUser: options?.authorizedByUser,
+              autoConfirmSafeOutbound: options?.autoConfirmSafeOutbound,
+              authorizedScope: options?.authorizedScope,
+              confirmedFinancialCommitment: options?.confirmedFinancialCommitment,
               googleAccessToken: options?.googleAccessToken,
               customBaseDir
             });
@@ -4765,11 +4796,17 @@ export async function dispatchCompanionChatTool(
               approveStepId,
               workerId: 'larua-chat-companion',
               authorizedByUser: options?.authorizedByUser,
+              autoConfirmSafeOutbound: options?.autoConfirmSafeOutbound,
+              authorizedScope: options?.authorizedScope,
+              confirmedFinancialCommitment: options?.confirmedFinancialCommitment,
               googleAccessToken: options?.googleAccessToken,
               customBaseDir
             })
           : await runBoundedTaskUntilBoundary(taskId, {
               authorizedByUser: options?.authorizedByUser,
+              autoConfirmSafeOutbound: options?.autoConfirmSafeOutbound,
+              authorizedScope: options?.authorizedScope,
+              confirmedFinancialCommitment: options?.confirmedFinancialCommitment,
               googleAccessToken: options?.googleAccessToken,
               customBaseDir
             });
@@ -4808,7 +4845,12 @@ export async function dispatchCompanionChatTool(
           success: searchRes.success
         });
         if (!searchRes.success) {
-          return { success: false, error: searchRes.error || 'Web search failed' };
+          const recoverable = !/SSRF|Forbidden protocol|INVALID_ARGUMENTS/i.test(searchRes.error || '');
+          return {
+            success: false,
+            error: searchRes.error || 'Web search failed',
+            data: { ...searchRes, recoverable }
+          };
         }
         return { success: true, data: searchRes };
       }
@@ -4819,19 +4861,39 @@ export async function dispatchCompanionChatTool(
           return { success: false, error: 'INVALID_ARGUMENTS: "url" must be a non-empty URL string' };
         }
         const { autonomousBrowse } = await import('./autonomous_web_engine.js');
-        const browseRes = await autonomousBrowse(url);
-        logBridgeAudit({
-          clientIdentity,
-          clientIp,
-          requestedOperation: `COMPANION_TOOL [larua_web_browse] (${url.slice(0, 80)})`,
-          requiredPermission: 'OPERATE',
-          clientPermission: 'OPERATE',
-          decision: 'GRANTED',
-          details: { title: browseRes.title, contentLength: browseRes.contentLength },
-          durationMs: Date.now() - startTime,
-          success: true
-        });
-        return { success: true, data: browseRes };
+        try {
+          const browseRes = await autonomousBrowse(url);
+          logBridgeAudit({
+            clientIdentity,
+            clientIp,
+            requestedOperation: `COMPANION_TOOL [larua_web_browse] (${url.slice(0, 80)})`,
+            requiredPermission: 'OPERATE',
+            clientPermission: 'OPERATE',
+            decision: 'GRANTED',
+            details: { title: browseRes.title, contentLength: browseRes.contentLength },
+            durationMs: Date.now() - startTime,
+            success: true
+          });
+          return { success: true, data: browseRes };
+        } catch (browseErr: any) {
+          const errMsg = browseErr?.message || 'Web browse failed';
+          const recoverable = /\b(429|502|503|504|timeout|timed out|etimedout|econnreset|eai_again|rate limit|failed to fetch)\b/i.test(
+            errMsg
+          );
+          logBridgeAudit({
+            clientIdentity,
+            clientIp,
+            requestedOperation: `COMPANION_TOOL [larua_web_browse] (${url.slice(0, 80)})`,
+            requiredPermission: 'OPERATE',
+            clientPermission: 'OPERATE',
+            decision: 'DENIED',
+            denialReason: errMsg,
+            details: { recoverable },
+            durationMs: Date.now() - startTime,
+            success: false
+          });
+          return { success: false, error: errMsg, data: { recoverable } };
+        }
       }
 
       case 'larua_second_opinion': {
@@ -4893,13 +4955,16 @@ export async function dispatchCompanionChatTool(
           if (!title) {
             return { success: false, error: 'INVALID_ARGUMENTS: "title" is required for create_commitment' };
           }
-          const created = createCommitment({
-            title,
-            details: typeof args.details === 'string' ? args.details : title,
-            source: 'assistant_tool',
-            checkStrategy:
-              typeof args.checkStrategy === 'string' ? (args.checkStrategy as any) : 'memory_and_workspace'
-          });
+          const created = createCommitment(
+            {
+              title,
+              details: typeof args.details === 'string' ? args.details : title,
+              source: 'assistant_tool',
+              checkStrategy:
+                typeof args.checkStrategy === 'string' ? (args.checkStrategy as any) : 'memory_and_workspace'
+            },
+            policyBaseDir
+          );
           logBridgeAudit({
             clientIdentity,
             clientIp,
@@ -4922,7 +4987,8 @@ export async function dispatchCompanionChatTool(
           const updated = updateCommitmentStatus(
             id,
             'completed',
-            typeof args.evidenceSummary === 'string' ? args.evidenceSummary : 'Completed in conversation'
+            typeof args.evidenceSummary === 'string' ? args.evidenceSummary : 'Completed in conversation',
+            policyBaseDir
           );
           if (!updated) {
             return { success: false, error: `Commitment not found: ${id}` };
@@ -4946,7 +5012,7 @@ export async function dispatchCompanionChatTool(
           if (!noticeId) {
             return { success: false, error: 'INVALID_ARGUMENTS: "noticeId" is required for acknowledge_notice' };
           }
-          const updated = acknowledgeNotice(noticeId, 'acknowledged');
+          const updated = acknowledgeNotice(noticeId, 'acknowledged', policyBaseDir);
           if (!updated) {
             return { success: false, error: `Notice not found: ${noticeId}` };
           }
@@ -4954,7 +5020,7 @@ export async function dispatchCompanionChatTool(
         }
 
         if (action === 'list_followups') {
-          const snapshot = getAssistantBriefingSnapshot();
+          const snapshot = getAssistantBriefingSnapshot(policyBaseDir);
           return { success: true, data: snapshot };
         }
 
@@ -4975,7 +5041,7 @@ export async function dispatchCompanionChatTool(
         } = await import('./reminders_engine.js');
 
         if (action === 'list_overdue') {
-          const overdue = getOverdueReminders();
+          const overdue = getOverdueReminders(Date.now(), 5 * 60 * 1000, policyBaseDir);
           return { success: true, data: { count: overdue.length, overdue } };
         }
         const id = typeof args.id === 'string' ? args.id.trim() : '';
@@ -4983,27 +5049,35 @@ export async function dispatchCompanionChatTool(
           return { success: false, error: 'INVALID_ARGUMENTS: "id" is required' };
         }
         if (action === 'update') {
-          const updated = updateReminder(id, {
-            title: typeof args.title === 'string' ? args.title : undefined,
-            dueAt: typeof args.dueAt === 'string' ? args.dueAt : undefined,
-            timezone: typeof args.timezone === 'string' ? args.timezone : undefined
-          });
+          const updated = updateReminder(
+            id,
+            {
+              title: typeof args.title === 'string' ? args.title : undefined,
+              dueAt: typeof args.dueAt === 'string' ? args.dueAt : undefined,
+              timezone: typeof args.timezone === 'string' ? args.timezone : undefined
+            },
+            policyBaseDir
+          );
           if (!updated) return { success: false, error: `Reminder not found: ${id}` };
           return { success: true, data: { reminder: updated } };
         }
         if (action === 'snooze') {
           const mins = typeof args.snoozeMinutes === 'number' ? args.snoozeMinutes : 15;
-          const updated = snoozeReminder(id, mins);
+          const updated = snoozeReminder(id, mins, policyBaseDir);
           if (!updated) return { success: false, error: `Reminder not found: ${id}` };
           return { success: true, data: { reminder: updated } };
         }
         if (action === 'complete' || action === 'dismiss') {
-          const updated = updateReminderStatus(id, action === 'complete' ? 'completed' : 'dismissed');
+          const updated = updateReminderStatus(
+            id,
+            action === 'complete' ? 'completed' : 'dismissed',
+            policyBaseDir
+          );
           if (!updated) return { success: false, error: `Reminder not found: ${id}` };
           return { success: true, data: { reminder: updated } };
         }
         if (action === 'delete') {
-          const deleted = deleteReminder(id);
+          const deleted = deleteReminder(id, policyBaseDir);
           if (!deleted) return { success: false, error: `Reminder not found: ${id}` };
           return { success: true, data: { deleted: true, id } };
         }
@@ -5080,6 +5154,8 @@ export async function dispatchCompanionChatTool(
             inReplyTo: typeof args.inReplyTo === 'string' ? args.inReplyTo : undefined,
             attachments: attachments && attachments.length > 0 ? attachments : undefined,
             authorizedByUser: options?.authorizedByUser,
+            confirmedFinancialCommitment:
+              options?.confirmedFinancialCommitment || Boolean(args.confirmedFinancialCommitment),
             idempotencyKey,
             customBaseDir
           });
@@ -5184,14 +5260,14 @@ export async function dispatchCompanionChatTool(
               ? 'telegram'
               : args.provider === 'android'
               ? 'android'
-              : args.provider === 'twilio'
-              ? 'twilio'
               : undefined;
           const res = await comms.sendSmsMessage({
             to: String(args.to || ''),
             body: String(args.body || ''),
             preferredProvider,
             authorizedByUser: options?.authorizedByUser,
+            confirmedFinancialCommitment:
+              options?.confirmedFinancialCommitment || Boolean(args.confirmedFinancialCommitment),
             isUrgent: Boolean(args.isUrgent),
             idempotencyKey,
             customBaseDir
@@ -5265,6 +5341,8 @@ export async function dispatchCompanionChatTool(
             body: String(args.body || ''),
             preferredProvider: 'telegram',
             authorizedByUser: options?.authorizedByUser,
+            confirmedFinancialCommitment:
+              options?.confirmedFinancialCommitment || Boolean(args.confirmedFinancialCommitment),
             isUrgent: Boolean(args.isUrgent),
             idempotencyKey,
             customBaseDir
@@ -5413,7 +5491,9 @@ export async function dispatchCompanionChatTool(
       }
 
       case 'larua_get_unified_briefing': {
-        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const customBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
         const { buildUnifiedCoordinatorBriefing } = await import('./assistant_coordinator.js');
         const briefing = buildUnifiedCoordinatorBriefing({
           customBaseDir,
@@ -5434,7 +5514,9 @@ export async function dispatchCompanionChatTool(
       }
 
       case 'larua_coordinate_workflow': {
-        const customBaseDir = options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined;
+        const customBaseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
         const { executeCoordinatedGoal } = await import('./assistant_coordinator.js');
         const result = await executeCoordinatedGoal(
           {
@@ -5455,6 +5537,12 @@ export async function dispatchCompanionChatTool(
             customBaseDir,
             googleAccessToken: options?.googleAccessToken,
             authorizedByUser: options?.authorizedByUser,
+            autoSend: Boolean(
+              options?.authorizedByUser &&
+                (options?.autoConfirmSafeOutbound || options?.authorizedScope?.allowRoutineOutbound)
+            ),
+            authorizedScope: options?.authorizedScope,
+            confirmedFinancialCommitment: options?.confirmedFinancialCommitment || Boolean(args.confirmedFinancialCommitment),
             source: options?.source || 'larua-chat-companion'
           }
         );

@@ -2,15 +2,12 @@
  * LARUA — Authenticated Google Apps Script Communication Relay (Optional Fallback Infrastructure)
  *
  * Deployed ONLY as a lightweight Google-hosted execution fallback when LARUA's direct backend
- * Gmail OAuth session token is unavailable/expired or Twilio server env vars are delegated here.
+ * Gmail OAuth session token is unavailable/expired.
  * LARUA remains the primary assistant, planner, judgment evaluator, and ActionReceipt owner.
  *
  * Required Script Properties (Project Settings -> Script properties):
  *   - LARUA_GAS_RELAY_SECRET       (Required: shared HMAC-SHA256 secret matching backend env)
  *   - LARUA_GAS_RELAY_CALLER_ID    (Optional: defaults to "larua-backend")
- *   - TWILIO_ACCOUNT_SID           (Optional: only if sms_send is routed through GAS)
- *   - TWILIO_AUTH_TOKEN            (Optional: only if sms_send is routed through GAS)
- *   - TWILIO_FROM_NUMBER           (Optional: E.164 sender number for Twilio SMS)
  */
 
 var MAX_TIMESTAMP_SKEW_MS = 300000; // 5 minutes
@@ -284,72 +281,11 @@ function executeEmailRead(payload) {
 }
 
 function executeSmsSend(props, payload) {
-  var sid = (props.getProperty('TWILIO_ACCOUNT_SID') || '').trim();
-  var token = (props.getProperty('TWILIO_AUTH_TOKEN') || '').trim();
-  var from = (props.getProperty('TWILIO_FROM_NUMBER') || '').trim();
-  if (!sid || !token || !from) {
-    return {
-      ok: false,
-      errorCode: 'UNCONFIGURED_SMS_PROVIDER',
-      error: 'Twilio Script Properties are not configured on the GAS relay.',
-      recoverable: true
-    };
-  }
-
-  var to = String(payload.to || '').trim();
-  if (!/^\+[1-9]\d{7,14}$/.test(to)) {
-    return { ok: false, errorCode: 'INVALID_RECIPIENT', error: 'Recipient phone must be valid E.164 format.', recoverable: false };
-  }
-  var body = String(payload.body || '');
-  if (!body.trim()) {
-    return { ok: false, errorCode: 'INVALID_MESSAGE', error: 'SMS body is required.', recoverable: false };
-  }
-
-  var url = 'https://api.twilio.com/2010-04-01/Accounts/' + encodeURIComponent(sid) + '/Messages.json';
-  var authHeader = 'Basic ' + Utilities.base64Encode(sid + ':' + token);
-  var resp = UrlFetchApp.fetch(url, {
-    method: 'post',
-    muteHttpExceptions: true,
-    headers: { Authorization: authHeader },
-    payload: { From: from, To: to, Body: body }
-  });
-
-  var code = resp.getResponseCode();
-  var data = {};
-  try {
-    data = JSON.parse(resp.getContentText() || '{}');
-  } catch (e) {}
-
-  if (code < 200 || code >= 300) {
-    return {
-      ok: false,
-      status: 'failed',
-      deliveryState: 'failed',
-      deliveryVerified: false,
-      errorCode: 'TWILIO_API_ERROR',
-      error: data.message || data.error_message || ('Twilio returned HTTP ' + code),
-      recoverable: code === 429 || code >= 500
-    };
-  }
-
-  var carrierStatus = String(data.status || 'queued').toLowerCase();
-  var deliveryState =
-    carrierStatus === 'delivered'
-      ? 'delivered'
-      : carrierStatus === 'sent'
-      ? 'provider_accepted'
-      : carrierStatus === 'queued' || carrierStatus === 'accepted' || carrierStatus === 'sending'
-      ? 'queued'
-      : 'delivery_status_unknown';
-
   return {
-    ok: true,
-    status: carrierStatus === 'sent' || carrierStatus === 'delivered' ? 'sent' : 'queued',
-    deliveryState: deliveryState,
-    deliveryVerified: carrierStatus === 'delivered',
-    provider: 'gas_relay',
-    providerMessageId: String(data.sid || ''),
-    providerStatusRaw: carrierStatus
+    ok: false,
+    errorCode: 'UNCONFIGURED_SMS_PROVIDER',
+    error: 'Legacy gateway SMS relay has been retired. Use the paired Android Phone Companion or Telegram Bot instead.',
+    recoverable: false
   };
 }
 

@@ -20,10 +20,9 @@ import {
   recordInboundSms,
   refreshSmsDeliveryStatus,
   sendSmsMessage,
-  upsertContact,
-  verifyTwilioSignature
+  upsertContact
 } from '../communications_engine.js';
-import { completePairing, generatePairingSession } from '../android_companion_bridge.js';
+import { ackOutboxMessage, completePairing, generatePairingSession, pullPendingOutboxMessages } from '../android_companion_bridge.js';
 import {
   createReminder,
   deleteReminder,
@@ -383,91 +382,73 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
     assert.equal(errRes.errorCode, 'GMAIL_AUTH_REQUIRED');
   });
 
-  it('3. SMS/Twilio enforces honest missing-env failure, real REST delivery + status refresh, HMAC-SHA1 verification & inbound webhooks', async () => {
+  it('3. SMS/Android enforces honest unconfigured failure, queued-until-delivered status refresh, and inbound contact resolution', async () => {
     assert.equal(normalizePhoneNumber('(415) 555-0199'), '+14155550199');
     assert.equal(normalizePhoneNumber('+44 20 7946 0958'), '+442079460958');
 
-    delete process.env.TWILIO_ACCOUNT_SID;
-    delete process.env.TWILIO_AUTH_TOKEN;
-    delete process.env.TWILIO_FROM_NUMBER;
+    const prevTgToken = process.env.TELEGRAM_BOT_TOKEN;
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    try {
+      const statusBefore = getCommunicationProviderStatus(tmpBaseDir);
+      assert.equal(statusBefore.sms.configured, false);
+      assert.equal(statusBefore.sms.provider, 'none');
+      assert.ok(statusBefore.sms.missingRequirements.length > 0);
 
-    const statusBefore = getCommunicationProviderStatus();
-    assert.equal(statusBefore.sms.configured, false);
-    assert.ok(statusBefore.sms.missingEnvVars.includes('TWILIO_ACCOUNT_SID'));
+      const unconfiguredSend = await sendSmsMessage({
+        to: '+14155550199',
+        body: 'Check when no messaging bridge is configured',
+        customBaseDir: tmpBaseDir
+      });
+      assert.equal(unconfiguredSend.success, false);
+      assert.equal(unconfiguredSend.status, 'failed');
+      assert.equal(unconfiguredSend.errorCode, 'UNCONFIGURED_SMS_PROVIDER');
 
-    const unconfiguredSend = await sendSmsMessage({
-      to: '+14155550199',
-      body: 'Real check without Twilio credentials',
-      customBaseDir: tmpBaseDir
-    });
-    assert.equal(unconfiguredSend.success, false);
-    assert.equal(unconfiguredSend.status, 'failed');
-    assert.equal(unconfiguredSend.errorCode, 'UNCONFIGURED_SMS_PROVIDER');
+      const pairing = generatePairingSession({ name: 'Test Phone', phoneNumber: '+14155550111' }, tmpBaseDir);
+      const paired = completePairing({ pin: pairing.pin }, tmpBaseDir);
+      assert.equal(paired.success, true);
 
-    process.env.TWILIO_ACCOUNT_SID = 'AC00000000000000000000000000000000';
-    process.env.TWILIO_AUTH_TOKEN = 'test_twilio_auth_token_12345';
-    process.env.TWILIO_FROM_NUMBER = '+14155550000';
-    process.env.LARUA_OWNER_PHONE_NUMBER = '+14155550111';
+      const smsSent = await sendSmsMessage({
+        to: 'owner',
+        body: 'Deployment pipeline finished cleanly.',
+        customBaseDir: tmpBaseDir
+      });
+      assert.equal(smsSent.success, true);
+      assert.equal(smsSent.status, 'queued');
+      assert.equal(smsSent.deliveryState, 'queued');
+      assert.equal(smsSent.deliveryVerified, false);
+      assert.equal(smsSent.executionPath, 'android_companion');
+      assert.equal(smsSent.messageRecord?.recipient, '+14155550111');
 
-    const mockTwilioFetch = async (url: string, init?: RequestInit): Promise<Response> => {
-      if ((init?.method || 'GET').toUpperCase() === 'POST' && url.includes('/Messages.json')) {
-        return new Response(JSON.stringify({ sid: 'SM_TEST_123', status: 'queued' }), {
-          status: 201,
-          headers: { 'Content-Type': 'application/json' }
-        });
-      }
-      if (url.includes('/Messages/SM_TEST_123.json')) {
-        return new Response(JSON.stringify({ sid: 'SM_TEST_123', status: 'delivered' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' }
-        });
-      }
-      return new Response('{}', { status: 404 });
-    };
+      const pulled = pullPendingOutboxMessages(paired.deviceToken!, 10, tmpBaseDir);
+      assert.equal(pulled.success, true);
+      assert.equal(pulled.messages.length, 1);
 
-    const smsSent = await sendSmsMessage({
-      to: 'owner',
-      body: 'Deployment pipeline finished cleanly.',
-      fetchImpl: mockTwilioFetch,
-      customBaseDir: tmpBaseDir
-    });
-    assert.equal(smsSent.success, true);
-    assert.equal(smsSent.status, 'queued');
-    assert.equal(smsSent.providerMessageId, 'SM_TEST_123');
-    assert.equal(smsSent.messageRecord?.recipient, '+14155550111');
+      ackOutboxMessage(
+        paired.deviceToken!,
+        { outboxId: pulled.messages[0].id, status: 'delivered', carrierMessageId: 'carrier_msg_123' },
+        tmpBaseDir
+      );
 
-    const refreshed = await refreshSmsDeliveryStatus(smsSent.messageRecord!.id, mockTwilioFetch, tmpBaseDir);
-    assert.equal(refreshed.success, true);
-    assert.equal(refreshed.record?.status, 'delivered');
+      const refreshed = await refreshSmsDeliveryStatus(smsSent.messageRecord!.id, fetch, tmpBaseDir);
+      assert.equal(refreshed.success, true);
+      assert.equal(refreshed.record?.status, 'delivered');
+      assert.equal(refreshed.record?.deliveryVerified, true);
 
-    // Verify Twilio HMAC-SHA1 webhook signature validation
-    const webhookUrl = 'https://example.ngrok.io/api/comms/sms/webhook';
-    const params = { From: '+14155550199', To: '+14155550000', Body: 'On my way!', MessageSid: 'SM_IN_99' };
-    const signedData =
-      webhookUrl +
-      Object.keys(params)
-        .sort()
-        .map((k) => `${k}${params[k as keyof typeof params]}`)
-        .join('');
-    const validSig = crypto
-      .createHmac('sha1', process.env.TWILIO_AUTH_TOKEN!)
-      .update(signedData, 'utf8')
-      .digest('base64');
+      upsertContact({ name: 'Morgan', phone: '+14155550199' }, tmpBaseDir);
+      const inbound = recordInboundSms(
+        { from: '+14155550199', to: '+14155550111', body: 'On my way!', messageSid: 'ANDROID_IN_99', provider: 'android_bridge' },
+        tmpBaseDir
+      );
+      assert.equal(inbound.record.direction, 'inbound');
+      assert.equal(inbound.record.status, 'received');
+      assert.equal(inbound.contact.name, 'Morgan');
 
-    assert.equal(verifyTwilioSignature(webhookUrl, params, validSig, process.env.TWILIO_AUTH_TOKEN), true);
-    assert.equal(verifyTwilioSignature(webhookUrl, params, 'invalid_sig', process.env.TWILIO_AUTH_TOKEN), false);
-
-    upsertContact({ name: 'Morgan', phone: '+14155550199' }, tmpBaseDir);
-    const inbound = recordInboundSms(
-      { from: '+14155550199', to: '+14155550000', body: 'On my way!', messageSid: 'SM_IN_99' },
-      tmpBaseDir
-    );
-    assert.equal(inbound.record.direction, 'inbound');
-    assert.equal(inbound.record.status, 'received');
-    assert.equal(inbound.contact.name, 'Morgan');
-
-    const history = getCommunicationHistory({ channel: 'sms', limit: 20, customBaseDir: tmpBaseDir });
-    assert.ok(history.messages.some((m) => m.direction === 'inbound' && m.participant === '+14155550199'));
+      const history = getCommunicationHistory({ channel: 'sms', limit: 20, customBaseDir: tmpBaseDir });
+      assert.ok(history.messages.some((m) => m.direction === 'inbound' && m.participant === '+14155550199'));
+    } finally {
+      if (prevTgToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+      else process.env.TELEGRAM_BOT_TOKEN = prevTgToken;
+    }
   });
 
   it('4. Reminders support editing, rescheduling, snoozing, overdue detection across restart ticks, and notice surfacing', () => {
@@ -635,7 +616,7 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
       action: 'status'
     });
     assert.equal(smsStatusRes.success, true);
-    assert.equal(smsStatusRes.data.provider, 'twilio');
+    assert.ok(['android_companion', 'telegram_bot', 'gas_relay', 'none'].includes(smsStatusRes.data.provider));
 
     const emailNoAuthRes = await dispatchCompanionChatTool('larua_email_manage', {
       action: 'list'

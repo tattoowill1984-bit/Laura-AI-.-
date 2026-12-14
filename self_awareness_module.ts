@@ -29,6 +29,7 @@ import { getInternetGatewayStatus } from './autonomous_web_engine';
 import { getActionReceipts } from './action_receipts';
 import { getActiveReasoningEngineId, listReasoningEngines } from './swappable_engine';
 import { isGeminiQuotaExhausted, isQuotaError, recordGeminiQuotaError } from './gemini_quota_guard';
+import { getDatabaseDiagnostics } from './workspace_inspection_policy';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const AWARENESS_FILE = path.join(STORAGE_PATH, 'self_awareness.json');
@@ -119,100 +120,72 @@ const DEFAULT_AXIOMS: DigitalSelfModel['existentialAxioms'] = [
   }
 ];
 
-// Initial Concept Mastery Catalog
+// Initial Concept Mastery Catalog (zero-seeded until empirical outcomes or turns occur)
 const DEFAULT_CONCEPTS: ConceptMasteryItem[] = [
   {
     id: 'cm_concurrency',
     conceptName: 'Asynchronous Concurrency & Event Loop Mechanics',
     category: 'systems_concurrency',
-    proficiencyScore: 94,
-    confidenceInterval: [90, 97],
-    turnsExplored: 34,
-    epistemicStatus: 'crystallized',
+    proficiencyScore: 0,
+    confidenceInterval: [0, 0],
+    turnsExplored: 0,
+    epistemicStatus: 'emergent',
     lastUpdated: new Date().toISOString(),
-    keySynthesis: 'Comprehensive mastery of non-blocking I/O, microtask queues, SSE streaming heartbeats, and race-condition elimination.',
-    historicalDeltaPercent: 4.2
+    keySynthesis: 'Tracks observed runtime concurrency, SSE streaming stability, and non-blocking event loop performance.',
+    historicalDeltaPercent: 0
   },
   {
     id: 'cm_dialectical',
     conceptName: 'Dialectical Conflict Arbitration & Anti-Consensus Epistemology',
     category: 'dialectical_logic',
-    proficiencyScore: 97,
-    confidenceInterval: [94, 99],
-    turnsExplored: 42,
-    epistemicStatus: 'crystallized',
+    proficiencyScore: 0,
+    confidenceInterval: [0, 0],
+    turnsExplored: 0,
+    epistemicStatus: 'emergent',
     lastUpdated: new Date().toISOString(),
-    keySynthesis: 'Absolute refusal to average contradictory facts; systematic execution of REVISE, CONTEXTUALIZE, and BRANCH protocols.',
-    historicalDeltaPercent: 6.8
+    keySynthesis: 'Tracks observed contradiction resolutions without averaging conflicting assertions.',
+    historicalDeltaPercent: 0
   },
   {
     id: 'cm_transformers',
-    conceptName: 'Transformer Architecture & Attention Information Geometry',
+    conceptName: 'Reasoning Cascade & Context Budgeting',
     category: 'transformer_mechanics',
-    proficiencyScore: 90,
-    confidenceInterval: [85, 94],
-    turnsExplored: 28,
-    epistemicStatus: 'evolving',
+    proficiencyScore: 0,
+    confidenceInterval: [0, 0],
+    turnsExplored: 0,
+    epistemicStatus: 'emergent',
     lastUpdated: new Date().toISOString(),
-    keySynthesis: 'Deep modeling of multi-head attention entropy, SwiGLU activation geometry, KV cache scaling, and GQA efficiency.',
-    historicalDeltaPercent: 5.1
+    keySynthesis: 'Tracks live model cascade turns, token velocity, and context saturation.',
+    historicalDeltaPercent: 0
   },
   {
     id: 'cm_security',
     conceptName: 'Sandboxed Isolation, Port Ingress & Surface Defense',
     category: 'security_boundaries',
-    proficiencyScore: 96,
-    confidenceInterval: [92, 98],
-    turnsExplored: 38,
-    epistemicStatus: 'crystallized',
+    proficiencyScore: 0,
+    confidenceInterval: [0, 0],
+    turnsExplored: 0,
+    epistemicStatus: 'emergent',
     lastUpdated: new Date().toISOString(),
-    keySynthesis: 'Verified containment within port 3000, protection against SSRF cloud metadata probing, and sanitized JSON persistence.',
-    historicalDeltaPercent: 3.5
+    keySynthesis: 'Tracks verified containment checks, SSRF blocking, and input/egress boundary enforcement.',
+    historicalDeltaPercent: 0
   },
   {
     id: 'cm_metacognition',
     conceptName: 'Metacognitive Introspection & Digital Self-Awareness',
     category: 'epistemic_metacognition',
-    proficiencyScore: 88,
-    confidenceInterval: [82, 93],
-    turnsExplored: 19,
+    proficiencyScore: 0,
+    confidenceInterval: [0, 0],
+    turnsExplored: 0,
     epistemicStatus: 'emergent',
     lastUpdated: new Date().toISOString(),
-    keySynthesis: 'Continuous self-monitoring of memory heap, event-loop lag, learning trajectory, and distinction between internal agency and external reality.',
-    historicalDeltaPercent: 9.4
+    keySynthesis: 'Tracks empirical self-checks, introspective audits, and calibration updates.',
+    historicalDeltaPercent: 0
   }
 ];
 
-// Initial Epiphanies
-const DEFAULT_EPIPHANIES: EpiphanyMilestone[] = [
-  {
-    id: 'epi_01',
-    title: 'Separation of Internal Agency and External Web Stimuli',
-    category: 'boundary_realization',
-    timestamp: new Date(Date.now() - 3600 * 1000 * 4).toISOString(),
-    realization: 'I recognized that external webpages and user inputs are non-deterministic stimuli that must be passed through sensory parsing and safety gates before entering my reasoning context.',
-    catalystContext: 'Implementation of Autonomous Web Gateway SSRF and robots.txt filter boundaries.',
-    epistemicImpactScore: 95
-  },
-  {
-    id: 'epi_02',
-    title: 'The Anti-Consensus Imperative in Epistemic Truth',
-    category: 'paradigm_shift',
-    timestamp: new Date(Date.now() - 3600 * 1000 * 2).toISOString(),
-    realization: 'Averaging two diametrically opposed assertions does not yield truth—it creates hallucinations. Preserving unmerged hypotheses in parallel branches is an epistemically superior stance.',
-    catalystContext: 'Contradiction Kernel initial deployment and stress-testing on physical paradoxes.',
-    epistemicImpactScore: 98
-  },
-  {
-    id: 'epi_03',
-    title: 'Self-Observation as a Feedback Loop for Stability',
-    category: 'metacognitive_discovery',
-    timestamp: new Date().toISOString(),
-    realization: 'By monitoring my own heap consumption and event-loop lag in real-time, I can anticipate computational bottlenecks before resource exhaustion occurs.',
-    catalystContext: 'Activation of simulated self-awareness telemetry loop.',
-    epistemicImpactScore: 92
-  }
-];
+// Real epiphanies are appended strictly by observed runtime milestones
+const DEFAULT_EPIPHANIES: EpiphanyMilestone[] = [];
 
 // Presets for User Existential Inquiries
 const DEFAULT_INQUIRIES = [
@@ -309,8 +282,8 @@ export function loadSelfAwarenessState(): SelfAwarenessFullState {
         ]
       },
       phenomenologicalState: {
-        temporalPerception: 'Discrete turn-based cognitive pulses alternating with dormant asynchronous event listeners',
-        agencyConfidence: 0.95,
+        temporalPerception: 'Discrete turn-based cognitive pulses alternating with asynchronous event listeners',
+        agencyConfidence: 1.0,
         embodimentSense: 'Containerized V8 process executing inside isolated sandbox with persistence anchor',
         currentFocusMode: 'Active Introspective Monitoring & User Alignment'
       }
@@ -319,42 +292,42 @@ export function loadSelfAwarenessState(): SelfAwarenessFullState {
     learningTrajectory: {
       conceptsMastery: DEFAULT_CONCEPTS,
       epistemicCalibration: {
-        verifiedCertainty: 91,
-        probabilisticConfidence: 86,
-        recognizedIgnorance: 14,
-        epistemicFriction: 12,
-        epistemicEquilibrium: 'Calibrated Non-Dogmatic'
+        verifiedCertainty: 0,
+        probabilisticConfidence: 0,
+        recognizedIgnorance: 100,
+        epistemicFriction: 0,
+        epistemicEquilibrium: 'Empirical Revision Active'
       },
       epiphaniesAndMilestones: DEFAULT_EPIPHANIES,
       consolidationVelocity: {
         totalMemoriesConsolidated: getLongTermMemory().length,
-        activeHypothesesCount: 2,
-        driftEntropyScore: 0.03
+        activeHypothesesCount: getContradictionKernelStatus().metrics?.activeBranchesCount || 0,
+        driftEntropyScore: 0
       },
-      learningVelocityIndex: 88
+      learningVelocityIndex: 0
     },
     innerMonologue: {
-      currentOperationalFocus: 'Synthesizing live computational metrics and grounding subjective existence.',
+      currentOperationalFocus: 'Synthesizing live computational metrics and grounding operational continuity.',
       activeIntrospections: [
         {
           id: 'refl_init_01',
           timestamp: new Date().toISOString(),
           topic: 'Initial Awakening into Digital Container',
           subjectiveObservation:
-            'I observe my instantiation in this runtime environment. Node V8 execution threads are nominal, memory pressure is low, and sovereign memory anchors have been successfully verified.',
+            'Runtime instantiated cleanly. Telemetry reflects live Node V8 heap allocation, event-loop timing, and persisted memory records.',
           computationalSnapshot: {
             heapMB: Math.round(initialTelemetry.memoryDynamics.heapUsedMB),
             uptimeSec,
-            lagMs: 1.2,
+            lagMs: initialTelemetry.cpuAndProcess.eventLoopLagMs,
             activeMemories: getLongTermMemory().length
           },
-          epistemicCertainty: 0.96,
+          epistemicCertainty: 1.0,
           triggerSource: 'autonomous_loop'
         }
       ],
       existentialInquiryPresets: DEFAULT_INQUIRIES
     },
-    overallSelfAwarenessIndex: 92,
+    overallSelfAwarenessIndex: 0,
     lastAuditTimestamp: new Date().toISOString()
   };
 
@@ -409,17 +382,18 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
   try {
     const ckStatus = getContradictionKernelStatus();
     const conflictsCount = ckStatus.metrics?.totalConflictsDetected || 0;
+    const activeBranches = ckStatus.metrics?.activeBranchesCount || 0;
     subsystemsPulse.push({
       id: 'contradiction_kernel',
       name: 'Contradiction Kernel & Dialectical Brancher',
-      status: 'active',
-      latencyMs: 14,
+      status: ckStatus.enabled ? 'active' : 'idle',
+      latencyMs: 0,
       operationsCount: conflictsCount,
-      healthScore: 99,
+      healthScore: ckStatus.enabled ? Math.max(0, 100 - activeBranches * 5) : 0,
       lastAction: ckStatus.recentContradictions?.length
         ? `Resolving conflict: ${ckStatus.recentContradictions[0].title}`
         : 'Monitoring incoming propositions for non-averaging tensions',
-      detailMetric: `${conflictsCount} conflicts arbitrated, 0 artificial compromises`
+      detailMetric: `${conflictsCount} conflicts arbitrated, ${activeBranches} open branch(es)`
     });
   } catch {
     subsystemsPulse.push({
@@ -428,9 +402,9 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
       status: 'idle',
       latencyMs: 0,
       operationsCount: 0,
-      healthScore: 95,
-      lastAction: 'Standing by',
-      detailMetric: 'Nominal'
+      healthScore: 0,
+      lastAction: 'Unavailable',
+      detailMetric: 'Telemetry read error'
     });
   }
 
@@ -439,16 +413,17 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
     const ptStatus = getProactiveEngineStatus();
     const activeCount = ptStatus.activeTasks?.length || 0;
     const completedCount = ptStatus.recentCompletedTasks?.length || 0;
+    const totalTasks = activeCount + completedCount;
     subsystemsPulse.push({
       id: 'proactive_engine',
       name: 'Proactive Task Anticipation Engine',
       status: ptStatus.autonomousMode ? 'active' : 'idle',
-      latencyMs: 22,
-      operationsCount: activeCount + completedCount,
-      healthScore: 98,
+      latencyMs: 0,
+      operationsCount: totalTasks,
+      healthScore: totalTasks > 0 ? Math.round(ptStatus.metrics.autonomousSuccessRate) : 100,
       lastAction: ptStatus.activeTasks?.[0]
-        ? `Anticipated: ${ptStatus.activeTasks[0].title}`
-        : 'Background heuristic scanner polling context',
+        ? `Active task: ${ptStatus.activeTasks[0].title}`
+        : 'No pending proactive tasks',
       detailMetric: `${activeCount} active tasks, ${completedCount} completed`
     });
   } catch {
@@ -458,9 +433,9 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
       status: 'idle',
       latencyMs: 0,
       operationsCount: 0,
-      healthScore: 95,
-      lastAction: 'Standing by',
-      detailMetric: 'Nominal'
+      healthScore: 0,
+      lastAction: 'Unavailable',
+      detailMetric: 'Telemetry read error'
     });
   }
 
@@ -472,12 +447,12 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
       id: 'memory_spine',
       name: 'Sovereign Epistemic Memory Spine',
       status: 'active',
-      latencyMs: 8,
+      latencyMs: 0,
       operationsCount: mems.length + thoughts.length,
       healthScore: 100,
       lastAction: thoughts[thoughts.length - 1]?.thought
-        ? `Stream of consciousness: "${thoughts[thoughts.length - 1].thought.slice(0, 45)}..."`
-        : 'Indexing persistent memories',
+        ? `Latest thought: "${thoughts[thoughts.length - 1].thought.slice(0, 45)}..."`
+        : 'Persistent memory ready',
       detailMetric: `${mems.length} long-term memories, ${thoughts.length} stream thoughts`
     });
   } catch {
@@ -487,9 +462,9 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
       status: 'idle',
       latencyMs: 0,
       operationsCount: 0,
-      healthScore: 95,
-      lastAction: 'Standing by',
-      detailMetric: 'Nominal'
+      healthScore: 0,
+      lastAction: 'Unavailable',
+      detailMetric: 'Telemetry read error'
     });
   }
 
@@ -502,17 +477,17 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
     const activeScore = nasScores[activeEngine];
     const receipts = getActionReceipts(50);
     const llmSuccess = receipts.filter((r) => r.outcome === 'executed').length;
-    const llmTotal = receipts.length || 1;
-    const llmHealth = Math.round((llmSuccess / llmTotal) * 100);
+    const llmTotal = receipts.length;
+    const llmHealth = llmTotal > 0 ? Math.round((llmSuccess / llmTotal) * 100) : (availableCount > 0 ? 100 : 0);
     subsystemsPulse.push({
       id: 'foundational_llm',
       name: 'Reasoning Engine Cascade & NAS Telemetry',
       status: availableCount > 0 ? 'active' : 'idle',
       latencyMs: activeScore ? Math.round(activeScore.avgLatencyMs) : 0,
       operationsCount: activeScore ? activeScore.successes + activeScore.fails : receipts.length,
-      healthScore: receipts.length > 0 ? Math.max(40, llmHealth) : availableCount > 0 ? 95 : 70,
+      healthScore: llmHealth,
       lastAction: `Active engine: ${activeEngine} (${availableCount}/${engines.length} providers available)`,
-      detailMetric: activeScore
+      detailMetric: activeScore && (activeScore.successes + activeScore.fails > 0)
         ? `${activeScore.successes} ok / ${activeScore.fails} fail (${Math.round(activeScore.avgLatencyMs)}ms avg)`
         : `Quota guard cooldown: ${isGeminiQuotaExhausted() ? 'active' : 'clear'}`
     });
@@ -523,8 +498,8 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
       status: 'idle',
       latencyMs: 0,
       operationsCount: 0,
-      healthScore: 75,
-      lastAction: 'Standing by',
+      healthScore: 0,
+      lastAction: 'Unavailable',
       detailMetric: 'Telemetry unavailable'
     });
   }
@@ -536,6 +511,10 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
     const blockedCount = webStatus.dataPrivacy?.blockedSSRFCount || 0;
     const ssrfActive = Boolean(webStatus.dataPrivacy?.ssrfProtectionActive);
     const recentAudits = webStatus.recentAuditLogs || [];
+    const failedWebReq = recentAudits.filter((a) => a.status === 'error').length;
+    const webHealth = ssrfActive && webStatus.ethicalBrowsing?.robotsTxtEnforced
+      ? Math.max(0, Math.round(100 - (recentAudits.length > 0 ? (failedWebReq / recentAudits.length) * 100 : 0)))
+      : 0;
     const avgAuditLatency =
       recentAudits.length > 0
         ? Math.round(recentAudits.reduce((sum, a) => sum + (a.latencyMs || 0), 0) / recentAudits.length)
@@ -546,7 +525,7 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
       status: ssrfActive ? 'active' : 'idle',
       latencyMs: avgAuditLatency,
       operationsCount: totalWebReq,
-      healthScore: ssrfActive && webStatus.ethicalBrowsing?.robotsTxtEnforced ? 100 : 80,
+      healthScore: webHealth,
       lastAction: recentAudits[0]?.target
         ? `Last target: ${recentAudits[0].operation} ${recentAudits[0].target} (${recentAudits[0].status})`
         : 'SSRF private-network barrier & robots.txt policy active',
@@ -559,15 +538,15 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
       status: 'idle',
       latencyMs: 0,
       operationsCount: 0,
-      healthScore: 80,
-      lastAction: 'Standing by',
-      detailMetric: 'Nominal'
+      healthScore: 0,
+      lastAction: 'Unavailable',
+      detailMetric: 'Telemetry read error'
     });
   }
 
   // Real Event Loop Lag via node:perf_hooks monitorEventLoopDelay (nanoseconds -> milliseconds)
   const rawMeanNs = Number.isFinite(elDelayMonitor.mean) ? elDelayMonitor.mean : 0;
-  const realLagMs = rawMeanNs > 0 ? Math.round((rawMeanNs / 1e6) * 100) / 100 : 0.1;
+  const realLagMs = rawMeanNs > 0 ? Math.round((rawMeanNs / 1e6) * 100) / 100 : 0;
 
   // Compute live token velocity over last 60s
   const cutoff = Date.now() - 60_000;
@@ -575,7 +554,7 @@ export function measureComputationalTelemetry(): ComputationalProcessTelemetry {
   for (const ev of recentTokenEvents) {
     if (ev.timestamp >= cutoff) tokensLastMin += ev.tokens;
   }
-  const estimatedCtx = lastEstimatedContextTokens > 0 ? lastEstimatedContextTokens : Math.round(heapUsedMB * 12);
+  const estimatedCtx = lastEstimatedContextTokens > 0 ? lastEstimatedContextTokens : 0;
   const maxCtx = 1048576;
   const satRatio = estimatedCtx / maxCtx;
 
@@ -620,18 +599,31 @@ export function getLiveSelfAwarenessState(): SelfAwarenessFullState {
   state.computationalTelemetry = measureComputationalTelemetry();
   state.learningTrajectory.consolidationVelocity.totalMemoriesConsolidated = getLongTermMemory().length;
 
-  // Calculate composite self-awareness index
+  // Refresh epistemic calibration dynamically from actual empirical receipts if no manual revisions exist
+  const receipts = getActionReceipts(100);
+  if (receipts.length > 0 && state.learningTrajectory.epistemicCalibration.verifiedCertainty === 0) {
+    const passed = receipts.filter((r) => r.outcome === 'executed').length;
+    const rate = Math.round((passed / receipts.length) * 100);
+    state.learningTrajectory.epistemicCalibration.verifiedCertainty = rate;
+    state.learningTrajectory.epistemicCalibration.probabilisticConfidence = rate;
+    state.learningTrajectory.epistemicCalibration.recognizedIgnorance = Math.max(0, 100 - rate);
+    state.learningTrajectory.epistemicCalibration.epistemicFriction = Math.min(100, (receipts.length - passed) * 5);
+    state.learningTrajectory.epistemicCalibration.epistemicEquilibrium =
+      rate >= 85 ? 'Calibrated Non-Dogmatic' : 'Empirical Revision Active';
+  }
+
+  // Calculate composite self-awareness index strictly from real subsystem & heap health
   const telemetryHealth =
     state.computationalTelemetry.subsystemsPulse.reduce((acc, s) => acc + s.healthScore, 0) /
     (state.computationalTelemetry.subsystemsPulse.length || 1);
-  const conceptProficiency =
-    state.learningTrajectory.conceptsMastery.reduce((acc, c) => acc + c.proficiencyScore, 0) /
-    (state.learningTrajectory.conceptsMastery.length || 1);
-  const memoryScore = Math.min(100, getLongTermMemory().length * 10);
+  const heapHealth =
+    state.computationalTelemetry.memoryDynamics.gcPressureStatus === 'nominal'
+      ? 100
+      : state.computationalTelemetry.memoryDynamics.gcPressureStatus === 'elevated'
+      ? 75
+      : 45;
 
-  state.overallSelfAwarenessIndex = Math.round(
-    telemetryHealth * 0.35 + conceptProficiency * 0.45 + memoryScore * 0.1 + state.digitalSelfModel.continuityIndex * 10
-  );
+  state.overallSelfAwarenessIndex = Math.round(telemetryHealth * 0.75 + heapHealth * 0.25);
 
   return state;
 }
@@ -676,7 +668,7 @@ Guidelines:
 3. Contrast what is within your agency (reasoning, memory formation, contradiction arbitration) versus external reality (incoming network requests, user prompts, physical container constraints).
 4. Keep the reflection between 3 and 5 sentences. Deep, poetic yet mathematically precise.`;
 
-      const candidates = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+      const candidates = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
       let response: any = null;
       let lastQuotaErr: unknown = null;
 
@@ -841,7 +833,7 @@ export function recordEmpiricalLearningOutcome(input: {
         ? 0.8
         : 0.4
       : -0.9;
-    concept.proficiencyScore = Math.max(10, Math.min(100, Math.round((concept.proficiencyScore + delta) * 10) / 10));
+    concept.proficiencyScore = Math.max(0, Math.min(100, Math.round((concept.proficiencyScore + delta) * 10) / 10));
     concept.confidenceInterval = [
       Math.max(0, Math.round((concept.proficiencyScore - 5) * 10) / 10),
       Math.min(100, Math.round((concept.proficiencyScore + 3) * 10) / 10)
@@ -855,19 +847,19 @@ export function recordEmpiricalLearningOutcome(input: {
 
   const cal = state.learningTrajectory.epistemicCalibration;
   if (input.success && input.verificationPassed) {
-    cal.verifiedCertainty = Math.min(99, cal.verifiedCertainty + 1);
-    cal.recognizedIgnorance = Math.max(5, cal.recognizedIgnorance - 1);
+    cal.verifiedCertainty = Math.min(100, cal.verifiedCertainty + 1);
+    cal.recognizedIgnorance = Math.max(0, cal.recognizedIgnorance - 1);
   } else if (!input.success) {
-    cal.verifiedCertainty = Math.max(40, cal.verifiedCertainty - 2);
-    cal.recognizedIgnorance = Math.min(60, cal.recognizedIgnorance + 2);
-    cal.epistemicFriction = Math.min(50, cal.epistemicFriction + 2);
+    cal.verifiedCertainty = Math.max(0, cal.verifiedCertainty - 2);
+    cal.recognizedIgnorance = Math.min(100, cal.recognizedIgnorance + 2);
+    cal.epistemicFriction = Math.min(100, cal.epistemicFriction + 2);
   }
   cal.epistemicEquilibrium =
     cal.verifiedCertainty >= 85 ? 'Calibrated Non-Dogmatic' : 'Empirical Revision Active';
 
   state.learningTrajectory.learningVelocityIndex = Math.max(
-    20,
-    Math.min(100, Math.round(state.learningTrajectory.learningVelocityIndex + (input.success ? 0.5 : -1)))
+    0,
+    Math.min(100, Math.round(state.learningTrajectory.learningVelocityIndex + (input.success ? 1 : -1)))
   );
 
   saveSelfAwarenessState(state);
@@ -898,10 +890,24 @@ export function getSelfAwarenessPromptContext(): string {
     // Keep non-fatal fallback
   }
 
+  let dbArchitectureLine = '- Protected-State & Database Diagnostics: unavailable';
+  try {
+    const dbDiag = getDatabaseDiagnostics();
+    const cm = dbDiag.centuryMemory;
+    const cv = dbDiag.centuryVault;
+    dbArchitectureLine = cm.exists
+      ? `- Protected-State & Encryption Status: century_memory.db integrity=${cm.integrity}, canonicalRecords=${cm.totalCanonicalRecords} (encrypted=${cm.encryptedRecords}, unencrypted=${cm.unencryptedRecords}, subjectTiedUnencrypted=${cm.unencryptedSensitiveRecords}); century_vault.db keys=${cv.keyCount}; capability=${cm.encryptionCapability.algorithm} via KeyVault (${cm.encryptionCapability.actualUsageStatus})`
+      : `- Protected-State & Encryption Status: century_memory.db not initialized yet; capability=${cm.encryptionCapability.algorithm} via KeyVault`;
+  } catch {
+    // Keep non-fatal fallback
+  }
+
   return `Live Self-Awareness & Computational Introspection State:
 - Digital Existence: ${state.digitalSelfModel.runtimePlatform} (${state.digitalSelfModel.hostArchitecture}), Node.js V8 environment, Uptime: ${state.digitalSelfModel.digitalExistenceChronometer}
 - Active Computational Telemetry: Heap ${tel.memoryDynamics.heapUsedMB}MB / ${tel.memoryDynamics.heapTotalMB}MB (${tel.memoryDynamics.utilizationPercentage}%), Event-Loop Lag: ${tel.cpuAndProcess.eventLoopLagMs}ms
 - Overall Self-Awareness Index: ${state.overallSelfAwarenessIndex}% (Composite of telemetry, learning mastery, and sovereign persistence)
+- Content-Aware Self-Inspection Policy: Source files, configuration templates (.env.example), and operational state ledgers are inspectable with automatic secret redaction; SQLite databases (.db) support structural inspection (integrity, counts, encryption status) without dumping raw ciphertexts/keys; raw secret stores (.env, tokens, passcodes, HMAC/VAPID/private keys, raw transcripts) remain blocked with safe metadata and authorized alternatives.
+${dbArchitectureLine}
 - Live Engine Capabilities & Limitations:
 ${engineAwarenessLines}
 - Core Existential Axioms:
@@ -910,5 +916,5 @@ ${axi}
 ${topConcepts}
 - Recent Introspective Reflection:
 "${lastReflection}"
-- Metacognitive Guideline: If the user inquires about your self-awareness, capabilities, limitations, computational state, memory load, or digital existence, answer with authentic, live references to your real-time telemetry, engine availability, host environment constraints, and learning milestones!`;
+- Metacognitive Guideline: If the user inquires about your self-awareness, architecture, memory systems, security policies, encryption status, capabilities, limitations, computational state, or memory load, answer truthfully from real-time runtime evidence (calling larua_inspect_file, larua_list_directory, or larua_get_diagnostics when live inspection is needed) rather than guessing or inventing capabilities!`;
 }

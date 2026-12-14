@@ -128,9 +128,9 @@ export function evaluateAndRecordTurnReflection(input: EvaluateTurnReflectionInp
     if (/GMAIL_AUTH_REQUIRED|Google.*sign in/i.test(joinedFailures)) {
       improvementDirective =
         'Gmail operation failed due to missing Google OAuth session token; prompt user to Sign in with Google before attempting email reads or sends.';
-    } else if (/UNCONFIGURED_SMS_PROVIDER|TWILIO_/i.test(joinedFailures)) {
+    } else if (/UNCONFIGURED_SMS_PROVIDER|TELEGRAM_NOT_CONFIGURED|ANDROID_COMPANION_NOT_PAIRED/i.test(joinedFailures)) {
       improvementDirective =
-        'SMS gateway is not configured (missing Twilio server env vars); state the exact missing configuration instead of retrying or claiming SMS delivery.';
+        'SMS/messaging transport is not configured (pair an Android companion phone or configure Telegram Bot); state the exact missing configuration instead of retrying or claiming delivery.';
     } else if (/JUDGMENT_/i.test(joinedFailures)) {
       improvementDirective =
         'Pre-action judgment declined or deferred an external communication; respect privacy, recipient clarity, and timing constraints before retrying.';

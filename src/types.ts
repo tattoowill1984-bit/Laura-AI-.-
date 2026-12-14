@@ -139,6 +139,8 @@ export interface ActionReceipt {
   changedTarget?: string;
   reasonIfBlocked?: string;
   provenance: string;
+  receiptCategory?: 'external_action' | 'workspace_mutation' | 'internal_diagnostic';
+  verified?: boolean;
 }
 
 export interface TurnMemoryInfluence {
@@ -241,6 +243,7 @@ export interface StandingPermissionPolicy {
   version: 1;
   updatedAt: string;
   updatedBy: string;
+  handsOffMode?: boolean;
   tiers: {
     autonomousInternal: boolean;
     ownerAuthorizedWorkspace: boolean;
@@ -309,6 +312,15 @@ export interface RuntimeHeartbeatStatusSnapshot {
   recentScheduledWindows: ScheduledIdempotencyRecord[];
 }
 
+export type TaskExecutionLifecycleState =
+  | 'proposed'
+  | 'authorized'
+  | 'executing'
+  | 'completed'
+  | 'failed'
+  | 'deferred'
+  | 'awaiting_external_dependency';
+
 export interface BoundedTaskStep {
   id: string;
   index: number;
@@ -317,6 +329,7 @@ export interface BoundedTaskStep {
   toolArgs?: Record<string, any>;
   requiresApproval: boolean;
   status: 'pending' | 'ready' | 'running' | 'completed' | 'failed' | 'awaiting_approval' | 'blocked';
+  lifecycleState?: TaskExecutionLifecycleState;
   claimedBy?: string;
   claimedAt?: string;
   leaseOwner?: string;
@@ -333,15 +346,35 @@ export interface BoundedTaskStep {
   retryCount?: number;
   notes?: string;
   receiptId?: string;
+  lastAttemptAt?: string;
+  attempts?: Array<{
+    attempt: number;
+    timestamp: string;
+    outcome: 'executed' | 'failed';
+    error?: string;
+    recoverable?: boolean;
+    receiptId?: string;
+  }>;
+}
+
+export interface AuthorizationScope {
+  workflow?: string;
+  taskId?: string;
+  recipient?: string;
+  channel?: 'email' | 'sms' | 'telegram';
+  allowedTools?: string[];
+  allowRoutineOutbound?: boolean;
 }
 
 export interface BoundedTask {
   id: string;
   objective: string;
   status: 'ready' | 'pending' | 'running' | 'paused' | 'stopped' | 'completed' | 'failed' | 'awaiting_approval' | 'blocked';
+  lifecycleState?: TaskExecutionLifecycleState;
   maxSteps: number;
   stepsExecuted: number;
   steps: BoundedTaskStep[];
+  authorizedScope?: AuthorizationScope;
   stopReason?: string;
   finalSummary?: string;
   receiptIds: string[];
@@ -392,7 +425,7 @@ export interface OutboundApprovalProposal {
     inReplyTo?: string;
     attachments: string[];
     attachmentPayloads?: Array<{ filename: string; mimeType?: string; dataBase64: string }>;
-    provider?: 'android' | 'twilio' | 'telegram';
+    provider?: 'android' | 'telegram' | 'gas_relay';
   };
   contextUsed: {
     contact?: {
@@ -1668,7 +1701,7 @@ export interface PortableMemoryOverview {
 
 export type ReasoningEngineId =
   | 'gemini-4-hydrogen'
-  | 'gemini-3.1-flash-lite'
+  | 'gemini-3.5-flash-lite'
   | 'local-openai-compatible'
   | 'deterministic-manifest-engine';
 
@@ -1973,7 +2006,7 @@ export interface AssistantBriefingSnapshot {
   channels?: {
     gmailConnected: boolean;
     androidPairedCount: number;
-    twilioConfigured: boolean;
+    smsConfigured: boolean;
     recentInboundSms: Array<{
       id: string;
       from: string;
@@ -2025,6 +2058,7 @@ export interface JudgmentEvaluationInput {
   intentClarity?: 'clear' | 'ambiguous' | 'missing';
   explicitUserRequest?: boolean;
   authorizedByUser?: boolean;
+  confirmedFinancialCommitment?: boolean;
   isUrgent?: boolean;
   confidence?: number;
   recentDuplicateCount?: number;
@@ -2091,7 +2125,6 @@ export type CommunicationDeliveryState =
 
 export type CommunicationExecutionPath =
   | 'direct_gmail_api'
-  | 'direct_twilio_api'
   | 'android_companion'
   | 'telegram_bot'
   | 'gas_relay'
@@ -2149,7 +2182,7 @@ export interface CommunicationMessageRecord {
   bodyPreview: string;
   threadId?: string;
   attachments?: CommunicationEmailAttachment[];
-  provider: 'gmail_api' | 'twilio_sms' | 'android_bridge' | 'telegram_bot' | 'gas_relay' | 'none';
+  provider: 'gmail_api' | 'android_bridge' | 'telegram_bot' | 'gas_relay' | 'none';
   providerMessageId?: string;
   error?: string;
   errorCode?: string;
@@ -2180,16 +2213,14 @@ export interface CommunicationProviderStatus {
     sessionConnected?: boolean;
   };
   sms: {
-    provider: 'twilio';
+    provider: 'android_companion' | 'telegram_bot' | 'gas_relay' | 'none';
     configured: boolean;
-    hasAccountSid: boolean;
-    hasAuthToken: boolean;
-    hasFromNumber: boolean;
     hasOwnerPhone: boolean;
-    fromNumberMasked?: string;
     ownerPhoneMasked?: string;
-    webhookSecretConfigured: boolean;
-    missingEnvVars: string[];
+    androidPairedCount: number;
+    telegramConfigured: boolean;
+    gasRelayConfigured: boolean;
+    missingRequirements: string[];
   };
   androidCompanion?: AndroidCompanionBridgeStatus;
   telegram?: {

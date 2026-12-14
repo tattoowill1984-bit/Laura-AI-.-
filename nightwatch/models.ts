@@ -24,7 +24,7 @@ export type NightwatchCapability =
 
 export type EgressMode = 'allowlist' | 'open' | 'locked';
 
-export type EgressPurpose = 'web' | 'local_llm' | 'external_llm' | 'comms' | 'general';
+export type EgressPurpose = 'web' | 'web_discovery' | 'local_llm' | 'external_llm' | 'comms' | 'general';
 
 export interface NightwatchSignal {
   id: string;

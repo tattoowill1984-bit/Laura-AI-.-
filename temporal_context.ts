@@ -1320,7 +1320,7 @@ export function buildTemporalSnapshot(options: {
   const seen = new Set<string>();
   const recentEvents = events
     .filter((ev) => {
-      if (ev.phase !== 'previous') return false;
+      if (ev.phase !== 'previous' || ev.epochMs > nowMs) return false;
       const k = `${ev.timestamp}|${ev.summary}`;
       if (seen.has(k)) return false;
       seen.add(k);

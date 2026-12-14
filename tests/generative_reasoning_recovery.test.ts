@@ -147,7 +147,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
     const baseContents = [{ role: 'user', parts: [{ text: 'Check system diagnostics' }] }];
     const result = await executeGeminiStreamingTurn({
       ai: mockAi,
-      candidateModels: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+      candidateModels: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
       baseContents,
       systemInstruction: 'Test system',
       temperature: 0.2,
@@ -191,7 +191,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
 
     const result = await executeGeminiStreamingTurn({
       ai: mockAi,
-      candidateModels: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+      candidateModels: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
       baseContents: [{ role: 'user', parts: [{ text: 'Hello' }] }],
       systemInstruction: 'Test',
       temperature: 0.2,
@@ -260,7 +260,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
 
     const result = await executeGeminiStreamingTurn({
       ai: mockAi,
-      candidateModels: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+      candidateModels: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
       baseContents: [{ role: 'user', parts: [{ text: 'Hello' }] }],
       systemInstruction: 'Test',
       temperature: 0.2,
@@ -295,7 +295,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
 
     const result = await executeGeminiStreamingTurn({
       ai: mockAi,
-      candidateModels: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+      candidateModels: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
       baseContents: [{ role: 'user', parts: [{ text: 'Analyze system' }] }],
       systemInstruction: 'Test',
       temperature: 0.2,
@@ -306,7 +306,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
     });
 
     assert.equal(result.streamedSuccessfully, true);
-    assert.equal(result.successfulEngine, 'gemini-3.1-flash-lite');
+    assert.equal(result.successfulEngine, 'gemini-3.5-flash-lite');
     assert.ok(result.failures.some((f) => f.category === 'timeout'));
     assert.ok(sawContentsLength.every((len) => len === 1));
   });
@@ -397,7 +397,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
       const strictCandidates = resolveGeminiCandidateModels({
         activeEngineProfile: 'gemini-4-hydrogen',
         activeModelName: 'gemini-3.5-flash-lite',
-        fallbackOrder: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+        fallbackOrder: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
         autoFallbackEnabled: false
       });
       assert.deepEqual(strictCandidates, ['gemini-3.5-flash-lite']);
@@ -673,18 +673,18 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
     deleteReminder(rem.reminder.id);
   });
 
-  it('13. Cascades past HTTP 503 high-demand on gemini-4-hydrogen and gemini-3.1-flash-lite to live gemini-3.5-flash', async () => {
+  it('13. Cascades past HTTP 503 high-demand on gemini-4-hydrogen and gemini-3.5-flash-lite to live gemini-3.5-flash', async () => {
     process.env.GEMINI_API_KEY = 'AIzaSyFakeHighDemandCascadeTestKey123456';
 
     const candidates = resolveGeminiCandidateModels({
       activeEngineProfile: 'gemini-4-hydrogen',
       activeModelName: 'gemini-4-hydrogen',
-      fallbackOrder: ['gemini-3.1-flash-lite', 'local-openai-compatible', 'deterministic-manifest-engine'],
+      fallbackOrder: ['gemini-3.5-flash-lite', 'local-openai-compatible', 'deterministic-manifest-engine'],
       autoFallbackEnabled: true,
       discoveredModels: ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-2.5-flash']
     });
     assert.equal(candidates[0], 'gemini-4-hydrogen');
-    assert.equal(candidates[1], 'gemini-3.1-flash-lite');
+    assert.equal(candidates[1], 'gemini-3.5-flash-lite');
     assert.ok(candidates.includes('gemini-3.5-flash'));
     assert.ok(candidates.includes('gemini-3.5-flash-lite'));
     assert.ok(candidates.includes('gemini-3.6-flash'));
@@ -695,7 +695,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
       models: {
         generateContentStream: async (req: any) => {
           streamingAttempts.push(req.model);
-          if (req.model === 'gemini-4-hydrogen' || req.model === 'gemini-3.1-flash-lite') {
+          if (req.model === 'gemini-4-hydrogen' || req.model === 'gemini-3.5-flash-lite') {
             const err: any = new Error('{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}');
             err.status = 503;
             throw err;
@@ -719,14 +719,15 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
 
     assert.equal(streamResult.streamedSuccessfully, true);
     assert.equal(streamResult.successfulEngine, 'gemini-3.5-flash');
-    assert.deepEqual(streamingAttempts, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-3.5-flash']);
+    assert.deepEqual(streamingAttempts, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.5-flash']);
 
+    resetGeminiQuotaGuard();
     const swappableAttempts: string[] = [];
     const mockSwappableAi: any = {
       models: {
         generateContent: async (req: any) => {
           swappableAttempts.push(req.model);
-          if (req.model === 'gemini-4-hydrogen' || req.model === 'gemini-3.1-flash-lite') {
+          if (req.model === 'gemini-4-hydrogen' || req.model === 'gemini-3.5-flash-lite') {
             const err: any = new Error('HTTP 503 UNAVAILABLE: high demand');
             err.status = 503;
             throw err;
@@ -746,7 +747,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
     assert.equal(swappableTurn.usedFallback, true);
     assert.equal(swappableTurn.modelUsed, 'gemini-3.5-flash');
     assert.ok(swappableTurn.responseText.includes('Swappable turn recovered on gemini-3.5-flash.'));
-    assert.deepEqual(swappableAttempts, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-3.5-flash']);
+    assert.deepEqual(swappableAttempts, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.5-flash']);
   });
 });
 

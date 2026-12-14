@@ -905,7 +905,7 @@ export async function analyzeImageBufferWithProvider(
           throw new Error('GEMINI_API_KEY is not configured.');
         }
 
-        const geminiModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+        const geminiModels = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
         let gemErr: unknown = null;
 
         for (const model of geminiModels) {

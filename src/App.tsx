@@ -52,7 +52,8 @@ import {
   Volume2,
   VolumeX,
   Sliders,
-  BookOpen
+  BookOpen,
+  Zap
 } from 'lucide-react';
 import { UnifiedMemoryVaultView } from './components/UnifiedMemoryVaultView';
 import { PortableContinuityView } from './components/PortableContinuityView';
@@ -255,6 +256,9 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
+  const [handsOffMode, setHandsOffMode] = useState<boolean>(true);
+  const [isUpdatingHandsOff, setIsUpdatingHandsOff] = useState<boolean>(false);
+
   const [autoSpeakReplies, setAutoSpeakReplies] = useState<boolean>(() => {
     try {
       return localStorage.getItem('larua_auto_speak_replies') === 'true';
@@ -282,8 +286,6 @@ export default function App() {
   const menuRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const hasHydratedFromServerRef = useRef(false);
-  const hasRunInitialCatchupRef = useRef(false);
-  const lastTriagedGoogleTokenRef = useRef<string | null>(null);
   const lastSyncedGoogleTokenRef = useRef<string | null>(null);
   const dragDepthRef = useRef(0);
   const activeSpeechAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -541,6 +543,51 @@ export default function App() {
       .finally(() => setAuthResolved(true));
     return () => window.removeEventListener('larua-session-changed', onSessionChanged);
   }, []);
+
+  useEffect(() => {
+    fetch('/api/runtime/policy', { credentials: 'include', headers: getLaruaAuthHeaders() })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.policy) {
+          setHandsOffMode(data.policy.handsOffMode !== false);
+        }
+      })
+      .catch(() => {});
+    const onPolicyUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<{ handsOffMode?: boolean }>).detail;
+      if (detail && typeof detail.handsOffMode === 'boolean') {
+        setHandsOffMode(detail.handsOffMode);
+      }
+    };
+    window.addEventListener('larua-policy-updated', onPolicyUpdated);
+    return () => window.removeEventListener('larua-policy-updated', onPolicyUpdated);
+  }, []);
+
+  const handleToggleHandsOffMode = async () => {
+    if (isUpdatingHandsOff) return;
+    const nextValue = !handsOffMode;
+    setIsUpdatingHandsOff(true);
+    setHandsOffMode(nextValue);
+    try {
+      const res = await fetch('/api/runtime/policy', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ handsOffMode: nextValue })
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.policy) {
+        setHandsOffMode(data.policy.handsOffMode !== false);
+        window.dispatchEvent(new CustomEvent('larua-runtime-update'));
+      } else {
+        setHandsOffMode(!nextValue);
+      }
+    } catch {
+      setHandsOffMode(!nextValue);
+    } finally {
+      setIsUpdatingHandsOff(false);
+    }
+  };
 
   useEffect(() => {
     const unsubscribe = initGoogleAuth((user, token) => {
@@ -946,14 +993,6 @@ export default function App() {
     }
   }, [refreshBriefing, refreshReminders, tryAutoReconnectSession]);
 
-  // Proactive catch-up: run daily briefing + inbound triage + Larua prep automatically on workspace load
-  useEffect(() => {
-    if (!authResolved || !authStatus.authenticated) return;
-    if (hasRunInitialCatchupRef.current) return;
-    hasRunInitialCatchupRef.current = true;
-    void handleRunCoordinate('daily_briefing');
-  }, [authResolved, authStatus.authenticated, handleRunCoordinate]);
-
   // Auto-sync hydrated browser Google OAuth token to server session once after reload/restart
   useEffect(() => {
     if (!authResolved || !authStatus.authenticated) return;
@@ -980,14 +1019,6 @@ export default function App() {
       })
       .catch(() => {});
   }, [authResolved, authStatus.authenticated, googleAccessToken, googleUserEmail, gmailServerConnected]);
-
-  // Auto-triage live Gmail inbox as soon as Google OAuth connects in the session
-  useEffect(() => {
-    if (!authResolved || !authStatus.authenticated) return;
-    if (!googleAccessToken || googleAccessToken === lastTriagedGoogleTokenRef.current) return;
-    lastTriagedGoogleTokenRef.current = googleAccessToken;
-    void handleRunCoordinate('triage_communications');
-  }, [authResolved, authStatus.authenticated, googleAccessToken, handleRunCoordinate]);
 
   const handleRunHeartbeatTick = async () => {
     if (isRunningHeartbeat) return;
@@ -1448,7 +1479,7 @@ export default function App() {
         receiptId: data.receiptId,
         resultMessage: isEmail
           ? `Email sent via ${data.executionPath || 'direct_gmail_api'} (${data.deliveryState || 'provider_accepted'}).`
-          : `SMS ${data.deliveryState || data.status || 'queued'} via ${data.executionPath || 'direct_twilio_api'}.`
+          : `SMS ${data.deliveryState || data.status || 'queued'} via ${data.executionPath || 'android_companion'}.`
       });
       refreshBriefing();
     } catch (err: any) {
@@ -1673,6 +1704,8 @@ export default function App() {
                 msg.id === botMessageId ? { ...msg, coordinatedActions: data.actions } : msg
               )
             );
+          } else if (data.type === 'runtime_meta') {
+            // Structured runtime metadata handled separately from user chat prose
           } else if (data.type === 'tool_result') {
             const errStr = typeof data.error === 'string' ? data.error : '';
             if (errStr.includes('GMAIL_AUTH_EXPIRED') || data.data?.errorCode === 'GMAIL_AUTH_EXPIRED') {
@@ -1917,6 +1950,20 @@ export default function App() {
                 >
                   <Sliders className="w-3.5 h-3.5 text-slate-400" />
                   <span>Voice &amp; AI Providers</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isUpdatingHandsOff}
+                  onClick={() => void handleToggleHandsOffMode()}
+                  className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center justify-between gap-2 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Zap className={`w-3.5 h-3.5 ${handsOffMode ? 'text-emerald-400' : 'text-slate-400'}`} />
+                    <span>Hands-Off Autonomy</span>
+                  </span>
+                  <span className={`font-mono text-[10px] ${handsOffMode ? 'text-emerald-300' : 'text-slate-400'}`}>
+                    {handsOffMode ? 'ON' : 'OFF'}
+                  </span>
                 </button>
                 <div className="my-1 border-t border-white/8" />
                 {authStatus.authenticated ? (

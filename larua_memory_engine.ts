@@ -21,6 +21,23 @@ const LEGACY_LONG_TERM_FILE = path.join(STATE_DIR, 'long_term_memory.json');
 const AUDIT_LEDGER_FILE = path.join(STATE_DIR, 'ledger.log');
 const TOMBSTONES_FILE = path.join(STATE_DIR, 'memory_accountability_tombstones.json');
 
+function resolveMemoryPaths(customBaseDir?: string): {
+  baseDir: string;
+  unifiedFile: string;
+  legacyFile: string;
+  auditLedgerFile: string;
+  tombstonesFile: string;
+} {
+  const baseDir = customBaseDir ? path.resolve(customBaseDir) : STATE_DIR;
+  return {
+    baseDir,
+    unifiedFile: path.join(baseDir, 'unified_memory.json'),
+    legacyFile: path.join(baseDir, 'long_term_memory.json'),
+    auditLedgerFile: path.join(baseDir, 'ledger.log'),
+    tombstonesFile: path.join(baseDir, 'memory_accountability_tombstones.json')
+  };
+}
+
 export interface MemoryTombstoneRecord {
   id: string;
   targetId: string;
@@ -34,12 +51,16 @@ export interface MemoryTombstoneRecord {
   timestamp: string;
 }
 
-function appendMemoryTombstone(record: Omit<MemoryTombstoneRecord, 'id' | 'timestamp'>): MemoryTombstoneRecord {
-  ensureStateDir();
+function appendMemoryTombstone(
+  record: Omit<MemoryTombstoneRecord, 'id' | 'timestamp'>,
+  customBaseDir?: string
+): MemoryTombstoneRecord {
+  const paths = resolveMemoryPaths(customBaseDir);
+  ensureStateDir(paths.baseDir);
   let existing: MemoryTombstoneRecord[] = [];
-  if (fs.existsSync(TOMBSTONES_FILE)) {
+  if (fs.existsSync(paths.tombstonesFile)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(TOMBSTONES_FILE, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(paths.tombstonesFile, 'utf8'));
       if (Array.isArray(parsed)) existing = parsed;
     } catch {
       existing = [];
@@ -51,14 +72,15 @@ function appendMemoryTombstone(record: Omit<MemoryTombstoneRecord, 'id' | 'times
     ...record
   };
   existing.unshift(full);
-  safeWriteJsonSync(TOMBSTONES_FILE, existing.slice(0, 500));
+  safeWriteJsonSync(paths.tombstonesFile, existing.slice(0, 500), paths.baseDir);
   return full;
 }
 
-export function getUnifiedMemoryTombstones(limit: number = 100): MemoryTombstoneRecord[] {
-  if (!fs.existsSync(TOMBSTONES_FILE)) return [];
+export function getUnifiedMemoryTombstones(limit: number = 100, customBaseDir?: string): MemoryTombstoneRecord[] {
+  const paths = resolveMemoryPaths(customBaseDir);
+  if (!fs.existsSync(paths.tombstonesFile)) return [];
   try {
-    const parsed = JSON.parse(fs.readFileSync(TOMBSTONES_FILE, 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(paths.tombstonesFile, 'utf8'));
     return Array.isArray(parsed) ? parsed.slice(0, limit) : [];
   } catch {
     return [];
@@ -71,18 +93,18 @@ export interface MemoryStoreData {
   items: UnifiedMemoryItem[];
 }
 
-// Memory in-memory cache
+// Memory in-memory cache (only used for default production directory)
 let cachedStore: MemoryStoreData | null = null;
 
-function ensureStateDir(): void {
-  if (!fs.existsSync(STATE_DIR)) {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
+function ensureStateDir(baseDir: string = STATE_DIR): void {
+  if (!fs.existsSync(baseDir)) {
+    fs.mkdirSync(baseDir, { recursive: true });
   }
 }
 
 // Atomic file write using temporary file & rename
-function safeWriteJsonSync(filePath: string, data: any): void {
-  ensureStateDir();
+function safeWriteJsonSync(filePath: string, data: any, baseDir: string = path.dirname(filePath)): void {
+  ensureStateDir(baseDir);
   const tempPath = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
   fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
   fs.renameSync(tempPath, filePath);
@@ -151,7 +173,7 @@ function buildDefaultUnifiedSeed(): UnifiedMemoryItem[] {
       id: 'mem_project_decision_stack',
       type: 'PROJECT_DECISION',
       key: 'project_technical_stack',
-      content: 'Project Larua runs on Node.js/Express with Vite/React, Tailwind CSS, TypeScript, and local JSON storage in .sovereign_state without mandatory paid memory subscriptions.',
+      content: 'Project Larua runs on Node.js/Express with Vite/React, Tailwind CSS, TypeScript, and local SQLite (century_memory.db) and open memory state in .sovereign_state.',
       confidence: 1.0,
       provenance: {
         source: 'Workspace Package and Configuration Inspection',
@@ -195,19 +217,23 @@ function buildDefaultUnifiedSeed(): UnifiedMemoryItem[] {
  * Loads the unified memory store from disk.
  * Migrates existing legacy memories if present to preserve all user data.
  */
-export function loadUnifiedMemoryStore(): MemoryStoreData {
-  if (cachedStore) {
+export function loadUnifiedMemoryStore(customBaseDir?: string): MemoryStoreData {
+  if (!customBaseDir && cachedStore) {
     return cachedStore;
   }
 
-  ensureStateDir();
+  const paths = resolveMemoryPaths(customBaseDir);
+  ensureStateDir(paths.baseDir);
 
-  if (fs.existsSync(UNIFIED_MEMORY_FILE)) {
+  if (fs.existsSync(paths.unifiedFile)) {
     try {
-      const data = fs.readFileSync(UNIFIED_MEMORY_FILE, 'utf8');
-      cachedStore = JSON.parse(data);
-      if (cachedStore && Array.isArray(cachedStore.items)) {
-        return cachedStore;
+      const data = fs.readFileSync(paths.unifiedFile, 'utf8');
+      const parsedStore = JSON.parse(data);
+      if (parsedStore && Array.isArray(parsedStore.items)) {
+        if (!customBaseDir) {
+          cachedStore = parsedStore;
+        }
+        return parsedStore;
       }
     } catch (err) {
       console.warn('[MemoryEngine] Failed to parse unified_memory.json, recovering from backup or legacy store:', err);
@@ -216,9 +242,9 @@ export function loadUnifiedMemoryStore(): MemoryStoreData {
 
   // Check legacy long_term_memory.json to migrate user data seamlessly
   const seedItems = buildDefaultUnifiedSeed();
-  if (fs.existsSync(LEGACY_LONG_TERM_FILE)) {
+  if (fs.existsSync(paths.legacyFile)) {
     try {
-      const legacyRaw = fs.readFileSync(LEGACY_LONG_TERM_FILE, 'utf8');
+      const legacyRaw = fs.readFileSync(paths.legacyFile, 'utf8');
       const legacyItems: SovereignMemoryItem[] = JSON.parse(legacyRaw);
       if (Array.isArray(legacyItems)) {
         for (const leg of legacyItems) {
@@ -265,27 +291,31 @@ export function loadUnifiedMemoryStore(): MemoryStoreData {
     }
   }
 
-  cachedStore = {
+  const freshStore: MemoryStoreData = {
     version: '2.0.0',
     lastUpdated: new Date().toISOString(),
     items: seedItems
   };
+  if (!customBaseDir) {
+    cachedStore = freshStore;
+  }
 
   try {
-    safeWriteJsonSync(UNIFIED_MEMORY_FILE, cachedStore);
-    syncLegacyLongTermFile(cachedStore.items);
+    safeWriteJsonSync(paths.unifiedFile, freshStore, paths.baseDir);
+    syncLegacyLongTermFile(freshStore.items, customBaseDir);
   } catch (err) {
     console.warn('[MemoryEngine] Notice saving initial unified store:', err);
   }
 
-  return cachedStore;
+  return freshStore;
 }
 
 /**
  * Keeps legacy long_term_memory.json in sync for backward compatibility with existing views.
  */
-function syncLegacyLongTermFile(items: UnifiedMemoryItem[]): void {
+function syncLegacyLongTermFile(items: UnifiedMemoryItem[], customBaseDir?: string): void {
   try {
+    const paths = resolveMemoryPaths(customBaseDir);
     const legacyItems: SovereignMemoryItem[] = items
       .filter(i => i.status === 'active')
       .map(i => {
@@ -307,26 +337,31 @@ function syncLegacyLongTermFile(items: UnifiedMemoryItem[]): void {
         };
       });
 
-    safeWriteJsonSync(LEGACY_LONG_TERM_FILE, legacyItems);
+    safeWriteJsonSync(paths.legacyFile, legacyItems, paths.baseDir);
   } catch {}
 }
 
-export function saveUnifiedMemoryStore(store: MemoryStoreData): void {
+export function saveUnifiedMemoryStore(store: MemoryStoreData, customBaseDir?: string): void {
+  const paths = resolveMemoryPaths(customBaseDir);
   store.lastUpdated = new Date().toISOString();
-  cachedStore = store;
-  safeWriteJsonSync(UNIFIED_MEMORY_FILE, store);
-  syncLegacyLongTermFile(store.items);
+  if (!customBaseDir) {
+    cachedStore = store;
+  }
+  safeWriteJsonSync(paths.unifiedFile, store, paths.baseDir);
+  syncLegacyLongTermFile(store.items, customBaseDir);
 }
 
-function logMemoryAudit(type: string, details: Record<string, any>): void {
+function logMemoryAudit(type: string, details: Record<string, any>, customBaseDir?: string): void {
   try {
+    const paths = resolveMemoryPaths(customBaseDir);
+    ensureStateDir(paths.baseDir);
     const entry = JSON.stringify({
       id: 'mem_aud_' + Math.random().toString(36).substr(2, 9),
       type,
       details,
       timestamp: new Date().toISOString()
     }) + '\n';
-    fs.appendFileSync(AUDIT_LEDGER_FILE, entry, 'utf8');
+    fs.appendFileSync(paths.auditLedgerFile, entry, 'utf8');
   } catch {}
 }
 
@@ -389,6 +424,8 @@ export interface MemorySearchOptions {
   sinceMs?: number;
   untilMs?: number;
   nowMs?: number;
+  customBaseDir?: string;
+  includeCentury?: boolean;
 }
 
 function formatMemoryRelativeAge(isoOrMs: string | number | undefined, nowMs: number): string {
@@ -406,7 +443,7 @@ function formatMemoryRelativeAge(isoOrMs: string | number | undefined, nowMs: nu
 }
 
 export function searchMemories(options: MemorySearchOptions = {}): MemorySearchResult[] {
-  const store = loadUnifiedMemoryStore();
+  const store = loadUnifiedMemoryStore(options.customBaseDir);
   const {
     query = '',
     types,
@@ -526,6 +563,143 @@ export function searchMemories(options: MemorySearchOptions = {}): MemorySearchR
     });
   }
 
+  // Unify retrieval with authoritative century_memory.db when active items are requested
+  const centuryDbPath = resolveMemoryPaths(options.customBaseDir).baseDir;
+  const shouldIncludeCentury =
+    options.includeCentury !== false &&
+    (status === 'active' || status === 'all') &&
+    (Boolean(options.customBaseDir) || fs.existsSync(path.join(centuryDbPath, 'century_memory.db')));
+
+  if (shouldIncludeCentury) {
+    try {
+      withCenturyMemory(options.customBaseDir, (century) => {
+        const seenKeys = new Set(store.items.map((it) => it.key.toLowerCase()));
+        const seenContent = new Set(store.items.map((it) => it.content.toLowerCase()));
+        const now = nowUtcTs();
+
+        for (const topic of century.listTopics()) {
+          if (seenKeys.has(topic.toLowerCase())) continue;
+          const active = century.activeBeliefs(topic, now, now);
+          for (const b of active) {
+            if (b.encrypted || b.quarantinedAt) continue;
+            if (seenContent.has(b.conclusion.toLowerCase())) continue;
+
+            const inferredType: MemoryType = b.trustState === 'verified' ? 'VERIFIED_FACT' : 'USER_STATEMENT';
+            if (types && types.length > 0 && !types.includes(inferredType)) continue;
+            if (b.confidence < minConfidence) continue;
+
+            const itemIso = b.txFrom || b.validFrom;
+            const itemMs = Date.parse(itemIso);
+            if (typeof options.sinceMs === 'number' && (!Number.isFinite(itemMs) || itemMs < options.sinceMs)) continue;
+            if (typeof options.untilMs === 'number' && (!Number.isFinite(itemMs) || itemMs > options.untilMs)) continue;
+
+            const candidateTags = ['century_belief', b.trustState];
+            if (tags && tags.length > 0) {
+              const hasTag = tags.some((t) => candidateTags.includes(t.toLowerCase()));
+              if (!hasTag) continue;
+            }
+
+            const fullText = `${b.topic} ${b.conclusion} ${b.sourceId}`.toLowerCase();
+            const matchedTokens: string[] = [];
+            let score = 52;
+            if (rawTokens.length > 0) {
+              let tokenHits = 0;
+              for (const tok of rawTokens) {
+                if (matchesTokenLexically(fullText, tok)) {
+                  tokenHits++;
+                  matchedTokens.push(tok);
+                }
+              }
+              if (tokenHits === 0) continue;
+              score = Math.round((tokenHits / rawTokens.length) * 60);
+              if (normalizedQuery.length > 3 && (b.conclusion.toLowerCase().includes(normalizedQuery) || b.topic.toLowerCase().includes(normalizedQuery))) {
+                score += 25;
+              }
+            }
+            score = Math.min(100, Math.max(0, score + Math.round((b.confidence || 0.5) * 10) + 15));
+
+            seenKeys.add(b.topic.toLowerCase());
+            seenContent.add(b.conclusion.toLowerCase());
+            results.push({
+              item: {
+                id: b.beliefId,
+                type: inferredType,
+                key: b.topic,
+                content: b.conclusion,
+                confidence: b.confidence,
+                provenance: {
+                  source: `Century Belief (${b.sourceId})`,
+                  sourceType: 'system',
+                  context: b.revisionReason
+                },
+                tags: candidateTags,
+                version: 1,
+                status: 'active',
+                createdAt: b.validFrom,
+                updatedAt: b.txFrom,
+                accessCount: 1
+              },
+              relevanceScore: score,
+              matchedTokens,
+              matchExplanation: 'Active canonical Century Memory belief'
+            });
+          }
+        }
+
+        if (query.trim().length > 0) {
+          const hybridHits = century.searchHybrid(query, { k: Math.min(8, limit) });
+          for (const rec of hybridHits) {
+            if (seenContent.has(rec.content.toLowerCase())) continue;
+            const inferredType: MemoryType = rec.trustState === 'verified' ? 'VERIFIED_FACT' : 'PROJECT_DECISION';
+            if (types && types.length > 0 && !types.includes(inferredType)) continue;
+            const conf = rec.trustState === 'verified' ? 1.0 : 0.85;
+            if (conf < minConfidence) continue;
+
+            const itemMs = Date.parse(rec.createdAt);
+            if (typeof options.sinceMs === 'number' && (!Number.isFinite(itemMs) || itemMs < options.sinceMs)) continue;
+            if (typeof options.untilMs === 'number' && (!Number.isFinite(itemMs) || itemMs > options.untilMs)) continue;
+
+            const candidateTags = ['century_record', rec.layer];
+            if (tags && tags.length > 0) {
+              const hasTag = tags.some((t) => candidateTags.includes(t.toLowerCase()));
+              if (!hasTag) continue;
+            }
+
+            const fullText = `${rec.recordId} ${rec.content} ${rec.origin}`.toLowerCase();
+            const matchedTokens = rawTokens.filter((tok) => matchesTokenLexically(fullText, tok));
+            if (rawTokens.length > 0 && matchedTokens.length === 0) continue;
+
+            seenContent.add(rec.content.toLowerCase());
+            results.push({
+              item: {
+                id: rec.recordId,
+                type: inferredType,
+                key: rec.recordId,
+                content: rec.content,
+                confidence: conf,
+                provenance: {
+                  source: `Century Record (${rec.origin})`,
+                  sourceType: 'system'
+                },
+                tags: candidateTags,
+                version: 1,
+                status: 'active',
+                createdAt: rec.createdAt,
+                updatedAt: rec.createdAt,
+                accessCount: 1
+              },
+              relevanceScore: Math.min(99, Math.round(70 + rec.hybridScore * 20)),
+              matchedTokens,
+              matchExplanation: `Canonical Century Memory (${rec.layer}) match`
+            });
+          }
+        }
+      });
+    } catch {
+      // non-fatal if Century DB is unavailable
+    }
+  }
+
   // Sort descending by relevance score, then confidence, then updatedAt
   results.sort((a, b) => {
     if (b.relevanceScore !== a.relevanceScore) {
@@ -585,6 +759,7 @@ export function syncUnifiedItemToCentury(
         }
       }
 
+      const resolvedDbPath = path.join(resolveMemoryPaths(options?.customBaseDir).baseDir, 'century_memory.db');
       const receipt = recordActionReceipt({
         actionType: 'memory_write',
         actor,
@@ -594,8 +769,10 @@ export function syncUnifiedItemToCentury(
         rawInput: { key: cleanTopic, action, quarantinedCount },
         summary: `Propagated memory ${action} for [${cleanTopic}] to Century Memory (${quarantinedCount} record(s) quarantined)`,
         outcome: 'executed',
-        changedTarget: '.sovereign_state/century_memory.db',
-        provenance: `Memory accountability (${action})`
+        changedTarget: resolvedDbPath,
+        provenance: `Memory accountability (${action})`,
+        receiptCategory: 'internal_diagnostic',
+        customBaseDir: options?.customBaseDir
       });
 
       return { synced: true, quarantinedCount, receiptId: receipt.id };
@@ -672,7 +849,9 @@ export function searchUnifiedAndCenturyMemories(options: {
     types: options.types,
     status: 'active',
     limit,
-    nowMs: options.nowMs
+    nowMs: options.nowMs,
+    customBaseDir: options.customBaseDir,
+    includeCentury: false
   });
 
   const centuryHits: Array<{ id: string; kind: 'record' | 'belief'; topic?: string; content: string; confidence: number; source: string }> = [];
@@ -802,7 +981,7 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
   action: 'created' | 'updated' | 'consolidated';
   previousItem?: UnifiedMemoryItem;
 } {
-  const store = loadUnifiedMemoryStore();
+  const store = loadUnifiedMemoryStore(input.customBaseDir);
   const cleanKey = input.key.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
   const cleanContent = sanitizeMemoryContent(input.content.trim());
   const now = new Date().toISOString();
@@ -853,8 +1032,8 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
     }
     existing.history = [...(existing.history || []), revision];
 
-    saveUnifiedMemoryStore(store);
-    logMemoryAudit('MEMORY_UPDATED', { key: cleanKey, version: existing.version });
+    saveUnifiedMemoryStore(store, input.customBaseDir);
+    logMemoryAudit('MEMORY_UPDATED', { key: cleanKey, version: existing.version }, input.customBaseDir);
     try {
       syncUnifiedItemToCentury(existing, 'update', {
         customBaseDir: input.customBaseDir,
@@ -906,11 +1085,11 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
         ];
       }
 
-      saveUnifiedMemoryStore(store);
+      saveUnifiedMemoryStore(store, input.customBaseDir);
       logMemoryAudit('MEMORY_CONSOLIDATED', {
         key: candidate.key,
         similarity: Math.round(sim * 100)
-      });
+      }, input.customBaseDir);
       if (input.type === 'USER_STATEMENT' && previousCopy.type === 'INFERENCE') {
         try {
           syncUnifiedItemToCentury(candidate, 'update', {
@@ -957,8 +1136,8 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
   };
 
   store.items.push(newItem);
-  saveUnifiedMemoryStore(store);
-  logMemoryAudit('MEMORY_CREATED', { id: newItem.id, key: cleanKey, type: newItem.type });
+  saveUnifiedMemoryStore(store, input.customBaseDir);
+  logMemoryAudit('MEMORY_CREATED', { id: newItem.id, key: cleanKey, type: newItem.type }, input.customBaseDir);
   try {
     syncUnifiedItemToCentury(newItem, 'create', {
       customBaseDir: input.customBaseDir,
@@ -986,7 +1165,7 @@ export function correctMemory(
   author: string = 'User',
   options?: { customBaseDir?: string; syncCentury?: boolean }
 ): { success: boolean; item?: UnifiedMemoryItem; error?: string } {
-  const store = loadUnifiedMemoryStore();
+  const store = loadUnifiedMemoryStore(options?.customBaseDir);
   const lower = idOrKey.toLowerCase();
   const item = store.items.find(
     i => (i.id === idOrKey || i.key.toLowerCase() === lower) && i.status === 'active'
@@ -1024,8 +1203,8 @@ export function correctMemory(
     };
   }
 
-  saveUnifiedMemoryStore(store);
-  logMemoryAudit('MEMORY_CORRECTED', { id: item.id, key: item.key, reason });
+  saveUnifiedMemoryStore(store, options?.customBaseDir);
+  logMemoryAudit('MEMORY_CORRECTED', { id: item.id, key: item.key, reason }, options?.customBaseDir);
   try {
     syncUnifiedItemToCentury(item, 'update', {
       customBaseDir: options?.customBaseDir,
@@ -1046,7 +1225,7 @@ export function verifyMemoryItem(
   sourceEvidence: string,
   options?: { customBaseDir?: string; syncCentury?: boolean }
 ): { success: boolean; item?: UnifiedMemoryItem; error?: string } {
-  const store = loadUnifiedMemoryStore();
+  const store = loadUnifiedMemoryStore(options?.customBaseDir);
   const lower = idOrKey.toLowerCase();
   const item = store.items.find(
     i => (i.id === idOrKey || i.key.toLowerCase() === lower) && i.status === 'active'
@@ -1073,8 +1252,8 @@ export function verifyMemoryItem(
     }
   ];
 
-  saveUnifiedMemoryStore(store);
-  logMemoryAudit('MEMORY_VERIFIED', { id: item.id, key: item.key, verifier });
+  saveUnifiedMemoryStore(store, options?.customBaseDir);
+  logMemoryAudit('MEMORY_VERIFIED', { id: item.id, key: item.key, verifier }, options?.customBaseDir);
   try {
     syncUnifiedItemToCentury(item, 'verify', {
       customBaseDir: options?.customBaseDir,
@@ -1099,7 +1278,7 @@ export function deleteOrArchiveMemory(
   actor: string = 'User',
   options?: { customBaseDir?: string; syncCentury?: boolean }
 ): { success: boolean; deletedCount: number; tombstoneDigest?: string; error?: string } {
-  const store = loadUnifiedMemoryStore();
+  const store = loadUnifiedMemoryStore(options?.customBaseDir);
   const lower = idOrKey.toLowerCase();
   const targetIndex = store.items.findIndex(
     i => i.id === idOrKey || i.key.toLowerCase() === lower
@@ -1127,7 +1306,7 @@ export function deleteOrArchiveMemory(
     ];
   }
 
-  saveUnifiedMemoryStore(store);
+  saveUnifiedMemoryStore(store, options?.customBaseDir);
   appendMemoryTombstone({
     targetId: item.id,
     targetKey: item.key,
@@ -1137,13 +1316,13 @@ export function deleteOrArchiveMemory(
     contentDigestSha256: digest,
     priorProvenance: item.provenance?.source || 'unknown',
     reversible: !hardDelete
-  });
+  }, options?.customBaseDir);
   logMemoryAudit(hardDelete ? 'MEMORY_HARD_DELETED' : 'MEMORY_ARCHIVED', {
     id: item.id,
     key: item.key,
     reason,
     digest
-  });
+  }, options?.customBaseDir);
   try {
     syncUnifiedItemToCentury(item, hardDelete ? 'delete' : 'archive', {
       customBaseDir: options?.customBaseDir,
@@ -1171,7 +1350,7 @@ export function pruneMemoryVault(options: {
   prunedCount: number;
   remainingCount: number;
 } {
-  const store = loadUnifiedMemoryStore();
+  const store = loadUnifiedMemoryStore(options.customBaseDir);
   const maxAgeDays = options.maxInferenceAgeDays || 14;
   const minConfidence = options.minConfidenceThreshold || 0.45;
   const nowMs = Date.now();
@@ -1203,7 +1382,7 @@ export function pruneMemoryVault(options: {
 
   const prunedCount = initialCount - store.items.length;
   if (prunedCount > 0) {
-    saveUnifiedMemoryStore(store);
+    saveUnifiedMemoryStore(store, options.customBaseDir);
     for (const removed of removedItems) {
       appendMemoryTombstone({
         targetId: removed.id,
@@ -1214,7 +1393,7 @@ export function pruneMemoryVault(options: {
         contentDigestSha256: crypto.createHash('sha256').update(`${removed.key}\n${removed.content}`).digest('hex'),
         priorProvenance: removed.provenance?.source || 'inference',
         reversible: false
-      });
+      }, options.customBaseDir);
       try {
         syncUnifiedItemToCentury(removed, 'prune', {
           customBaseDir: options.customBaseDir,
@@ -1226,7 +1405,7 @@ export function pruneMemoryVault(options: {
         // non-fatal
       }
     }
-    logMemoryAudit('MEMORY_VAULT_PRUNED', { prunedCount, remaining: store.items.length });
+    logMemoryAudit('MEMORY_VAULT_PRUNED', { prunedCount, remaining: store.items.length }, options.customBaseDir);
   }
 
   return { prunedCount, remainingCount: store.items.length };
@@ -1338,12 +1517,18 @@ export function importMemoryVault(
  * Formulates a rich, structured memory context to inject into prompt system/context
  * strictly distinguishing Verified Facts, User Statements, Project Decisions, and Inferences.
  */
-export function getMemoryPromptContext(userPrompt: string, maxItems: number = 6, nowMs: number = Date.now()): string {
+export function getMemoryPromptContext(
+  userPrompt: string,
+  maxItems: number = 6,
+  nowMs: number = Date.now(),
+  customBaseDir?: string
+): string {
   const { results: matches } = searchUnifiedAndCenturyMemories({
     query: userPrompt,
     limit: maxItems,
     nowMs,
-    includeCentury: process.env.NODE_ENV !== 'test'
+    customBaseDir,
+    includeCentury: Boolean(customBaseDir) || process.env.NODE_ENV !== 'test'
   });
 
   if (matches.length === 0) {
@@ -1373,8 +1558,8 @@ export function getMemoryPromptContext(userPrompt: string, maxItems: number = 6,
   block += `RULE: Never contradict a USER STATEMENT or PROJECT DECISION. Never present an INFERENCE or UNCERTAIN item as established fact without verification. Weigh older unpinned items against newer updates.\n`;
 
   // Update access count asynchronously in store
-  const store = loadUnifiedMemoryStore();
-  saveUnifiedMemoryStore(store);
+  const store = loadUnifiedMemoryStore(customBaseDir);
+  saveUnifiedMemoryStore(store, customBaseDir);
 
   return block;
 }

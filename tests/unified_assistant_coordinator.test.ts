@@ -133,15 +133,19 @@ describe('Unified Assistant Coordinator & Cross-Subsystem Cohesion', () => {
   });
 
   it('routes unified daily briefing through Tier 4 synthesis without disrupting single-tool routes', async () => {
+    const observed: any[] = [];
     const briefReply = await synthesizeSovereignIntelligenceResponse(
       'Give me a morning briefing across everything on my plate',
       {
         authorizedByUser: true,
+        onToolExecuted: (ev) => observed.push(ev),
         diagnosticContext: { customBaseDir: tempStateDir }
       }
     );
-    assert.ok(briefReply.includes('Coordinated (daily briefing)'), `Unexpected briefing reply: ${briefReply}`);
-    assert.ok(briefReply.includes('ActionReceipt:'));
+    assert.ok(!briefReply.includes('Coordinated (daily briefing)'), 'Briefing reply should use natural prose without debug labels');
+    assert.ok(!briefReply.includes('ActionReceipt:'), 'Briefing reply should not leak ActionReceipt tags into user prose');
+    assert.ok(briefReply.includes('pending') && briefReply.includes('active plan'), `Unexpected briefing reply: ${briefReply}`);
+    assert.ok(observed.some((ev) => ev.toolName === 'larua_coordinate_workflow' && ev.receipt?.id));
 
     const conflictReply = await synthesizeSovereignIntelligenceResponse(
       'Hey Larua, can you check schedule conflicts?',

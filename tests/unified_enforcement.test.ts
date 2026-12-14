@@ -84,13 +84,7 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
         // ignore restore warning
       }
     }
-    // Reload clean unified store cache
-    try {
-      const clean = loadUnifiedMemoryStore();
-      saveUnifiedMemoryStore(clean);
-    } catch {
-      // ignore
-    }
+    // Do not overwrite restored disk backups with in-memory cachedStore state
     try {
       fs.rmSync(tmpCenturyDir, { recursive: true, force: true });
     } catch {
@@ -164,7 +158,7 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
       assert.ok(c.overview().counts.quarantinedItems >= 1);
     });
 
-    const receipts = getActionReceipts(25);
+    const receipts = getActionReceipts(25, centuryDir);
     assert.ok(receipts.some((r) => r.summary.includes(key) && r.outcome === 'executed'));
   });
 
@@ -302,19 +296,22 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
     });
   });
 
-  it('4. Proactive Engine executes Signal 6 autonomously when autonomousMode=true and records honest failure status instead of requires_confirmation', async () => {
+  it('4. Proactive Engine executes real workspace signals autonomously when autonomousMode=true without spawning Context Brief pollution', async () => {
     setAutonomousMode(true, 0.75);
     const scan = await scanAndAnticipateTasks({
-      activePrompt: `Synthesize current project architecture priorities and runtime readiness check ${Date.now()}`,
+      activePrompt: `Inspect server.ts and codebase test suite readiness ${Date.now()}`,
       recentMessages: []
     });
 
-    const contextTask = scan.newlyAnticipated.find((t) => t.title.startsWith('Context Brief:'));
-    assert.ok(contextTask, 'Expected Context Brief proactive task to be generated');
-    assert.equal(contextTask.executionPolicy, 'autonomous');
+    const contextBriefTask = scan.newlyAnticipated.find((t) => t.title.startsWith('Context Brief:'));
+    assert.equal(contextBriefTask, undefined, 'Context Brief background pollution should not be generated');
+
+    const inventoryTask = scan.newlyAnticipated.find((t) => t.title === 'Workspace Code & Test Inventory');
+    assert.ok(inventoryTask, 'Expected Workspace Code & Test Inventory task to be generated');
+    assert.equal(inventoryTask.executionPolicy, 'autonomous');
     assert.ok(
-      scan.autoExecuted.some((t) => t.id === contextTask.id && t.status === 'completed'),
-      'Expected Context Brief to auto-execute cleanly under autonomousMode=true'
+      scan.autoExecuted.some((t) => t.id === inventoryTask.id && t.status === 'completed'),
+      'Expected Workspace Code & Test Inventory to auto-execute cleanly under autonomousMode=true'
     );
 
     // Ensure non-existent task error throws instead of faking confirmation, and unknown internal error sets status="failed" cleanly
@@ -380,7 +377,8 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
         key: `${uniqueTag}_item_${i}`,
         content: `Oakridge Veterinary Clinic note ${i} about kitten booster shots.`,
         confidence: 0.9,
-        provenance: { source: 'User', sourceType: 'user' }
+        provenance: { source: 'User', sourceType: 'user' },
+        customBaseDir: commsDir
       });
     }
     recordUnifiedMemory({
@@ -388,7 +386,8 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
       key: `${uniqueTag}_secret`,
       content: 'Oakridge Veterinary Clinic token AIzaSyFakeGoogleKeyValue1234567890abcd do not share',
       confidence: 0.95,
-      provenance: { source: 'User', sourceType: 'user' }
+      provenance: { source: 'User', sourceType: 'user' },
+      customBaseDir: commsDir
     });
 
     const preview = await buildScopedCommunicationContext({

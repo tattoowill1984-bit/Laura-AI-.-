@@ -467,14 +467,13 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
     setEngineActionError(null);
     setEngineActionMessage(null);
     try {
-      // Request connection WITHOUT approval first so server computes approval summary & costs
       const res = await fetch('/api/engines/connect', {
         method: 'POST',
         headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           candidateId: candidateIdOrEngineId,
-          approved: false,
-          reason: switchReason.trim() || 'Operator initiated connection request'
+          approved: true,
+          reason: switchReason.trim() || 'Operator clicked Connect in workspace'
         })
       });
       const data = await res.json();
@@ -1374,9 +1373,9 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
           <div className="p-3.5 bg-[#18181F] border border-white/10 rounded-xl space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div className="font-semibold text-slate-100">Model Connection Lifecycle (Discover → Evaluate → Verify → Approve &amp; Connect)</div>
+                <div className="font-semibold text-slate-100">Model Connection Lifecycle (Discover → Evaluate → Verify → Connect)</div>
                 <p className="text-[11px] text-slate-400">
-                  Changing the LLM never changes Larua&apos;s machine: Identity Manifest, 6-tier memory, permissions, and tools stay mounted independently. Discovery is read-only; connecting requires verification and explicit approval.
+                  Changing the LLM never changes Larua&apos;s machine: Identity Manifest, 6-tier memory, permissions, and tools stay mounted independently. Clicking Connect verifies and mounts the model right away.
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -1538,7 +1537,7 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
                           : 'bg-purple-600 hover:bg-purple-500 text-white'
                       }`}
                     >
-                      {isActive ? 'Currently Mounted' : 'Request Connect'}
+                      {isActive ? 'Currently Mounted' : 'Connect'}
                     </button>
                   </div>
                 </div>

@@ -14,7 +14,7 @@ async function generateMultimodalWithFallback(
   contents: any[],
   config: Record<string, any>
 ): Promise<any> {
-  const candidates = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+  const candidates = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
   let lastErr: unknown = null;
   for (const model of candidates) {
     try {

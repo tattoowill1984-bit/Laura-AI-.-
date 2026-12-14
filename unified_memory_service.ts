@@ -189,6 +189,9 @@ export class UnifiedMemoryService {
         }
       }
 
+      const resolvedDbPath = this.customBaseDir
+        ? path.join(path.resolve(this.customBaseDir), 'century_memory.db')
+        : '.sovereign_state/century_memory.db';
       const receipt = recordActionReceipt({
         actionType: 'memory_write',
         actor: origin,
@@ -198,8 +201,10 @@ export class UnifiedMemoryService {
         rawInput: { recordId, layer, topic: input.topic, edgesCreated },
         summary: `Stored memory record ${recordId} in ${layer} layer${input.topic ? ` with belief [${input.topic}]` : ''}`,
         outcome: 'executed',
-        changedTarget: '.sovereign_state/century_memory.db',
-        provenance: 'Unified Memory Engine'
+        changedTarget: resolvedDbPath,
+        provenance: 'Unified Memory Engine',
+        receiptCategory: 'internal_diagnostic',
+        customBaseDir: this.customBaseDir
       });
 
       return {
@@ -287,6 +292,9 @@ export class UnifiedMemoryService {
         }
       );
 
+      const resolvedDbPath = this.customBaseDir
+        ? path.join(path.resolve(this.customBaseDir), 'century_memory.db')
+        : '.sovereign_state/century_memory.db';
       const receipt = recordActionReceipt({
         actionType: 'memory_write',
         actor: 'unified_memory_service',
@@ -296,8 +304,10 @@ export class UnifiedMemoryService {
         rawInput: { topic: cleanTopic, conclusion, supersedes, beliefId },
         summary: `Reconciled belief [${cleanTopic}] (beliefId: ${beliefId}${supersedes ? `, superseded ${supersedes}` : ''})`,
         outcome: 'executed',
-        changedTarget: '.sovereign_state/century_memory.db',
-        provenance: 'Unified Memory Reconcile'
+        changedTarget: resolvedDbPath,
+        provenance: 'Unified Memory Reconcile',
+        receiptCategory: 'internal_diagnostic',
+        customBaseDir: this.customBaseDir
       });
 
       return {

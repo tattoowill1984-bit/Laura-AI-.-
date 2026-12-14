@@ -416,12 +416,12 @@ export function extractAndLearnFromInteraction(
     );
 
   const hasDirectBehaviorCorrection =
-    /\b(that'?s not (?:what|exactly what) i meant|not what i (?:asked|meant)|stop (?:doing|asking|saying|telling me)|don'?t (?:make me|ask me|tell me)|an assistant (?:that|should|you have to)|can'?t learn|you didn'?t|you missed|why did you (?:ask|say|tell|make|fail|skip|give)|why are you still|fix your)\b/i.test(
+    /\b(that'?s not (?:what|exactly what) i meant|not what i (?:asked|meant)|stop (?:doing|asking|saying|telling me)|don'?t (?:make me|ask me|tell me)|never ask me to)\b/i.test(
       lowerPrompt
     ) ||
     (!isBareQuestion &&
       trimmedPrompt.length >= 12 &&
-      /\b(actually,|changed my mind|instead of|should have|need you to actually|never ask me to)\b/i.test(
+      /\b(actually,|changed my mind|instead of|should have|need you to actually)\b/i.test(
         lowerPrompt
       ));
 
@@ -644,39 +644,8 @@ export function selectNextLearningTarget(options: {
     return dueQueued[0];
   }
 
-  // 2a. Recent corrective observations from conversation understanding
-  try {
-    const understanding = loadUserUnderstandingStore(options.customBaseDir);
-    const correctiveObs = [...understanding.observations]
-      .reverse()
-      .find(
-        (o) =>
-          (o.kind === 'correction' || o.polarity === 'corrective') &&
-          o.valueSummary &&
-          o.valueSummary.length >= 12 &&
-          (options.ignoreCooldown || !isTopicOnCooldown(state, o.valueSummary, nowMs)) &&
-          !state.targets.some(
-            (t) =>
-              t.source === 'user_correction' &&
-              t.status === 'completed' &&
-              normalizeTopicKey(t.topic) === normalizeTopicKey(o.valueSummary)
-          )
-      );
-    if (correctiveObs) {
-      return queueLearningTarget(
-        {
-          topic: correctiveObs.valueSummary.slice(0, 140),
-          questionOrHypothesis: `Investigate and resolve user correction so future turns succeed automatically: "${correctiveObs.verbatimExcerpt.slice(0, 200)}"`,
-          source: 'user_correction',
-          priority: 92,
-          maxDepth: 2
-        },
-        options.customBaseDir
-      );
-    }
-  } catch {
-    // non-fatal
-  }
+  // Note: conversational review observations stay in UserUnderstandingStore and are NOT auto-queued
+  // as background research targets, preventing casual chat turns from triggering learning loops.
 
   // 2b. Recent turn-reflection failure / degraded directives
   if (!options.customBaseDir) {
@@ -1039,7 +1008,7 @@ export async function runAutonomousLearningCycle(
         `Hypothesis/Question: ${target.questionOrHypothesis}\n` +
         `Reply ONLY with JSON: {"queries": ["query 1", "query 2"]}`;
       const resp = await options.geminiClient.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
+        model: 'gemini-3.5-flash-lite',
         contents: planPrompt,
         config: { temperature: 0.2, abortSignal: AbortSignal.timeout(8000) }
       });
@@ -1284,7 +1253,7 @@ export async function runAutonomousLearningCycle(
         `Distill a crisp, factual synthesis conclusion (max 2 sentences) AND a concrete actionable behavioral rule (1 sentence) Larua should apply on future tasks if relevant.\n` +
         `Reply ONLY with JSON: {"conclusion": "...", "behavioralRule": "..."}`;
       const resp = await options.geminiClient.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
+        model: 'gemini-3.5-flash-lite',
         contents: synthPrompt,
         config: { temperature: 0.2, abortSignal: AbortSignal.timeout(9000) }
       });
@@ -1727,7 +1696,9 @@ export async function runAutonomousLearningCycle(
   ].slice(0, 4);
 
   const headline = evaluation.shouldConsolidate
-    ? `Learned & verified: ${target.topic}`
+    ? testResult.mode === 'sandbox_assertion' && testResult.passed
+      ? `Verified & learned: ${target.topic}`
+      : `Consolidated research: ${target.topic}`
     : `Research check (${evaluation.independentScore}/100): ${target.topic}`;
 
   const executiveSummary = evaluation.shouldConsolidate
@@ -1751,7 +1722,9 @@ export async function runAutonomousLearningCycle(
     summary: `${headline} (${evaluation.independentScore}/100 · next=${evaluation.recommendedNextAction})`,
     outcome: 'executed',
     changedTarget: portableNoteKey ? `portable_memory/${portableNoteKey}.md` : undefined,
-    provenance: `Cycle #${cycleNumber} (${target.source})`
+    provenance: `Cycle #${cycleNumber} (${target.source})`,
+    receiptCategory: 'internal_diagnostic',
+    customBaseDir: baseDir
   });
 
   const { notice } = publishAssistantNotice(
@@ -1793,7 +1766,14 @@ export async function runAutonomousLearningCycle(
   ).toISOString();
   latestState.topicCooldowns[topicSlug] = cooldownUntil;
 
-  if (evaluation.recommendedNextAction === 'follow_up' && target.depth < target.maxDepth) {
+  const canScheduleBoundedFollowUp =
+    evaluation.recommendedNextAction === 'follow_up' &&
+    target.depth < target.maxDepth &&
+    (target.source === 'user_explicit' ||
+      target.source === 'contradiction_branch' ||
+      Boolean(target.verificationCode));
+
+  if (canScheduleBoundedFollowUp) {
     const scheduledFor = new Date(nowMs + 5 * 60_000).toISOString();
     const gapPrompt =
       evaluation.unresolvedGaps[0] ||

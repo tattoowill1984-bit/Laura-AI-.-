@@ -952,7 +952,7 @@ export async function coordinateLogisticsPlan(
   // Provision missing target/prep reminders cleanly without duplicating
   const newlyProvisionedReminders: ReminderItem[] = [];
   if (options.provisionMissingReminders !== false && plan.targetAt && plan.status === 'active') {
-    const existingReminders = listReminders();
+    const existingReminders = listReminders(customBaseDir);
     const targetMs = Date.parse(plan.targetAt);
     const nowMs = Date.now();
     const hasTargetReminder = existingReminders.some(
@@ -1365,9 +1365,12 @@ export async function runProactiveLogisticsScan(
         if (!arePlanDependenciesMet(plan, item)) continue;
 
         if (item.phase === 'preparation') {
-          const memoryHits = !options.customBaseDir
-            ? searchMemories({ query: `${plan.title} ${plan.objective}`, status: 'active', limit: 3 })
-            : [];
+          const memoryHits = searchMemories({
+            query: `${plan.title} ${plan.objective}`,
+            status: 'active',
+            limit: 3,
+            customBaseDir: options.customBaseDir
+          });
           const queryTerms = [
             ...plan.participants.map((p) => p.name.toLowerCase()),
             ...plan.title

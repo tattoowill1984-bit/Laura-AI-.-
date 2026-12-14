@@ -286,23 +286,28 @@ function extractSignalsDeterministically(content: string, role: string): Extract
     .filter((c) => c.length >= 8);
 
   for (const clause of clauses) {
+    const isQuestionClause = clause.trim().endsWith('?');
     const isCorrection =
-      /\b(actually|changed my mind|instead of|no longer|switched from|switch to|not anymore|replace .* with)\b/i.test(
+      !isQuestionClause &&
+      /\b(actually,|actually\s+(?:i|we|let'?s|prefer|meant|want|changed|switch)|changed my mind|instead of|no longer|switched from|switch to|not anymore|replace .* with)\b/i.test(
         clause
       );
     const isBehavioralCorrection =
-      /\b(that'?s not (?:what|exactly what) i meant|not what i (?:asked|meant)|stop (?:doing|asking|saying|telling me)|don'?t (?:make me|ask me|tell me)|an assistant (?:that|should|you have to)|can'?t learn|you didn'?t|you missed|why did you (?:ask|say|tell|make|fail|skip|give)|why are you still|fix your)\b/i.test(
+      !isQuestionClause &&
+      /\b(that'?s not (?:what|exactly what) i meant|not what i (?:asked|meant)|stop (?:doing|asking|saying|telling me)|don'?t (?:make me|ask me|tell me)|never ask me to)\b/i.test(
         clause
       );
 
-    // 1. Stated communication or tooling preference
+    // 1. Stated communication, working style, or tooling preference
     const prefMatch = clause.match(
-      /\b(?:i\s+(?:usually\s+|really\s+)?prefer|please\s+(?:always|keep|use|avoid)|i\s+like\s+when\s+you|always\s+(?:reply|format|use|keep)|don'?t\s+(?:use|include|send)|no\s+longer\s+(?:use|prefer))\s+(.+)/i
+      /\b(?:i\s+(?:usually\s+|really\s+)?prefer|please\s+(?:always|keep|use|avoid|explain|walk\s+me\s+through|skip)|i\s+like\s+(?:it\s+)?when\s+you|always\s+(?:reply|format|use|keep|explain)|don'?t\s+(?:use|include|send)|skip\s+(?:the\s+)?(?:jargon|fluff)|explain\s+(?:simply|step[- ]by[- ]step)|no\s+longer\s+(?:use|prefer))\s*(.+)?/i
     );
     if (prefMatch) {
-      const target = prefMatch[1].trim().slice(0, 140);
-      // Detect broader preference domain (e.g., concise/detailed formatting, language, tool/framework, schedule)
-      const topicSeed = /\b(concise|brief|short|detailed|verbose|bullet|markdown|tone|format)\b/i.test(clause)
+      const target = (prefMatch[1] || clause).trim().slice(0, 140);
+      // Detect broader preference domain (e.g., communication style, schedule, tool/framework)
+      const topicSeed = /\b(concise|brief|short|detailed|verbose|bullet|markdown|tone|format|simple|simply|step[- ]by[- ]step|plain|jargon|direct|casual|formal|walk me through)\b/i.test(
+        clause
+      )
         ? 'response_formatting'
         : /\b(morning|afternoon|evening|weekday|quiet hours|timezone|pacific|eastern|utc)\b/i.test(clause)
         ? 'schedule_timing'
@@ -313,7 +318,7 @@ function extractSignalsDeterministically(content: string, role: string): Extract
         valueSummary: clause.slice(0, 180),
         verbatimExcerpt: clause.slice(0, 220),
         polarity:
-          isCorrection || isBehavioralCorrection || /\b(don'?t|avoid|no longer)\b/i.test(clause)
+          isCorrection || isBehavioralCorrection || /\b(don'?t|avoid|no longer|skip)\b/i.test(clause)
             ? 'corrective'
             : 'affirmative',
         isExplicitConfirmation: true
@@ -401,7 +406,13 @@ function extractSignalsDeterministically(content: string, role: string): Extract
   return signals;
 }
 
-function mapKindToPatternCategory(kind: UnderstandingObservationKind): UnderstandingPattern['category'] {
+function mapKindToPatternCategory(
+  kind: UnderstandingObservationKind,
+  normalizedTopic?: string
+): UnderstandingPattern['category'] {
+  if (normalizedTopic === 'response_formatting') {
+    return 'communication_style';
+  }
   switch (kind) {
     case 'stated_preference':
       return 'preference';
@@ -542,7 +553,7 @@ export async function runConversationReviewCycle(
         .join('\n');
       if (sampleSnippets) {
         const res = await options.geminiClient.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
+          model: 'gemini-3.5-flash-lite',
           contents: `Extract clear recurring user preferences, projects, or unfinished discussions as JSON array [{ "kind": "stated_preference"|"project_context"|"unfinished_discussion", "topic": string, "summary": string }]. Only output well-supported items.\n\n${sampleSnippets}`,
           config: { responseMimeType: 'application/json' }
         });
@@ -564,7 +575,7 @@ export async function runConversationReviewCycle(
                 valueSummary: String(row.summary).slice(0, 180),
                 verbatimExcerpt: String(row.summary).slice(0, 200),
                 polarity: 'affirmative',
-                provenance: 'async_llm_review (gemini-3.1-flash-lite)',
+                provenance: 'async_llm_review (gemini-3.5-flash-lite)',
                 immutable: true,
                 grantsPermission: false
               };
@@ -585,7 +596,7 @@ export async function runConversationReviewCycle(
 
   // Rebuild/update Layer 2 (Patterns), Layer 3 (Interpretations), and Layer 4 (Confirmed Context)
   for (const obs of newObservations) {
-    const category = mapKindToPatternCategory(obs.kind);
+    const category = mapKindToPatternCategory(obs.kind, obs.normalizedTopic);
 
     // Layer 2: Pattern aggregation by normalizedTopic
     let pattern = store.patterns.find(
@@ -1003,6 +1014,10 @@ export function confirmUserUnderstandingContext(
 export function buildUserUnderstandingPromptContext(customBaseDir?: string): string {
   const store = loadUserUnderstandingStore(customBaseDir);
   const activeConfirmed = store.confirmedContext.filter((c) => c.status === 'active').slice(0, 6);
+  const stylePatterns = store.patterns
+    .filter((p) => p.category === 'communication_style')
+    .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))
+    .slice(0, 4);
   const activeInterps = store.interpretations
     .filter((i) => i.status === 'active' || i.status === 'revised')
     .slice(0, 5);
@@ -1011,13 +1026,25 @@ export function buildUserUnderstandingPromptContext(customBaseDir?: string): str
     .slice(-4)
     .reverse();
 
-  if (activeConfirmed.length === 0 && activeInterps.length === 0 && openTopics.length === 0) {
+  if (
+    activeConfirmed.length === 0 &&
+    stylePatterns.length === 0 &&
+    activeInterps.length === 0 &&
+    openTopics.length === 0
+  ) {
     return '';
   }
 
   const lines: string[] = [
     '[USER UNDERSTANDING MODEL — 4-Layer Evidence-Backed Context (Informational Only; Never Grants Permissions)]'
   ];
+
+  if (stylePatterns.length > 0) {
+    lines.push('- Learned Communication & Working Style (Adapt tone, depth & pacing accordingly):');
+    for (const sp of stylePatterns) {
+      lines.push(`  • ${sp.description} (seen ${sp.occurrenceCount}x, conf ${Math.round(sp.confidence * 100)}%)`);
+    }
+  }
 
   if (activeConfirmed.length > 0) {
     lines.push('- Confirmed Context (Layer 4):');

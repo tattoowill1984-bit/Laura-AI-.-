@@ -33,6 +33,83 @@ let lastProviderStatus: {
   message?: string;
   updatedAt: string;
 } | null = null;
+const modelCooldowns = new Map<
+  string,
+  { until: number; category: ProviderFailureCategory; reason: string }
+>();
+
+export function isModelInCooldown(model: string): boolean {
+  const clean = String(model || '').trim();
+  if (!clean) return false;
+  const entry = modelCooldowns.get(clean);
+  if (!entry) return false;
+  if (Date.now() >= entry.until) {
+    modelCooldowns.delete(clean);
+    return false;
+  }
+  return true;
+}
+
+export function getModelCooldownRemainingSec(model: string): number {
+  const clean = String(model || '').trim();
+  const entry = clean ? modelCooldowns.get(clean) : undefined;
+  if (!entry) return 0;
+  const rem = entry.until - Date.now();
+  if (rem <= 0) {
+    modelCooldowns.delete(clean);
+    return 0;
+  }
+  return Math.ceil(rem / 1000);
+}
+
+export function recordModelFailureCooldown(
+  model: string,
+  classifiedOrErr: ClassifiedProviderError | unknown,
+  overrideSec?: number
+): void {
+  const clean = String(model || '').trim();
+  if (!clean) return;
+  const classified: ClassifiedProviderError =
+    classifiedOrErr &&
+    typeof classifiedOrErr === 'object' &&
+    'category' in classifiedOrErr &&
+    'summary' in classifiedOrErr
+      ? (classifiedOrErr as ClassifiedProviderError)
+      : classifyProviderError(classifiedOrErr, 'Google Gemini', clean);
+
+  if (classified.category === 'auth_failure' || classified.category === 'unconfigured') {
+    return;
+  }
+
+  let ttlSec = overrideSec ?? 45;
+  if (!overrideSec) {
+    if (classified.category === 'model_unavailable') {
+      ttlSec = 300;
+    } else if (classified.category === 'quota_exhausted') {
+      ttlSec = classified.retryAfterSec ? Math.min(180, Math.max(30, classified.retryAfterSec)) : 60;
+    } else if (classified.category === 'temporary_outage' || classified.category === 'timeout') {
+      ttlSec = 45;
+    } else if (classified.category === 'disconnected') {
+      ttlSec = 30;
+    } else {
+      return;
+    }
+  }
+
+  modelCooldowns.set(clean, {
+    until: Date.now() + ttlSec * 1000,
+    category: classified.category,
+    reason: classified.summary
+  });
+}
+
+export function clearModelCooldown(model?: string): void {
+  if (model) {
+    modelCooldowns.delete(String(model).trim());
+  } else {
+    modelCooldowns.clear();
+  }
+}
 
 export function sanitizeProviderErrorMessage(err: any): string {
   let raw = typeof err === 'string' ? err : (err?.message || String(err || 'Unknown provider error'));
@@ -252,6 +329,7 @@ export function recordGeminiProviderStatus(ok: boolean, model: string, err?: any
   if (ok) {
     quotaCooldownUntil = 0;
     lastQuotaReason = '';
+    modelCooldowns.delete(String(model || '').trim());
     lastProviderStatus = {
       ok: true,
       model,
@@ -260,6 +338,7 @@ export function recordGeminiProviderStatus(ok: boolean, model: string, err?: any
     return;
   }
   const classified = classifyProviderError(err, 'Google Gemini', model);
+  recordModelFailureCooldown(model, classified);
   const codeMap: Record<ProviderFailureCategory, string> = {
     quota_exhausted: '429_QUOTA',
     auth_failure: classified.httpStatus ? String(classified.httpStatus) : 'AUTH_FAILURE',
@@ -282,6 +361,9 @@ export function recordGeminiProviderStatus(ok: boolean, model: string, err?: any
 }
 
 export function clearGeminiCooldownIfRecovered(model: string): void {
+  if (model) {
+    modelCooldowns.delete(String(model).trim());
+  }
   if (!isGeminiQuotaExhausted()) {
     lastQuotaReason = '';
     if (lastProviderStatus && !lastProviderStatus.ok && lastProviderStatus.category !== 'auth_failure') {
@@ -311,6 +393,7 @@ export function resetGeminiQuotaGuard(): void {
   quotaCooldownUntil = 0;
   lastQuotaReason = '';
   lastProviderStatus = null;
+  modelCooldowns.clear();
 }
 
 export function resolveGeminiApiKey(): string {

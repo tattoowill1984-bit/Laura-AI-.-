@@ -461,36 +461,18 @@ describe('Durable Runtime, Lease Recovery, Idempotency & Unified Policy', () => 
     const commsAfterSync = loadCommunicationsStore(customStateDir);
     assert.equal(commsAfterSync.messages.filter((m) => m.providerMessageId === 'gm_1').length, 1);
 
-    // C. Paired Android Companion (Google Messages) is preferred over Twilio by default
+    // C. Paired Android Companion (Google Messages) handles outbound SMS cleanly without Twilio
     const pairing = generatePairingSession({ name: 'Pixel Messages', phoneNumber: '+14155550177' }, customStateDir);
     const paired = completePairing({ pin: pairing.pin }, customStateDir);
     assert.equal(paired.success, true);
 
-    const savedSid = process.env.TWILIO_ACCOUNT_SID;
-    const savedTok = process.env.TWILIO_AUTH_TOKEN;
-    const savedFrom = process.env.TWILIO_FROM_NUMBER;
-    const savedPreferTwilio = process.env.LARUA_PREFER_TWILIO_SMS;
-    process.env.TWILIO_ACCOUNT_SID = 'AC00000000000000000000000000000000';
-    process.env.TWILIO_AUTH_TOKEN = 'test_auth_token';
-    process.env.TWILIO_FROM_NUMBER = '+14155550100';
-    delete process.env.LARUA_PREFER_TWILIO_SMS;
-    try {
-      const smsRes = await sendSmsMessage({
-        to: '+14155550188',
-        body: 'Via Google Messages companion',
-        customBaseDir: customStateDir
-      });
-      assert.equal(smsRes.success, true);
-      assert.equal(smsRes.executionPath, 'android_companion');
-    } finally {
-      if (savedSid === undefined) delete process.env.TWILIO_ACCOUNT_SID;
-      else process.env.TWILIO_ACCOUNT_SID = savedSid;
-      if (savedTok === undefined) delete process.env.TWILIO_AUTH_TOKEN;
-      else process.env.TWILIO_AUTH_TOKEN = savedTok;
-      if (savedFrom === undefined) delete process.env.TWILIO_FROM_NUMBER;
-      else process.env.TWILIO_FROM_NUMBER = savedFrom;
-      if (savedPreferTwilio !== undefined) process.env.LARUA_PREFER_TWILIO_SMS = savedPreferTwilio;
-    }
+    const smsRes = await sendSmsMessage({
+      to: '+14155550188',
+      body: 'Via Google Messages companion',
+      customBaseDir: customStateDir
+    });
+    assert.equal(smsRes.success, true);
+    assert.equal(smsRes.executionPath, 'android_companion');
 
     // D. Standing policy toolOverrides are enforced in chat dispatch tools
     updateStandingPermissionPolicy({ toolOverrides: { larua_get_health: 'deny' } }, customStateDir);

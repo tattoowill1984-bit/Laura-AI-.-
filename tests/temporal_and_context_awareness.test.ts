@@ -329,8 +329,9 @@ describe('Larua AI — Time & Situational Context Awareness Suite', () => {
     const nowMs = Date.parse('2026-12-05T18:00:00.000Z');
     const oldIso = '2026-10-01T12:00:00.000Z'; // > 60 days old
     const freshIso = '2026-12-05T17:50:00.000Z'; // 10 minutes old
+    const memDir = makeTempDir('larua-mem-recency-');
 
-    const store = loadUnifiedMemoryStore();
+    const store = loadUnifiedMemoryStore(memDir);
     store.items = [
       {
         id: 'mem_old_1',
@@ -363,9 +364,15 @@ describe('Larua AI — Time & Situational Context Awareness Suite', () => {
         accessCount: 1
       }
     ];
-    saveUnifiedMemoryStore(store);
+    saveUnifiedMemoryStore(store, memDir);
 
-    const hits = searchMemories({ query: 'recent vet clinic contact', status: 'active', nowMs });
+    const hits = searchMemories({
+      query: 'recent vet clinic contact',
+      status: 'active',
+      nowMs,
+      customBaseDir: memDir,
+      includeCentury: false
+    });
     assert.equal(hits.length, 2);
     assert.equal(hits[0].item.key, 'new_clinic_preference');
     assert.ok(hits[0].relevanceScore > hits[1].relevanceScore);
@@ -373,12 +380,14 @@ describe('Larua AI — Time & Situational Context Awareness Suite', () => {
     const recentOnly = searchMemories({
       query: 'vet clinic contact',
       sinceMs: nowMs - 24 * 3_600_000,
-      nowMs
+      nowMs,
+      customBaseDir: memDir,
+      includeCentury: false
     });
     assert.equal(recentOnly.length, 1);
     assert.equal(recentOnly[0].item.key, 'new_clinic_preference');
 
-    const memCtx = getMemoryPromptContext('vet clinic contact', 6, nowMs);
+    const memCtx = getMemoryPromptContext('vet clinic contact', 6, nowMs, memDir);
     assert.match(memCtx, /Updated 10m ago/);
     assert.match(memCtx, /AGING>30d/);
 

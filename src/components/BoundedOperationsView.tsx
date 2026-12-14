@@ -85,7 +85,7 @@ interface StoredOpsDrafts {
   emailReplyMessageId?: string;
   smsTo?: string;
   smsBody?: string;
-  smsProvider?: 'auto' | 'telegram' | 'android' | 'twilio';
+  smsProvider?: 'auto' | 'telegram' | 'android';
   newContactName?: string;
   newContactPhone?: string;
   newContactEmail?: string;
@@ -209,8 +209,10 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   // SMS, Android Companion & Contact state
   const [smsTo, setSmsTo] = useState(initialDrafts.smsTo || '');
   const [smsBody, setSmsBody] = useState(initialDrafts.smsBody || '');
-  const [smsProvider, setSmsProvider] = useState<'auto' | 'telegram' | 'android' | 'twilio'>(
-    initialDrafts.smsProvider || 'auto'
+  const [smsProvider, setSmsProvider] = useState<'auto' | 'telegram' | 'android'>(
+    initialDrafts.smsProvider === 'telegram' || initialDrafts.smsProvider === 'android'
+      ? initialDrafts.smsProvider
+      : 'auto'
   );
   const smsBodyInputRef = useRef<HTMLTextAreaElement>(null);
   const [isSendingSms, setIsSendingSms] = useState(false);
@@ -1092,7 +1094,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       setSmsBody('');
       const st = data.deliveryState || data.messageRecord?.deliveryState || data.status || 'queued';
       setSmsFeedback(
-        `SMS ${st} via ${data.executionPath || 'direct_twilio_api'} (verified: ${data.deliveryVerified ? 'yes' : 'no'}, ID: ${data.providerMessageId || 'pending'}).`
+        `SMS ${st} via ${data.executionPath || 'android_companion'} (verified: ${data.deliveryVerified ? 'yes' : 'no'}, ID: ${data.providerMessageId || 'pending'}).`
       );
       await Promise.all([loadCommsOverview(), loadReceipts()]);
     } catch (err: any) {
@@ -1531,6 +1533,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
   };
 
   const handlePatchStandingPolicy = async (patch: {
+    handsOffMode?: boolean;
     tiers?: Partial<StandingPermissionPolicy['tiers']>;
     quietHours?: StandingPermissionPolicy['quietHours'];
   }) => {
@@ -1545,7 +1548,10 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || data.message || 'Failed to update policy');
-      if (data.policy) setStandingPolicy(data.policy);
+      if (data.policy) {
+        setStandingPolicy(data.policy);
+        window.dispatchEvent(new CustomEvent('larua-policy-updated', { detail: data.policy }));
+      }
       setRuntimeFeedback('Standing permission policy saved.');
       await loadReceipts();
     } catch (err: any) {
@@ -2530,7 +2536,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Google Messages has no cloud OAuth API, so SMS routes through your paired Android phone running <code className="font-mono text-slate-300">scripts/android_companion_bridge.ts</code> (Termux + Termux:API). Twilio stays optional as-is.
+                  Google Messages has no cloud OAuth API, so SMS routes directly through your paired Android phone running <code className="font-mono text-slate-300">scripts/android_companion_bridge.ts</code> (Termux + Termux:API).
                 </p>
                 <form onSubmit={handleGenerateAndroidPin} className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                   <input
@@ -2907,19 +2913,17 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                   >
                     {commsStatus?.telegram?.inboundReady
                       ? 'Telegram Ready'
-                      : (commsStatus?.androidCompanion?.pairedDevicesCount || 0) > 0 && commsStatus?.sms?.configured
-                      ? 'Android + Twilio Ready'
                       : (commsStatus?.androidCompanion?.pairedDevicesCount || 0) > 0
                       ? 'Android Companion Ready'
                       : commsStatus?.sms?.configured
-                      ? `Twilio ${commsStatus.sms.fromNumberMasked || 'Ready'}`
+                      ? `SMS Ready (${commsStatus.sms.provider})`
                       : commsStatus?.gasRelay?.configured
                       ? 'GAS Relay Ready'
-                      : 'Gateway Unconfigured'}
+                      : 'Transport Unconfigured'}
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Routes through Telegram Bot, paired Android phone, Twilio, or GAS relay. Preview optional before sending.
+                  Routes through Telegram Bot or paired Android phone. Preview optional before sending.
                 </p>
                 <form onSubmit={handleSendSms} className="space-y-1.5">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
@@ -2932,13 +2936,12 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                     />
                     <select
                       value={smsProvider}
-                      onChange={(e) => setSmsProvider(e.target.value as 'auto' | 'telegram' | 'android' | 'twilio')}
+                      onChange={(e) => setSmsProvider(e.target.value as 'auto' | 'telegram' | 'android')}
                       className="bg-[#18181F] border border-white/10 rounded-lg px-2 py-1.5 text-xs text-slate-200"
                     >
                       <option value="auto">Auto Route</option>
                       <option value="telegram">Telegram Bot</option>
                       <option value="android">Android Phone</option>
-                      <option value="twilio">Twilio SMS</option>
                     </select>
                   </div>
                   <textarea
@@ -3219,7 +3222,7 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                 className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" />
-                <span>{isLoadingReview ? 'Reviewing...' : 'Approve & Request Review'}</span>
+                <span>{isLoadingReview ? 'Reviewing...' : 'Run Second-Opinion Review'}</span>
               </button>
             </div>
             {reviewError && <div className="text-red-400 text-[11px]">{reviewError}</div>}
@@ -3758,6 +3761,26 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
 
             {standingPolicy && (
               <div className="space-y-2.5">
+                <label className="flex items-start justify-between gap-3 p-3 rounded-lg bg-emerald-950/20 border border-emerald-500/30 cursor-pointer">
+                  <div>
+                    <div className="font-medium text-emerald-100">Hands-Off Autonomous Mode</div>
+                    <div className="text-[11px] text-emerald-200/80 mt-0.5">
+                      Execute your requests immediately without confirmation prompts (including emails, SMS/Telegram messages, file edits, commands, model switches, and tasks) whenever targets resolve cleanly and no safety guardrail fires.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    disabled={isSavingPolicy}
+                    checked={standingPolicy.handsOffMode !== false}
+                    onChange={(e) =>
+                      handlePatchStandingPolicy({
+                        handsOffMode: e.target.checked
+                      })
+                    }
+                    className="mt-1 accent-emerald-500 cursor-pointer"
+                  />
+                </label>
+
                 <label className="flex items-start justify-between gap-3 p-3 rounded-lg bg-[#18181F] border border-white/8 cursor-pointer">
                   <div>
                     <div className="font-medium text-slate-100">Tier 1 — Autonomous Internal Operations</div>
@@ -3800,9 +3823,12 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
 
                 <div className="p-3 rounded-lg bg-amber-950/20 border border-amber-500/25 space-y-1">
                   <div className="font-medium text-amber-200 flex items-center justify-between gap-2">
-                    <span>Tier 3 — Explicit Approval External Sends (Locked)</span>
-                    <span className="font-mono text-[10px] uppercase text-amber-300">Always Required</span>
+                    <span>Hard Safety Guardrails (Always Active)</span>
+                    <span className="font-mono text-[10px] uppercase text-amber-300">Immutable</span>
                   </div>
+                  <p className="text-[11px] text-amber-100/75">
+                    In Hands-Off Mode, your direct chat requests execute right away unless a secret leak, missing/ambiguous recipient, or immutable boundary is triggered. Unconfirmed background tasks still pause at external send boundaries.
+                  </p>
                   <ul className="text-[11px] text-amber-100/80 space-y-0.5 list-disc pl-4">
                     {standingPolicy.immutableGuardrails.map((g, i) => (
                       <li key={i}>{g}</li>

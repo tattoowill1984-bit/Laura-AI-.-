@@ -33,6 +33,7 @@ const SECRET_PATTERNS: Array<{ label: string; regex: RegExp; replacement: string
   { label: 'github_pat', regex: /gh[pousr]_[A-Za-z0-9]{24,}/g, replacement: '[REDACTED_GITHUB_TOKEN]' },
   { label: 'aws_access_key', regex: /\bAKIA[0-9A-Z]{16}\b/g, replacement: '[REDACTED_AWS_KEY]' },
   { label: 'larua_token', regex: /larua_(?:admin|oper|insp|sess)_[a-f0-9]{16,}/gi, replacement: '[REDACTED_LARUA_TOKEN]' },
+  { label: 'telegram_bot_token', regex: /\b\d{8,12}:AA[A-Za-z0-9_-]{30,}\b/g, replacement: '[REDACTED_TELEGRAM_TOKEN]' },
   { label: 'bearer_token', regex: /Bearer\s+[A-Za-z0-9._~+/-]{12,}/gi, replacement: 'Bearer [REDACTED_TOKEN]' },
   {
     label: 'private_key_pem',
@@ -68,8 +69,7 @@ export function scanTextForSecrets(text: string): SecretFinding[] {
     ['env_larua_bridge_key', process.env.LARUA_BRIDGE_API_KEY],
     ['env_local_llm_key', process.env.LOCAL_LLM_API_KEY],
     ['env_owner_passcode', process.env.LARUA_OWNER_PASSCODE],
-    ['env_heartbeat_secret', process.env.LARUA_HEARTBEAT_SECRET],
-    ['env_twilio_auth_token', process.env.TWILIO_AUTH_TOKEN]
+    ['env_heartbeat_secret', process.env.LARUA_HEARTBEAT_SECRET]
   ];
 
   for (const [label, val] of runtimeEnvSecrets) {
@@ -111,7 +111,6 @@ export function redactSecrets(text: string): { redactedText: string; redactionCo
     process.env.LOCAL_LLM_API_KEY,
     process.env.LARUA_OWNER_PASSCODE,
     process.env.LARUA_HEARTBEAT_SECRET,
-    process.env.TWILIO_AUTH_TOKEN,
     process.env.TELEGRAM_BOT_TOKEN,
     process.env.VAPID_PRIVATE_KEY
   ];
@@ -286,6 +285,19 @@ export function evaluateEgress(
       hostname,
       reason: `Host "${hostname}" allowed (egress mode: open).`,
       matchedRule: '*'
+    };
+  }
+
+  // Public web discovery permits non-blocked, non-private, non-loopback HTTP/HTTPS hosts
+  // without mutating persistent allowlists (unless locked/frozen/denylisted above).
+  if (purpose === 'web_discovery') {
+    return {
+      allowed: true,
+      mode,
+      purpose,
+      hostname,
+      reason: `Public host "${hostname}" permitted for read-only web discovery.`,
+      matchedRule: 'public_web_discovery'
     };
   }
 

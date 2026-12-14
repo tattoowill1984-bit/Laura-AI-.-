@@ -16,6 +16,7 @@ import {
   VALID_REASONING_ENGINES,
   getActiveReasoningEngineId,
   isCredentialLikeModelValue,
+  normalizeLegacyEngineId,
   parseValidHttpUrl,
   resolveSafeModelName,
   switchActiveReasoningEngine
@@ -43,7 +44,7 @@ import { gatedFetch } from './nightwatch/integration.js';
 
 const DEFAULT_FALLBACK_ORDER: ReasoningEngineId[] = [
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
   'local-openai-compatible',
   'deterministic-manifest-engine'
 ];
@@ -80,8 +81,8 @@ function defaultState(customBaseDir?: string): LlmConnectionState {
   const activeModelName =
     activeEngineId === 'gemini-4-hydrogen'
       ? 'gemini-4-hydrogen'
-      : activeEngineId === 'gemini-3.1-flash-lite'
-      ? 'gemini-3.1-flash-lite'
+      : activeEngineId === 'gemini-3.5-flash-lite'
+      ? 'gemini-3.5-flash-lite'
       : activeEngineId === 'local-openai-compatible'
       ? resolveSafeModelName(process.env.LOCAL_LLM_MODEL, 'llama3.2')
       : 'deterministic-manifest-v1';
@@ -92,7 +93,7 @@ function defaultState(customBaseDir?: string): LlmConnectionState {
     activeModelName,
     fallbackOrder: [...DEFAULT_FALLBACK_ORDER],
     autoFallbackEnabled: true,
-    requireApprovalBeforeSwitch: true,
+    requireApprovalBeforeSwitch: false,
     healthCheckIntervalSec: 45,
     discoveredCandidates: [],
     evaluations: {},
@@ -140,24 +141,31 @@ export function loadLlmConnectionState(customBaseDir?: string): LlmConnectionSta
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     const validFallback = Array.isArray(parsed.fallbackOrder)
-      ? parsed.fallbackOrder.filter((id: any) => VALID_REASONING_ENGINES.includes(id))
+      ? parsed.fallbackOrder
+          .map((id: any) => normalizeLegacyEngineId(id))
+          .filter((id: any): id is ReasoningEngineId => Boolean(id))
       : [];
     const fallbackOrder: ReasoningEngineId[] =
       validFallback.length > 0 ? Array.from(new Set(validFallback)) : [...DEFAULT_FALLBACK_ORDER];
     if (!fallbackOrder.includes('deterministic-manifest-engine')) {
       fallbackOrder.push('deterministic-manifest-engine');
     }
+    const normalizedEngine = normalizeLegacyEngineId(parsed.activeEngineId) || base.activeEngineId;
+    const rawModel = typeof parsed.activeModelName === 'string' ? parsed.activeModelName : base.activeModelName;
+    const normalizedModel = rawModel === 'gemini-3.1-flash-lite' ? 'gemini-3.5-flash-lite' : rawModel;
+    const rawCandidate = typeof parsed.activeCandidateId === 'string' ? parsed.activeCandidateId : base.activeCandidateId;
+    const normalizedCandidate = rawCandidate.replace(/gemini-3\.1-flash-lite/g, 'gemini-3.5-flash-lite');
     return scrubStateSecrets({
       ...base,
       ...parsed,
-      activeEngineId: VALID_REASONING_ENGINES.includes(parsed.activeEngineId)
-        ? parsed.activeEngineId
-        : base.activeEngineId,
+      activeEngineId: normalizedEngine,
+      activeModelName: normalizedModel,
+      activeCandidateId: normalizedCandidate,
       fallbackOrder,
       autoFallbackEnabled:
         typeof parsed.autoFallbackEnabled === 'boolean' ? parsed.autoFallbackEnabled : true,
       requireApprovalBeforeSwitch:
-        typeof parsed.requireApprovalBeforeSwitch === 'boolean' ? parsed.requireApprovalBeforeSwitch : true,
+        typeof parsed.requireApprovalBeforeSwitch === 'boolean' ? parsed.requireApprovalBeforeSwitch : false,
       discoveredCandidates: Array.isArray(parsed.discoveredCandidates) ? parsed.discoveredCandidates : [],
       evaluations: parsed.evaluations && typeof parsed.evaluations === 'object' ? parsed.evaluations : {},
       verifications: parsed.verifications && typeof parsed.verifications === 'object' ? parsed.verifications : {},
@@ -305,7 +313,7 @@ export async function discoverAvailableModels(options: {
         // Skip deprecated 1.5 / 2.0 / unverified embedding-only names for chat engines
         if (/gemini-1\.5|gemini-2\.0|embedding|tts|transcribe|image|live/i.test(rawName)) continue;
         const mappedEngineId: ReasoningEngineId =
-          rawName === 'gemini-3.1-flash-lite' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+          rawName === 'gemini-3.5-flash-lite' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
         geminiLiveListed = true;
         pushCandidate({
           candidateId: `gemini:${rawName}`,
@@ -331,7 +339,7 @@ export async function discoverAvailableModels(options: {
   }
 
   // Ensure standard active free-tier Gemini defaults are always represented in discovery catalog
-  for (const modelName of ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const) {
+  for (const modelName of ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const) {
     pushCandidate({
       candidateId: `gemini:${modelName}`,
       engineId: modelName,
@@ -440,13 +448,14 @@ function resolveCandidateFromState(
   );
   if (direct) return direct;
 
-  if (candidateIdOrEngineId === 'gemini-4-hydrogen' || candidateIdOrEngineId === 'gemini-3.1-flash-lite') {
+  const normalizedCandidate = normalizeLegacyEngineId(candidateIdOrEngineId);
+  if (normalizedCandidate === 'gemini-4-hydrogen' || normalizedCandidate === 'gemini-3.5-flash-lite') {
     const hasKey = Boolean(resolveGeminiApiKey().length > 5);
     return {
-      candidateId: `gemini:${candidateIdOrEngineId}`,
-      engineId: candidateIdOrEngineId,
+      candidateId: `gemini:${normalizedCandidate}`,
+      engineId: normalizedCandidate,
       providerName: 'Google Gemini',
-      modelName: candidateIdOrEngineId,
+      modelName: normalizedCandidate,
       discoverySource: 'server_env_catalog',
       discoveredAt: new Date().toISOString(),
       costTier: 'free_tier_cloud',
@@ -510,7 +519,7 @@ export function evaluateModelCandidate(
   let credentialsSatisfied = candidate.credentialsPresent;
   const compatible = VALID_REASONING_ENGINES.includes(candidate.engineId) && candidate.capabilities.text;
 
-  if (candidate.engineId === 'gemini-4-hydrogen' || candidate.engineId === 'gemini-3.1-flash-lite') {
+  if (candidate.engineId === 'gemini-4-hydrogen' || candidate.engineId === 'gemini-3.5-flash-lite') {
     const hasKey = Boolean(resolveGeminiApiKey().length > 5);
     credentialsSatisfied = hasKey;
     if (!hasKey) {
@@ -594,7 +603,7 @@ export async function verifyModelCandidate(
         : 'Local tool dispatch failed verification.';
       reasoningSample = `Identity manifest verified (${chain.entriesCount} changelog entries, head ${chain.headHash.slice(0, 10)})`;
       reasoningOk = connectionOk && Boolean(reasoningSample);
-    } else if (candidate.engineId === 'gemini-4-hydrogen' || candidate.engineId === 'gemini-3.1-flash-lite') {
+    } else if (candidate.engineId === 'gemini-4-hydrogen' || candidate.engineId === 'gemini-3.5-flash-lite') {
       const ai = createGeminiClient(options.geminiClient);
       if (!ai) {
         throw new Error('Server GEMINI_API_KEY is missing.');
@@ -1051,7 +1060,7 @@ export async function runConnectionHealthCheck(options: {
         chain.valid ? 'Offline manifest & 6-tier open memory ready' : 'Manifest chain verification issue',
         Date.now() - t0
       );
-    } else if (engineId === 'gemini-4-hydrogen' || engineId === 'gemini-3.1-flash-lite') {
+    } else if (engineId === 'gemini-4-hydrogen' || engineId === 'gemini-3.5-flash-lite') {
       const probeModel =
         engineId === state.activeEngineId &&
         state.activeModelName &&
@@ -1216,7 +1225,7 @@ export async function autoBootstrapConnectedLlm(options: {
   if (currentEngine === 'deterministic-manifest-engine' || currentHealth?.status !== 'connected') {
     const preferredOrder: ReasoningEngineId[] = [
       'gemini-4-hydrogen',
-      'gemini-3.1-flash-lite',
+      'gemini-3.5-flash-lite',
       'local-openai-compatible'
     ];
     for (const candidateEngine of preferredOrder) {

@@ -287,27 +287,31 @@ export async function gatedFetch(
     }
 
     if (fetchFn === globalThis.fetch && options.purpose !== 'local_llm') {
-      try {
-        const parsedHop = new URL(currentUrl);
-        const hopHost = parsedHop.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-        if (net.isIP(hopHost) === 0) {
-          const resolved = await dns.lookup(hopHost, { all: true });
-          for (const rec of resolved) {
-            const resolvedHost = rec.address.includes(':') ? `[${rec.address}]` : rec.address;
-            const resolvedUrl = `https://${resolvedHost}/`;
-            const resolvedCheck = evaluateEgress(resolvedUrl, {
-              purpose: options.purpose,
-              customBaseDir: options.customBaseDir,
-              extraAllowedHosts: [rec.address, resolvedHost]
-            });
-            if (!resolvedCheck.allowed) {
-              throw new Error(`[Nightwatch Egress] DNS rebinding blocked for ${hopHost} -> ${rec.address}`);
-            }
-          }
+      const parsedHop = new URL(currentUrl);
+      const hopHost = parsedHop.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (net.isIP(hopHost) === 0) {
+        let resolved: Array<{ address: string; family: number }>;
+        try {
+          resolved = await dns.lookup(hopHost, { all: true });
+        } catch (dnsErr: any) {
+          throw new Error(
+            `[Nightwatch Egress] DNS lookup failed for "${hopHost}": ${dnsErr?.message || 'resolution error'}`
+          );
         }
-      } catch (dnsErr: any) {
-        if (String(dnsErr?.message || '').includes('Nightwatch Egress')) {
-          throw dnsErr;
+        if (!Array.isArray(resolved) || resolved.length === 0) {
+          throw new Error(`[Nightwatch Egress] DNS lookup returned no addresses for "${hopHost}"`);
+        }
+        for (const rec of resolved) {
+          const resolvedHost = rec.address.includes(':') ? `[${rec.address}]` : rec.address;
+          const resolvedUrl = `https://${resolvedHost}/`;
+          const resolvedCheck = evaluateEgress(resolvedUrl, {
+            purpose: options.purpose,
+            customBaseDir: options.customBaseDir,
+            extraAllowedHosts: [rec.address, resolvedHost]
+          });
+          if (!resolvedCheck.allowed) {
+            throw new Error(`[Nightwatch Egress] DNS rebinding blocked for ${hopHost} -> ${rec.address}`);
+          }
         }
       }
     }

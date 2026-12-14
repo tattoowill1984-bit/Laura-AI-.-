@@ -5,7 +5,9 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import { isGeminiQuotaExhausted, isQuotaError, recordGeminiQuotaError } from './gemini_quota_guard';
 import { gatedFetch, gateOutboundUrlWithNightwatch } from './nightwatch/integration';
-import { addEgressAllowlistHost } from './nightwatch/hardening';
+import { reportNightwatchSignal } from './nightwatch/core';
+import { quarantineArtifact } from './nightwatch/defense';
+import { isolateUntrusted } from './nightwatch/isolation';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const AUDIT_LOG_PATH = path.join(STORAGE_PATH, 'web_audit.json');
@@ -274,15 +276,8 @@ export function validateUrlSafety(rawUrl: string): { safe: boolean; reason?: str
       }
     }
 
-    // If the public host passed all SSRF, loopback, and port checks, register in allowlist for user-directed web browsing
-    try {
-      addEgressAllowlistHost(parsed.hostname, 'user_directed_web');
-    } catch {
-      // Keep resilient
-    }
-
     const nwEgress = gateOutboundUrlWithNightwatch(rawUrl, {
-      purpose: 'web',
+      purpose: 'web_discovery',
       recordBlockedSignal: false
     });
     if (!nwEgress.allowed) {
@@ -353,19 +348,25 @@ export async function safeFetchWithRedirects(
     // Anti-DNS-rebinding check for live network fetches (skip for injected unit-test mock fetchFn)
     const cleanHostname = safety.parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (fetchFn === globalThis.fetch && net.isIP(cleanHostname) === 0) {
+      let resolved: Array<{ address: string; family: number }>;
       try {
-        const resolved = await dns.lookup(cleanHostname, { all: true });
-        for (const rec of resolved) {
-          const ip = rec.address.toLowerCase();
-          const check = validateUrlSafety(`http://${ip.includes(':') ? `[${ip}]` : ip}/`);
-          if (!check.safe) {
-            totalBlockedSSRFCount++;
-            throw new Error(`[Security Policy] DNS resolution for "${cleanHostname}" points to private/loopback IP (${ip})`);
-          }
-        }
+        resolved = await dns.lookup(cleanHostname, { all: true });
       } catch (dnsErr: any) {
-        if (String(dnsErr?.message || '').includes('Security Policy')) {
-          throw dnsErr;
+        totalBlockedSSRFCount++;
+        throw new Error(
+          `[Security Policy] DNS resolution failed for "${cleanHostname}": ${dnsErr?.message || 'lookup failed'}`
+        );
+      }
+      if (!Array.isArray(resolved) || resolved.length === 0) {
+        totalBlockedSSRFCount++;
+        throw new Error(`[Security Policy] DNS resolution returned no addresses for "${cleanHostname}"`);
+      }
+      for (const rec of resolved) {
+        const ip = rec.address.toLowerCase();
+        const check = validateUrlSafety(`http://${ip.includes(':') ? `[${ip}]` : ip}/`);
+        if (!check.safe) {
+          totalBlockedSSRFCount++;
+          throw new Error(`[Security Policy] DNS resolution for "${cleanHostname}" points to private/loopback IP (${ip})`);
         }
       }
     }
@@ -706,7 +707,7 @@ export async function autonomousSearch(
 
   // 3. Primary: Google Search Grounding via Gemini Client (cascading Primary -> Lite fallback)
   if (geminiClient && !isGeminiQuotaExhausted()) {
-    const searchModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+    const searchModels = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
     let lastQuotaErr: unknown = null;
 
     for (const model of searchModels) {
@@ -975,12 +976,45 @@ export async function autonomousBrowse(targetUrl: string): Promise<WebBrowseResu
     throw new Error(`Resource size (${Math.round(parseInt(contentLengthHeader, 10) / 1024)}KB) exceeds ethical limit (1.5MB).`);
   }
 
-  const contentType = response.headers.get('content-type') || 'text/html';
-  const rawBody = await response.text();
+  const contentType = (response.headers.get('content-type') || 'text/html').toLowerCase();
+  const rawBuffer = Buffer.from(await response.arrayBuffer());
 
-  if (rawBody.length > MAX_PAYLOAD_BYTES) {
+  if (rawBuffer.length > MAX_PAYLOAD_BYTES) {
     throw new Error('Payload size exceeded ethical browsing limit after transfer.');
   }
+
+  // Quarantine non-text/binary/executable payloads before parsing
+  const isAllowedTextMime =
+    contentType.includes('text/') ||
+    contentType.includes('html') ||
+    contentType.includes('json') ||
+    contentType.includes('xml') ||
+    contentType.includes('rss') ||
+    contentType.includes('atom') ||
+    contentType.includes('javascript');
+  const hasBinarySignatures =
+    rawBuffer.includes(0x00) ||
+    (rawBuffer.length >= 4 && rawBuffer.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) ||
+    (rawBuffer.length >= 2 && rawBuffer.subarray(0, 2).toString('ascii') === 'MZ');
+
+  if (!isAllowedTextMime || hasBinarySignatures) {
+    const qRec = quarantineArtifact({
+      targetPath: cleanUrl,
+      content: rawBuffer.subarray(0, 512).toString('utf8'),
+      reason: `Quarantined suspicious or non-text web payload (${contentType})`
+    });
+    logWebAudit({
+      operation: 'browse',
+      target: cleanUrl,
+      status: 'blocked_ssrf',
+      latencyMs: Date.now() - startTime,
+      privacyScrubbedCount: 0,
+      details: `Quarantined binary/unexpected payload (${contentType}) as ${qRec.quarantineId}`
+    });
+    throw new Error(`[Security Policy] Blocked and quarantined unsafe web payload (${contentType}, id: ${qRec.quarantineId}).`);
+  }
+
+  const rawBody = rawBuffer.toString('utf8');
 
   // 6. Parse Content & Strip Noise
   let extracted: ReturnType<typeof extractReadableContent>;
@@ -1002,10 +1036,27 @@ export async function autonomousBrowse(targetUrl: string): Promise<WebBrowseResu
     extracted = extractReadableContent(rawBody);
   }
 
-  // 7. Privacy Scrubbing on Extracted Text
-  const { scrubbedText: safeContent, redactions: r1 } = scrubSensitiveData(extracted.cleanText);
+  // 7. Privacy Scrubbing & Prompt-Injection Isolation on Extracted Text
+  const { scrubbedText: scrubbedContent, redactions: r1 } = scrubSensitiveData(extracted.cleanText);
   const { scrubbedText: safeTitle, redactions: r2 } = scrubSensitiveData(extracted.title);
   const totalRedactions = r1 + r2;
+  const isolated = isolateUntrusted(scrubbedContent, {
+    source: hostname,
+    channel: 'web',
+    referenceId: cleanUrl
+  });
+  let safeContent = scrubbedContent;
+  if (isolated.injectionSignalsDetected.length > 0) {
+    reportNightwatchSignal({
+      kind: 'prompt_injection_detected',
+      severity: 'medium',
+      source: 'autonomous_web_engine.autonomousBrowse',
+      summary: `Neutralized ${isolated.injectionSignalsDetected.length} prompt-injection pattern(s) from ${cleanUrl}`,
+      target: hostname,
+      metadata: { url: cleanUrl, signals: isolated.injectionSignalsDetected }
+    });
+    safeContent = isolated.wrappedText;
+  }
 
   // Calculate Reading Time (words / 200)
   const wordCount = safeContent.split(/\s+/).length;

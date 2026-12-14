@@ -40,6 +40,13 @@ export interface TelegramConfigStatus {
   lastError?: string;
 }
 
+export interface TelegramAttachment {
+  name: string;
+  mimeType: string;
+  data: string;
+  size?: number;
+}
+
 export interface TelegramInboundMessage {
   updateId: number;
   messageId: number;
@@ -49,6 +56,7 @@ export interface TelegramInboundMessage {
   username?: string;
   text: string;
   dateUnix: number;
+  attachments?: TelegramAttachment[];
 }
 
 function ensureDir(dir: string): void {
@@ -379,6 +387,204 @@ export async function sendTelegramBotMessage(options: {
   }
 }
 
+const TELEGRAM_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+function inferTelegramImageMime(filePath: string, explicitMime?: string): string | null {
+  const cleanExplicit = String(explicitMime || '').split(';')[0].trim().toLowerCase();
+  if (cleanExplicit === 'image/jpg') return 'image/jpeg';
+  if (
+    cleanExplicit === 'image/jpeg' ||
+    cleanExplicit === 'image/png' ||
+    cleanExplicit === 'image/webp' ||
+    cleanExplicit === 'image/gif'
+  ) {
+    return cleanExplicit;
+  }
+  const lowerPath = (filePath || '').toLowerCase();
+  if (lowerPath.endsWith('.jpg') || lowerPath.endsWith('.jpeg')) return 'image/jpeg';
+  if (lowerPath.endsWith('.png')) return 'image/png';
+  if (lowerPath.endsWith('.webp')) return 'image/webp';
+  if (lowerPath.endsWith('.gif')) return 'image/gif';
+  return null;
+}
+
+export async function downloadTelegramFile(
+  botToken: string,
+  fileId: string,
+  options: {
+    fetchImpl?: typeof fetch;
+    customBaseDir?: string;
+    preferredMimeType?: string;
+    preferredFileName?: string;
+  } = {}
+): Promise<{ ok: boolean; attachment?: TelegramAttachment; error?: string }> {
+  const cleanToken = (botToken || '').trim();
+  const cleanFileId = (fileId || '').trim();
+  if (!cleanToken || !cleanFileId) {
+    return { ok: false, error: 'Bot token and file_id are required.' };
+  }
+
+  try {
+    const metaUrl = `https://api.telegram.org/bot${encodeURIComponent(cleanToken)}/getFile?file_id=${encodeURIComponent(cleanFileId)}`;
+    const metaRes = await gatedFetch(
+      metaUrl,
+      { method: 'GET' },
+      {
+        purpose: 'comms',
+        customBaseDir: options.customBaseDir,
+        fetchFn: options.fetchImpl,
+        timeoutMs: 10000
+      }
+    );
+    const metaData: any = await metaRes.json().catch(() => null);
+    if (!metaRes.ok || !metaData?.ok || !metaData?.result?.file_path) {
+      return {
+        ok: false,
+        error: metaData?.description || `Telegram getFile returned HTTP ${metaRes.status}`
+      };
+    }
+
+    const rawFilePath = String(metaData.result.file_path || '').trim().replace(/^\/+/, '');
+    if (!rawFilePath || rawFilePath.includes('..') || rawFilePath.includes('\\') || /^[a-zA-Z]+:/i.test(rawFilePath)) {
+      return { ok: false, error: 'Rejected unsafe Telegram file_path.' };
+    }
+
+    const reportedSize = typeof metaData.result.file_size === 'number' ? metaData.result.file_size : 0;
+    if (reportedSize > TELEGRAM_MAX_IMAGE_BYTES) {
+      return { ok: false, error: `Telegram file exceeds ${TELEGRAM_MAX_IMAGE_BYTES} byte limit.` };
+    }
+
+    const mimeType = inferTelegramImageMime(rawFilePath, options.preferredMimeType);
+    if (!mimeType) {
+      return { ok: false, error: 'Unsupported Telegram attachment MIME type (expected JPEG, PNG, WEBP, or GIF).' };
+    }
+
+    const encodedSegments = rawFilePath
+      .split('/')
+      .filter(Boolean)
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    const fileUrl = `https://api.telegram.org/file/bot${encodeURIComponent(cleanToken)}/${encodedSegments}`;
+    const binRes = await gatedFetch(
+      fileUrl,
+      { method: 'GET' },
+      {
+        purpose: 'comms',
+        customBaseDir: options.customBaseDir,
+        fetchFn: options.fetchImpl,
+        timeoutMs: 15000
+      }
+    );
+    if (!binRes.ok) {
+      return { ok: false, error: `Telegram file download returned HTTP ${binRes.status}` };
+    }
+
+    const contentLengthHeader = binRes.headers?.get?.('content-length');
+    const declaredLen = contentLengthHeader ? parseInt(contentLengthHeader, 10) : 0;
+    if (!Number.isNaN(declaredLen) && declaredLen > TELEGRAM_MAX_IMAGE_BYTES) {
+      return { ok: false, error: `Telegram file download exceeds ${TELEGRAM_MAX_IMAGE_BYTES} byte limit.` };
+    }
+
+    const arrayBuf = await binRes.arrayBuffer();
+    if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > TELEGRAM_MAX_IMAGE_BYTES) {
+      return { ok: false, error: `Telegram image payload out of valid size bounds (${arrayBuf.byteLength} bytes).` };
+    }
+
+    const baseName =
+      (options.preferredFileName || '').trim() ||
+      path.posix.basename(rawFilePath) ||
+      `telegram_image_${Date.now()}.jpg`;
+
+    return {
+      ok: true,
+      attachment: {
+        name: baseName,
+        mimeType,
+        data: Buffer.from(arrayBuf).toString('base64'),
+        size: arrayBuf.byteLength
+      }
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to download Telegram file.' };
+  }
+}
+
+async function extractInboundTelegramContent(
+  botToken: string,
+  msg: any,
+  options: { fetchImpl?: typeof fetch; customBaseDir?: string }
+): Promise<{
+  text: string;
+  hasMedia: boolean;
+  attachments?: TelegramAttachment[];
+} | null> {
+  const rawText =
+    typeof msg?.text === 'string'
+      ? msg.text.trim()
+      : typeof msg?.caption === 'string'
+      ? msg.caption.trim()
+      : '';
+
+  let selectedFileId = '';
+  let preferredMimeType: string | undefined;
+  let preferredFileName: string | undefined;
+
+  if (Array.isArray(msg?.photo) && msg.photo.length > 0) {
+    const validPhotos = msg.photo.filter((p: any) => typeof p?.file_id === 'string' && p.file_id.trim());
+    if (validPhotos.length > 0) {
+      const largest = [...validPhotos].sort(
+        (a: any, b: any) => (Number(a?.file_size) || 0) - (Number(b?.file_size) || 0)
+      )[validPhotos.length - 1];
+      selectedFileId = String(largest.file_id).trim();
+    }
+  } else if (
+    msg?.document &&
+    typeof msg.document.file_id === 'string' &&
+    typeof msg.document.mime_type === 'string' &&
+    msg.document.mime_type.toLowerCase().startsWith('image/')
+  ) {
+    selectedFileId = String(msg.document.file_id).trim();
+    preferredMimeType = String(msg.document.mime_type).trim();
+    preferredFileName = typeof msg.document.file_name === 'string' ? msg.document.file_name.trim() : undefined;
+  }
+
+  if (!rawText && !selectedFileId) {
+    return null;
+  }
+
+  const attachments: TelegramAttachment[] = [];
+  let mediaError: string | undefined;
+  if (selectedFileId) {
+    const dl = await downloadTelegramFile(botToken, selectedFileId, {
+      fetchImpl: options.fetchImpl,
+      customBaseDir: options.customBaseDir,
+      preferredMimeType,
+      preferredFileName
+    });
+    if (dl.ok && dl.attachment) {
+      attachments.push(dl.attachment);
+    } else if (dl.error) {
+      mediaError = dl.error;
+    }
+  }
+
+  const text =
+    rawText ||
+    (attachments.length > 0
+      ? 'Please inspect this attached image.'
+      : mediaError
+      ? `I sent an image on Telegram, though downloading it failed (${mediaError}).`
+      : '');
+
+  if (!text) return null;
+
+  return {
+    text,
+    hasMedia: Boolean(selectedFileId),
+    ...(attachments.length > 0 ? { attachments } : {})
+  };
+}
+
 export async function pollTelegramUpdates(options: {
   fetchImpl?: typeof fetch;
   customBaseDir?: string;
@@ -488,11 +694,10 @@ export async function pollTelegramUpdates(options: {
       processedSet.add(updateId);
 
       const msg = upd?.message || upd?.edited_message;
-      const text = typeof msg?.text === 'string' ? msg.text.trim() : '';
       const chatId = msg?.chat?.id !== undefined ? String(msg.chat.id).trim() : '';
-      if (!text || !chatId) continue;
+      if (!chatId) continue;
 
-      // Enforce strict numeric chat-ID allowlist, auto-pairing owner on first message when allowlist is empty
+      // Enforce strict numeric chat-ID allowlist BEFORE downloading any media attachments
       if (getAllowedTelegramChatIds(options.customBaseDir).length === 0) {
         if (!tryAutoPairOwnerTelegramChatId(chatId, options.customBaseDir)) {
           ignoredUnauthorized++;
@@ -502,6 +707,12 @@ export async function pollTelegramUpdates(options: {
         ignoredUnauthorized++;
         continue;
       }
+
+      const content = await extractInboundTelegramContent(botToken, msg, {
+        fetchImpl: options.fetchImpl,
+        customBaseDir: options.customBaseDir
+      });
+      if (!content) continue;
 
       const first = typeof msg?.from?.first_name === 'string' ? msg.from.first_name.trim() : '';
       const last = typeof msg?.from?.last_name === 'string' ? msg.from.last_name.trim() : '';
@@ -517,8 +728,9 @@ export async function pollTelegramUpdates(options: {
         fromUserId: msg?.from?.id !== undefined ? String(msg.from.id) : undefined,
         senderName,
         username,
-        text,
-        dateUnix: typeof msg?.date === 'number' ? msg.date : Math.floor(Date.now() / 1000)
+        text: content.text,
+        dateUnix: typeof msg?.date === 'number' ? msg.date : Math.floor(Date.now() / 1000),
+        ...(content.attachments ? { attachments: content.attachments } : {})
       };
 
       received.push(inbound);
@@ -624,6 +836,7 @@ export function verifyTelegramWebhookRequestSecret(providedHeader?: string, cust
 export async function processTelegramWebhookUpdate(
   updatePayload: any,
   options: {
+    fetchImpl?: typeof fetch;
     customBaseDir?: string;
     onMessage?: (msg: TelegramInboundMessage) => void | Promise<void>;
   } = {}
@@ -635,16 +848,21 @@ export async function processTelegramWebhookUpdate(
   inbound?: TelegramInboundMessage;
   error?: string;
 }> {
-  if (!isTelegramConfigured(options.customBaseDir)) {
+  const botToken = getEffectiveTelegramBotToken(options.customBaseDir);
+  if (!botToken) {
     return { ok: false, accepted: false, error: 'TELEGRAM_BOT_TOKEN is not configured.' };
   }
 
   const updateId = typeof updatePayload?.update_id === 'number' ? updatePayload.update_id : 0;
   const msg = updatePayload?.message || updatePayload?.edited_message;
-  const text = typeof msg?.text === 'string' ? msg.text.trim() : '';
   const chatId = msg?.chat?.id !== undefined ? String(msg.chat.id).trim() : '';
+  const hasPotentialContent =
+    (typeof msg?.text === 'string' && msg.text.trim().length > 0) ||
+    (typeof msg?.caption === 'string' && msg.caption.trim().length > 0) ||
+    (Array.isArray(msg?.photo) && msg.photo.length > 0) ||
+    (msg?.document && typeof msg.document.mime_type === 'string' && msg.document.mime_type.toLowerCase().startsWith('image/'));
 
-  if (!updateId || !text || !chatId) {
+  if (!updateId || !hasPotentialContent || !chatId) {
     return { ok: true, accepted: false };
   }
 
@@ -661,7 +879,7 @@ export async function processTelegramWebhookUpdate(
   state.processedUpdateIds = Array.from(processedSet).slice(-200);
   state.lastPollAt = new Date().toISOString();
 
-  // Enforce strict numeric chat-ID allowlist, auto-pairing owner on first message when allowlist is empty
+  // Enforce strict numeric chat-ID allowlist BEFORE downloading any media attachments
   if (getAllowedTelegramChatIds(options.customBaseDir).length === 0) {
     if (!tryAutoPairOwnerTelegramChatId(chatId, options.customBaseDir)) {
       saveTelegramState(state, options.customBaseDir);
@@ -673,6 +891,14 @@ export async function processTelegramWebhookUpdate(
   }
 
   saveTelegramState(state, options.customBaseDir);
+
+  const content = await extractInboundTelegramContent(botToken, msg, {
+    fetchImpl: options.fetchImpl,
+    customBaseDir: options.customBaseDir
+  });
+  if (!content) {
+    return { ok: true, accepted: false };
+  }
 
   const first = typeof msg?.from?.first_name === 'string' ? msg.from.first_name.trim() : '';
   const last = typeof msg?.from?.last_name === 'string' ? msg.from.last_name.trim() : '';
@@ -688,8 +914,9 @@ export async function processTelegramWebhookUpdate(
     fromUserId: msg?.from?.id !== undefined ? String(msg.from.id) : undefined,
     senderName,
     username,
-    text,
-    dateUnix: typeof msg?.date === 'number' ? msg.date : Math.floor(Date.now() / 1000)
+    text: content.text,
+    dateUnix: typeof msg?.date === 'number' ? msg.date : Math.floor(Date.now() / 1000),
+    ...(content.attachments ? { attachments: content.attachments } : {})
   };
 
   if (options.onMessage) {

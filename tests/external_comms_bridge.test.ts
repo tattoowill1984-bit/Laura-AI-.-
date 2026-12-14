@@ -175,56 +175,44 @@ describe('LARUA External Communication Execution Bridge (Mocked Providers + Loop
     );
   });
 
-  it('2. Authorized SMS sending (mocked Twilio) distinguishes queued from delivered until status refresh confirms delivered', async () => {
+  it('2. Authorized SMS sending via Android Companion distinguishes queued from delivered until ack + status refresh confirm delivered', async () => {
     delete process.env.LARUA_GAS_RELAY_URL;
     delete process.env.LARUA_GAS_RELAY_SECRET;
-    process.env.TWILIO_ACCOUNT_SID = 'AC_MOCK_SID';
-    process.env.TWILIO_AUTH_TOKEN = 'mock_twilio_token';
-    process.env.TWILIO_FROM_NUMBER = '+14155550100';
 
-    let twilioSendCalls = 0;
-    let twilioPollCalls = 0;
-    const mockFetch: FetchLike = async (input, init) => {
-      const url = String(input);
-      if (url.endsWith('/Messages.json') && init?.method === 'POST') {
-        twilioSendCalls++;
-        return new Response(JSON.stringify({ sid: 'SM_MOCK_001', status: 'queued' }), {
-          status: 201,
-          headers: { 'content-type': 'application/json' }
-        });
-      }
-      if (url.endsWith('/Messages/SM_MOCK_001.json') && (!init?.method || init.method === 'GET')) {
-        twilioPollCalls++;
-        return new Response(JSON.stringify({ sid: 'SM_MOCK_001', status: 'delivered' }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' }
-        });
-      }
-      throw new Error(`Unexpected Twilio URL: ${url}`);
-    };
+    const { generatePairingSession, completePairing, pullPendingOutboxMessages, ackOutboxMessage } = await import(
+      '../android_companion_bridge.js'
+    );
+    const pairing = generatePairingSession({ name: 'Bridge Phone', phoneNumber: '+14155550100' }, tmpBaseDir);
+    const paired = completePairing({ pin: pairing.pin }, tmpBaseDir);
+    assert.equal(paired.success, true);
 
     const sendRes = await sendSmsMessage({
       to: '+14155550199',
       body: 'Leaving now for the airport.',
       authorizedByUser: true,
-      fetchImpl: mockFetch,
       customBaseDir: tmpBaseDir
     });
 
-    assert.equal(twilioSendCalls, 1);
     assert.equal(sendRes.success, true);
     assert.equal(sendRes.deliveryState, 'queued');
     assert.equal(sendRes.deliveryVerified, false);
-    assert.equal(sendRes.executionPath, 'direct_twilio_api');
-    assert.equal(sendRes.providerMessageId, 'SM_MOCK_001');
+    assert.equal(sendRes.executionPath, 'android_companion');
+    assert.ok(sendRes.providerMessageId);
 
-    const refreshRes = await refreshSmsDeliveryStatus(
-      sendRes.messageRecord!.id,
-      mockFetch,
+    const outbox = pullPendingOutboxMessages(paired.deviceToken!, 10, tmpBaseDir);
+    assert.equal(outbox.messages.length, 1);
+    ackOutboxMessage(
+      paired.deviceToken!,
+      { outboxId: outbox.messages[0].id, status: 'delivered', carrierMessageId: 'carrier_001' },
       tmpBaseDir
     );
 
-    assert.equal(twilioPollCalls, 1);
+    const refreshRes = await refreshSmsDeliveryStatus(
+      sendRes.messageRecord!.id,
+      fetch,
+      tmpBaseDir
+    );
+
     assert.equal(refreshRes.success, true);
     assert.equal(refreshRes.record?.status, 'delivered');
     assert.equal(refreshRes.record?.deliveryState, 'delivered');
@@ -277,34 +265,41 @@ describe('LARUA External Communication Execution Bridge (Mocked Providers + Loop
   it('4. Missing credentials return honest recoverable errors when neither direct auth nor GAS relay is configured', async () => {
     delete process.env.LARUA_GAS_RELAY_URL;
     delete process.env.LARUA_GAS_RELAY_SECRET;
-    delete process.env.TWILIO_ACCOUNT_SID;
-    delete process.env.TWILIO_AUTH_TOKEN;
-    delete process.env.TWILIO_FROM_NUMBER;
+    const prevTg = process.env.TELEGRAM_BOT_TOKEN;
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'larua-ext-missing-'));
 
-    const noGmail = await draftOrSendEmail({
-      mode: 'send',
-      accessToken: '',
-      to: 'ok@example.com',
-      subject: 'No Token',
-      body: 'Should request auth',
-      authorizedByUser: true,
-      customBaseDir: tmpBaseDir
-    });
-    assert.equal(noGmail.success, false);
-    assert.equal(noGmail.errorCode, 'GMAIL_AUTH_REQUIRED');
-    assert.equal(noGmail.recoverable, true);
-    assert.equal(noGmail.deliveryState, 'failed');
+    try {
+      const noGmail = await draftOrSendEmail({
+        mode: 'send',
+        accessToken: '',
+        to: 'ok@example.com',
+        subject: 'No Token',
+        body: 'Should request auth',
+        authorizedByUser: true,
+        customBaseDir: isolatedDir
+      });
+      assert.equal(noGmail.success, false);
+      assert.equal(noGmail.errorCode, 'GMAIL_AUTH_REQUIRED');
+      assert.equal(noGmail.recoverable, true);
+      assert.equal(noGmail.deliveryState, 'failed');
 
-    const noTwilio = await sendSmsMessage({
-      to: '+14155550199',
-      body: 'No Twilio',
-      authorizedByUser: true,
-      customBaseDir: tmpBaseDir
-    });
-    assert.equal(noTwilio.success, false);
-    assert.equal(noTwilio.errorCode, 'UNCONFIGURED_SMS_PROVIDER');
-    assert.equal(noTwilio.recoverable, true);
-    assert.equal(noTwilio.deliveryState, 'failed');
+      const noSmsTransport = await sendSmsMessage({
+        to: '+14155550199',
+        body: 'No transport',
+        authorizedByUser: true,
+        customBaseDir: isolatedDir
+      });
+      assert.equal(noSmsTransport.success, false);
+      assert.equal(noSmsTransport.errorCode, 'UNCONFIGURED_SMS_PROVIDER');
+      assert.equal(noSmsTransport.recoverable, true);
+      assert.equal(noSmsTransport.deliveryState, 'failed');
+    } finally {
+      if (prevTg !== undefined) process.env.TELEGRAM_BOT_TOKEN = prevTg;
+      try {
+        fs.rmSync(isolatedDir, { recursive: true, force: true });
+      } catch {}
+    }
   });
 
   it('5. Expired Gmail authorization returns GMAIL_AUTH_EXPIRED alone, and falls back to authenticated GAS relay when configured', async () => {
@@ -409,94 +404,100 @@ describe('LARUA External Communication Execution Bridge (Mocked Providers + Loop
   it('6. Provider HTTP 400 rejections surface non-recoverable failures cleanly', async () => {
     delete process.env.LARUA_GAS_RELAY_URL;
     delete process.env.LARUA_GAS_RELAY_SECRET;
-    process.env.TWILIO_ACCOUNT_SID = 'AC_MOCK_SID';
-    process.env.TWILIO_AUTH_TOKEN = 'mock_twilio_token';
-    process.env.TWILIO_FROM_NUMBER = '+14155550100';
+    process.env.TELEGRAM_BOT_TOKEN = '123456:MOCK_BOT_TOKEN';
+    process.env.TELEGRAM_DEFAULT_CHAT_ID = '99999999';
 
-    const rejectGmail = await draftOrSendEmail({
-      mode: 'send',
-      accessToken: 'ya29.valid',
-      to: 'reject@example.com',
-      subject: 'Reject',
-      body: 'Bad RFC header',
-      authorizedByUser: true,
-      fetchImpl: async () =>
-        new Response(JSON.stringify({ error: { code: 400, message: 'Invalid To header' } }), {
-          status: 400,
-          headers: { 'content-type': 'application/json' }
-        }),
-      customBaseDir: tmpBaseDir
-    });
-    assert.equal(rejectGmail.success, false);
-    assert.equal(rejectGmail.recoverable, false);
-    assert.equal(rejectGmail.deliveryState, 'failed');
+    try {
+      const rejectGmail = await draftOrSendEmail({
+        mode: 'send',
+        accessToken: 'ya29.valid',
+        to: 'reject@example.com',
+        subject: 'Reject',
+        body: 'Bad RFC header',
+        authorizedByUser: true,
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ error: { code: 400, message: 'Invalid To header' } }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' }
+          }),
+        customBaseDir: tmpBaseDir
+      });
+      assert.equal(rejectGmail.success, false);
+      assert.equal(rejectGmail.recoverable, false);
+      assert.equal(rejectGmail.deliveryState, 'failed');
 
-    const rejectTwilio = await sendSmsMessage({
-      to: '+14155550199',
-      body: 'Twilio reject',
-      authorizedByUser: true,
-      fetchImpl: async () =>
-        new Response(JSON.stringify({ code: 21211, message: "The 'To' number is not a valid phone number." }), {
-          status: 400,
-          headers: { 'content-type': 'application/json' }
-        }),
-      customBaseDir: tmpBaseDir
-    });
-    assert.equal(rejectTwilio.success, false);
-    assert.equal(rejectTwilio.recoverable, false);
-    assert.equal(rejectTwilio.deliveryState, 'failed');
+      const rejectTelegram = await sendSmsMessage({
+        to: 'tg:99999999',
+        body: 'Telegram bad request',
+        preferredProvider: 'telegram',
+        authorizedByUser: true,
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: chat not found' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' }
+          }),
+        customBaseDir: tmpBaseDir
+      });
+      assert.equal(rejectTelegram.success, false);
+      assert.equal(rejectTelegram.recoverable, false);
+      assert.equal(rejectTelegram.deliveryState, 'failed');
+    } finally {
+      delete process.env.TELEGRAM_BOT_TOKEN;
+      delete process.env.TELEGRAM_DEFAULT_CHAT_ID;
+    }
   });
 
   it('7. Network failure sets deliveryState=delivery_status_unknown, recoverable=true, and exhausts retries honestly', async () => {
-    delete process.env.LARUA_GAS_RELAY_URL;
-    delete process.env.LARUA_GAS_RELAY_SECRET;
-    process.env.TWILIO_ACCOUNT_SID = 'AC_MOCK_SID';
-    process.env.TWILIO_AUTH_TOKEN = 'mock_twilio_token';
-    process.env.TWILIO_FROM_NUMBER = '+14155550100';
+    process.env.LARUA_GAS_RELAY_URL = 'https://script.google.com/macros/s/test-relay-id/exec';
+    process.env.LARUA_GAS_RELAY_SECRET = 'mock_gas_secret';
 
-    let calls = 0;
-    const netFailFetch: FetchLike = async () => {
-      calls++;
-      throw new Error('ECONNRESET socket hang up');
-    };
+    try {
+      let calls = 0;
+      const netFailFetch: FetchLike = async () => {
+        calls++;
+        throw new Error('ECONNRESET socket hang up');
+      };
 
-    const res = await sendSmsMessage({
-      to: '+14155550199',
-      body: 'Network drop test',
-      authorizedByUser: true,
-      maxRetries: 2,
-      retryDelayMs: 5,
-      fetchImpl: netFailFetch,
-      customBaseDir: tmpBaseDir
-    });
+      const res = await sendSmsMessage({
+        to: '+14155550199',
+        body: 'Network drop test',
+        forceGasRelay: true,
+        authorizedByUser: true,
+        maxRetries: 2,
+        retryDelayMs: 5,
+        fetchImpl: netFailFetch,
+        customBaseDir: tmpBaseDir
+      });
 
-    assert.equal(calls, 3);
-    assert.equal(res.success, false);
-    assert.equal(res.deliveryState, 'delivery_status_unknown');
-    assert.equal(res.deliveryVerified, false);
-    assert.equal(res.recoverable, true);
-    assert.equal(res.attempts, 3);
-    assert.ok(res.receipt?.id);
+      assert.equal(calls, 3);
+      assert.equal(res.success, false);
+      assert.equal(res.deliveryState, 'delivery_status_unknown');
+      assert.equal(res.deliveryVerified, false);
+      assert.equal(res.recoverable, true);
+      assert.equal(res.attempts, 3);
+      assert.ok(res.receipt?.id);
+    } finally {
+      delete process.env.LARUA_GAS_RELAY_URL;
+      delete process.env.LARUA_GAS_RELAY_SECRET;
+    }
   });
 
   it('8. Duplicate requests with identical idempotencyKey send only once and deduplicate retries', async () => {
     delete process.env.LARUA_GAS_RELAY_URL;
     delete process.env.LARUA_GAS_RELAY_SECRET;
-    process.env.TWILIO_ACCOUNT_SID = 'AC_MOCK_SID';
-    process.env.TWILIO_AUTH_TOKEN = 'mock_twilio_token';
-    process.env.TWILIO_FROM_NUMBER = '+14155550100';
+
+    const { generatePairingSession, completePairing, pullPendingOutboxMessages } = await import(
+      '../android_companion_bridge.js'
+    );
+    const pairing = generatePairingSession({ name: 'Idem Phone', phoneNumber: '+14155550101' }, tmpBaseDir);
+    const paired = completePairing({ pin: pairing.pin }, tmpBaseDir);
 
     let emailCalls = 0;
-    let smsCalls = 0;
     const mockFetch: FetchLike = async (input) => {
       const url = String(input);
       if (url.includes('gmail.googleapis.com')) {
         emailCalls++;
         return new Response(JSON.stringify({ id: 'gmail_idem_1', threadId: 'thr_idem_1' }), { status: 200 });
-      }
-      if (url.includes('api.twilio.com')) {
-        smsCalls++;
-        return new Response(JSON.stringify({ sid: 'SM_IDEM_1', status: 'queued' }), { status: 201 });
       }
       throw new Error(`Unexpected URL: ${url}`);
     };
@@ -534,7 +535,6 @@ describe('LARUA External Communication Execution Bridge (Mocked Providers + Loop
       body: 'SMS once',
       idempotencyKey: 'idem-sms-key-1',
       authorizedByUser: true,
-      fetchImpl: mockFetch,
       customBaseDir: tmpBaseDir
     });
     const s2 = await sendSmsMessage({
@@ -542,14 +542,14 @@ describe('LARUA External Communication Execution Bridge (Mocked Providers + Loop
       body: 'SMS once',
       idempotencyKey: 'idem-sms-key-1',
       authorizedByUser: true,
-      fetchImpl: mockFetch,
       customBaseDir: tmpBaseDir
     });
-    assert.equal(smsCalls, 1);
+    const pulled = pullPendingOutboxMessages(paired.deviceToken!, 10, tmpBaseDir);
+    assert.equal(pulled.messages.filter((m) => m.body === 'SMS once').length, 1);
     assert.equal(s1.success, true);
     assert.equal(s2.success, true);
     assert.equal(s2.deduplicated, true);
-    assert.equal(s2.providerMessageId, 'SM_IDEM_1');
+    assert.equal(s2.providerMessageId, s1.providerMessageId);
   });
 
   it('9. Transient HTTP 503/429 retries recover automatically and record only the final outcome', async () => {
@@ -587,9 +587,6 @@ describe('LARUA External Communication Execution Bridge (Mocked Providers + Loop
   });
 
   it('10. Multi-step BoundedTask pauses cleanly on recoverable external failure and completes full workflow on resume', async () => {
-    delete process.env.TWILIO_ACCOUNT_SID;
-    delete process.env.TWILIO_AUTH_TOKEN;
-    delete process.env.TWILIO_FROM_NUMBER;
     delete process.env.LARUA_GAS_RELAY_URL;
     delete process.env.LARUA_GAS_RELAY_SECRET;
 

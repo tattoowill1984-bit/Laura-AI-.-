@@ -2,12 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type {
+  AuthorizationScope,
   JudgmentActionType,
   PolicyEvaluationResult,
   PolicyTier,
   StandingPermissionPolicy
 } from './src/types.js';
-import { detectSensitiveDisclosure, evaluateAssistantActionJudgment } from './assistant_judgment.js';
+import {
+  detectFinancialOrLegalCommitment,
+  detectSensitiveDisclosure,
+  evaluateAssistantActionJudgment
+} from './assistant_judgment.js';
 import { recordActionReceipt } from './action_receipts.js';
 import {
   gateToolPolicyWithNightwatch,
@@ -32,6 +37,9 @@ const AUTONOMOUS_INTERNAL_TOOLS = new Set([
   'larua_record_memory',
   'larua_synthesize_task',
   'larua_verify_memory',
+  'larua_delete_memory',
+  'larua_create_bounded_task',
+  'larua_run_bounded_task',
   'larua_web_search',
   'web_search',
   'larua_web_browse',
@@ -57,6 +65,144 @@ const OWNER_AUTHORIZED_WORKSPACE_TOOLS = new Set([
   'larua_restore_file',
   'larua_run_command'
 ]);
+
+export function isDestructiveWorkspaceMutation(toolName: string, toolArgs?: Record<string, any>): boolean {
+  if (toolName === 'larua_delete_file') return true;
+  if (toolName === 'larua_write_file' && typeof toolArgs?.content === 'string' && toolArgs.content.length === 0) {
+    return true;
+  }
+  if (toolName === 'larua_run_command') {
+    const cmd = String(toolArgs?.command || '').trim().toLowerCase();
+    return /\b(rm\s+-rf|del\s+\/|format\s+|drop\s+table)\b/i.test(cmd);
+  }
+  return false;
+}
+
+const PROTECTED_CREDENTIAL_OR_POLICY_FILES = new Set([
+  '.env',
+  'owner_auth.json',
+  'owner_sessions.json',
+  'bridge_tokens.json',
+  'standing_policy.json',
+  'telegram_config.json',
+  'telegram_state.json',
+  'vapid_keys.json',
+  '.manifest_key',
+  '.nw_hmac_key'
+]);
+
+const CRITICAL_OR_SECURITY_WORKSPACE_FILES = new Set([
+  'server.ts',
+  'package.json',
+  'tsconfig.json',
+  'vite.config.ts',
+  'metadata.json',
+  'permission_policy_evaluator.ts',
+  'workspace_inspection_policy.ts',
+  'assistant_judgment.ts'
+]);
+
+function checkSecuritySensitiveMutation(
+  toolName: string,
+  toolArgs?: Record<string, any>
+): { kind: 'none' } | { kind: 'deny'; reason: string } | { kind: 'require_approval'; reason: string; blockingQuestion: string } {
+  const fileMutationTools = new Set(['larua_write_file', 'larua_delete_file', 'larua_move_file', 'larua_restore_file']);
+  if (fileMutationTools.has(toolName)) {
+    const candidateTargets = [
+      toolArgs?.path,
+      toolArgs?.target,
+      toolArgs?.source,
+      toolArgs?.destination
+    ]
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map((v) => v.replace(/\\/g, '/').trim());
+
+    for (const rawTarget of candidateTargets) {
+      const lower = rawTarget.toLowerCase();
+      const base = path.basename(lower);
+      const isTemplateEnv =
+        base === '.env.example' ||
+        base === '.env.sample' ||
+        base === '.env.template' ||
+        lower.endsWith('.env.example') ||
+        lower.endsWith('.env.sample') ||
+        lower.endsWith('.env.template');
+
+      const isActiveEnv = !isTemplateEnv && (base === '.env' || base.startsWith('.env.'));
+      const isKeyExt = ['.pem', '.key', '.p12', '.pfx'].some((ext) => base.endsWith(ext));
+
+      if (isActiveEnv || isKeyExt || PROTECTED_CREDENTIAL_OR_POLICY_FILES.has(base)) {
+        return {
+          kind: 'deny',
+          reason: `Immutable guardrail blocked ${toolName} on "${rawTarget}": modifying sensitive credentials or security policy state is prohibited.`
+        };
+      }
+
+      if (
+        CRITICAL_OR_SECURITY_WORKSPACE_FILES.has(base) ||
+        lower.startsWith('nightwatch/') ||
+        lower.includes('/nightwatch/')
+      ) {
+        return {
+          kind: 'require_approval',
+          reason: `Explicit approval (explicitApproval: true) is required to modify critical/security file "${base}".`,
+          blockingQuestion: `Approve modifying critical security/system file "${rawTarget}"?`
+        };
+      }
+    }
+
+    if (toolName === 'larua_write_file' && typeof toolArgs?.content === 'string' && toolArgs.content.length === 0) {
+      return {
+        kind: 'require_approval',
+        reason: `Explicit approval (explicitApproval: true) is required for destructive empty-content truncation on "${String(toolArgs?.path || 'file')}".`,
+        blockingQuestion: `Approve truncating "${String(toolArgs?.path || 'file')}" to empty content?`
+      };
+    }
+  }
+
+  if (toolName === 'larua_run_command' && isDestructiveWorkspaceMutation(toolName, toolArgs)) {
+    return {
+      kind: 'require_approval',
+      reason: `DISALLOWED_COMMAND: Explicit approval required before executing destructive command "${String(toolArgs?.command || '')}".`,
+      blockingQuestion: `Approve destructive command "${String(toolArgs?.command || '')}"?`
+    };
+  }
+
+  return { kind: 'none' };
+}
+
+function doesOutboundMatchAuthorizedScope(
+  toolName: string,
+  toolArgs?: Record<string, any>,
+  scope?: AuthorizationScope
+): boolean {
+  if (!scope || !scope.allowRoutineOutbound) return false;
+  if (Array.isArray(scope.allowedTools) && scope.allowedTools.length > 0 && !scope.allowedTools.includes(toolName)) {
+    return false;
+  }
+  const toolChannel: 'email' | 'sms' | 'telegram' =
+    toolName === 'larua_email_manage'
+      ? 'email'
+      : toolName === 'larua_telegram_manage' || toolName === 'larua_telegram_send' || toolArgs?.provider === 'telegram'
+      ? 'telegram'
+      : 'sms';
+
+  if (scope.channel) {
+    if (scope.channel === 'telegram' && toolChannel !== 'telegram') return false;
+    if (scope.channel === 'email' && toolChannel !== 'email') return false;
+    if (scope.channel === 'sms' && toolChannel !== 'sms' && toolChannel !== 'telegram') return false;
+  }
+
+  if (scope.recipient && scope.recipient.trim()) {
+    const allowedRecipient = scope.recipient.trim().toLowerCase();
+    const target = String(toolArgs?.to || '').trim().toLowerCase();
+    if (!target || target !== allowedRecipient) {
+      return false;
+    }
+  }
+
+  return true;
+}
 
 const EXTERNAL_COMM_TOOLS = new Set([
   'larua_email_manage',
@@ -88,6 +234,7 @@ export function createDefaultStandingPolicy(): StandingPermissionPolicy {
     version: 1,
     updatedAt: new Date().toISOString(),
     updatedBy: 'system_default',
+    handsOffMode: true,
     tiers: {
       autonomousInternal: true,
       ownerAuthorizedWorkspace: true,
@@ -116,6 +263,7 @@ export function loadStandingPermissionPolicy(customBaseDir?: string): StandingPe
       version: 1,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : fallback.updatedAt,
       updatedBy: typeof parsed.updatedBy === 'string' ? parsed.updatedBy : 'owner',
+      handsOffMode: typeof parsed.handsOffMode === 'boolean' ? parsed.handsOffMode : true,
       tiers: {
         autonomousInternal:
           typeof parsed?.tiers?.autonomousInternal === 'boolean'
@@ -153,6 +301,7 @@ export function loadStandingPermissionPolicy(customBaseDir?: string): StandingPe
 
 export function updateStandingPermissionPolicy(
   patch: {
+    handsOffMode?: boolean;
     tiers?: Partial<StandingPermissionPolicy['tiers']>;
     quietHours?: StandingPermissionPolicy['quietHours'];
     toolOverrides?: Record<string, 'allow' | 'require_approval' | 'deny' | null>;
@@ -178,6 +327,10 @@ export function updateStandingPermissionPolicy(
     version: 1,
     updatedAt: new Date().toISOString(),
     updatedBy: patch.updatedBy || 'owner',
+    handsOffMode:
+      typeof patch.handsOffMode === 'boolean'
+        ? patch.handsOffMode
+        : current.handsOffMode !== false,
     tiers: {
       autonomousInternal:
         typeof patch.tiers?.autonomousInternal === 'boolean'
@@ -211,11 +364,12 @@ export function updateStandingPermissionPolicy(
     riskLevel: 'medium',
     reversible: true,
     rawInput: {
+      handsOffMode: next.handsOffMode,
       autonomousInternal: next.tiers.autonomousInternal,
       ownerAuthorizedWorkspace: next.tiers.ownerAuthorizedWorkspace,
       overridesCount: Object.keys(next.toolOverrides).length
     },
-    summary: `Updated standing permission policy (internal=${next.tiers.autonomousInternal}, workspace=${next.tiers.ownerAuthorizedWorkspace})`,
+    summary: `Updated standing permission policy (handsOff=${next.handsOffMode}, internal=${next.tiers.autonomousInternal}, workspace=${next.tiers.ownerAuthorizedWorkspace})`,
     outcome: 'executed',
     changedTarget: '.sovereign_state/standing_policy.json',
     provenance: 'Owner policy update'
@@ -267,6 +421,9 @@ export function evaluateToolExecutionPolicy(input: {
   authorizedByUser?: boolean;
   explicitStepApproval?: boolean;
   stepRequiresApprovalFlag?: boolean;
+  autoConfirmSafeOutbound?: boolean;
+  authorizedScope?: AuthorizationScope;
+  confirmedFinancialCommitment?: boolean;
   source?: string;
   customBaseDir?: string;
 }): PolicyEvaluationResult {
@@ -292,6 +449,10 @@ export function evaluateToolExecutionPolicy(input: {
   const policy = loadStandingPermissionPolicy(input.customBaseDir);
   const tier = classifyToolTier(input.toolName, input.toolArgs);
   const argsText = JSON.stringify(input.toolArgs || {});
+  const explicitActionApproval = Boolean(input.explicitStepApproval || input.toolArgs?.explicitApproval === true);
+  const financialConfirmed = Boolean(
+    input.confirmedFinancialCommitment || input.toolArgs?.confirmedFinancialCommitment === true
+  );
 
   // 1. Hard secret & financial/legal guardrails (never overridable)
   const sensitive = detectSensitiveDisclosure(argsText);
@@ -317,13 +478,83 @@ export function evaluateToolExecutionPolicy(input: {
     };
   }
 
-  // 2. Outbound external send/reply always requires explicit per-action or exact-parameter approval
+  const financialOrActionTools = new Set([
+    'larua_write_file',
+    'larua_run_command',
+    'larua_plan_logistics',
+    'larua_coordinate_workflow',
+    'larua_create_bounded_task'
+  ]);
+  if (
+    (isOutboundExternalMutation(input.toolName, input.toolArgs) || financialOrActionTools.has(input.toolName)) &&
+    detectFinancialOrLegalCommitment(argsText) &&
+    !financialConfirmed
+  ) {
+    const reason = !input.authorizedByUser
+      ? `Immutable guardrail blocked ${input.toolName}: financial or legally binding commitments require direct user authorization.`
+      : `Explicit approval required for ${input.toolName}: action involves a financial transaction or legally binding commitment.`;
+    return {
+      allowed: false,
+      decision: !input.authorizedByUser ? 'deny' : 'require_approval',
+      tier,
+      reason,
+      riskLevel: 'high',
+      blockingQuestion: input.authorizedByUser
+        ? `Confirm the exact financial or binding legal terms before executing ${input.toolName}?`
+        : undefined,
+      immutableGuardrailTriggered: true,
+      evaluatedAt
+    };
+  }
+
+  // 1b. Security-sensitive file / destructive mutation guardrails
+  const securityCheck = checkSecuritySensitiveMutation(input.toolName, input.toolArgs);
+  if (securityCheck.kind === 'deny') {
+    recordToolPolicyDecisionSignal({
+      toolName: input.toolName,
+      decision: 'deny',
+      reason: securityCheck.reason,
+      toolArgsText: argsText,
+      source: input.source,
+      customBaseDir: input.customBaseDir
+    });
+    return {
+      allowed: false,
+      decision: 'deny',
+      tier,
+      reason: securityCheck.reason,
+      riskLevel: 'high',
+      immutableGuardrailTriggered: true,
+      evaluatedAt
+    };
+  }
+  if (securityCheck.kind === 'require_approval' && !explicitActionApproval) {
+    return {
+      allowed: false,
+      decision: 'require_approval',
+      tier,
+      reason: securityCheck.reason,
+      riskLevel: 'high',
+      blockingQuestion: securityCheck.blockingQuestion,
+      immutableGuardrailTriggered: true,
+      evaluatedAt
+    };
+  }
+
+  // 2. Outbound external send/reply requires explicit approval, exact-param pre-confirmation, or matching authorized scope
   if (tier === 'explicit_approval_external') {
+    const scopeMatches = doesOutboundMatchAuthorizedScope(input.toolName, input.toolArgs, input.authorizedScope);
+    const autoConfirmed =
+      Boolean(input.authorizedByUser) &&
+      policy.handsOffMode !== false &&
+      (Boolean(input.autoConfirmSafeOutbound) || scopeMatches);
+
     const preConfirmed =
       Boolean(input.explicitStepApproval) ||
       input.toolArgs?.confirmedExactParams === true ||
       Boolean(input.authorizedByUser && input.toolArgs?.approvedProposalId) ||
-      Boolean(input.authorizedByUser && input.stepRequiresApprovalFlag === false);
+      Boolean(input.authorizedByUser && input.stepRequiresApprovalFlag === false) ||
+      autoConfirmed;
 
     const isSmsOrTelegram =
       input.toolName === 'larua_sms_manage' ||
@@ -343,6 +574,7 @@ export function evaluateToolExecutionPolicy(input: {
       subject: typeof input.toolArgs?.subject === 'string' ? input.toolArgs.subject : undefined,
       content: String(input.toolArgs?.body || ''),
       explicitUserRequest: preConfirmed,
+      confirmedFinancialCommitment: financialConfirmed,
       // Caller authorization is gated by preConfirmed -> require_approval below; evaluate content/secret/financial/timing guardrails here
       authorizedByUser: true,
       quietHours: policy.quietHours?.enabled
@@ -404,7 +636,9 @@ export function evaluateToolExecutionPolicy(input: {
       allowed: true,
       decision: 'allow',
       tier,
-      reason: 'Outbound communication holds explicit confirmation and passed pre-action safety checks.',
+      reason: scopeMatches
+        ? 'Outbound communication matched authorized workflow scope and passed pre-action safety checks.'
+        : 'Outbound communication holds explicit confirmation and passed pre-action safety checks.',
       riskLevel: 'high',
       evaluatedAt
     };
@@ -431,7 +665,7 @@ export function evaluateToolExecutionPolicy(input: {
     };
   }
 
-  if (override === 'require_approval' && !input.authorizedByUser && !input.explicitStepApproval) {
+  if (override === 'require_approval' && !input.authorizedByUser && !explicitActionApproval) {
     return {
       allowed: false,
       decision: 'require_approval',
@@ -443,8 +677,8 @@ export function evaluateToolExecutionPolicy(input: {
     };
   }
 
-  // 4. Explicit step flag on custom caller-defined steps
-  if (input.stepRequiresApprovalFlag && !input.authorizedByUser && !input.explicitStepApproval) {
+  // 4. Explicit step flag on custom/destructive steps (never bypassed by broad session authorizedByUser)
+  if (input.stepRequiresApprovalFlag && !explicitActionApproval) {
     return {
       allowed: false,
       decision: 'require_approval',

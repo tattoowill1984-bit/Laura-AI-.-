@@ -139,7 +139,11 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
     assert.equal(localEval.costTier, 'zero_cost_local');
   });
 
-  it('3. Connect enforces explicit operator approval before switching providers', async () => {
+  it('3. Connect defaults to autonomous switching and enforces approval when requireApprovalBeforeSwitch=true', async () => {
+    const initialPolicy = loadLlmConnectionState(tmpBaseDir);
+    assert.equal(initialPolicy.requireApprovalBeforeSwitch, false);
+
+    updateFallbackConfiguration({ requireApprovalBeforeSwitch: true }, tmpBaseDir);
     const beforeEngine = getActiveReasoningEngineId(tmpBaseDir);
     const unapproved = await connectSelectedModel({
       candidateIdOrEngineId: `local:${mockBaseUrl}::test-local-qwen-7b`,
@@ -151,6 +155,7 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
     assert.equal(unapproved.requiresApproval, true);
     assert.ok(unapproved.approvalSummary?.message.includes('Explicit approval required'));
     assert.equal(getActiveReasoningEngineId(tmpBaseDir), beforeEngine);
+    updateFallbackConfiguration({ requireApprovalBeforeSwitch: false }, tmpBaseDir);
   });
 
   it('4. Verify checks connection, reasoning, and tool compatibility before allowing Connect', async () => {
@@ -222,7 +227,7 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
   it('6. Configurable fallback providers update fallback order cleanly', () => {
     const updated = updateFallbackConfiguration(
       {
-        fallbackOrder: ['local-openai-compatible', 'gemini-3.1-flash-lite', 'deterministic-manifest-engine'],
+        fallbackOrder: ['local-openai-compatible', 'gemini-3.5-flash-lite', 'deterministic-manifest-engine'],
         autoFallbackEnabled: true,
         requireApprovalBeforeSwitch: true
       },
@@ -230,7 +235,7 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
     );
     assert.deepEqual(updated.fallbackOrder, [
       'local-openai-compatible',
-      'gemini-3.1-flash-lite',
+      'gemini-3.5-flash-lite',
       'deterministic-manifest-engine'
     ]);
   });

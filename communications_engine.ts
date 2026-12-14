@@ -244,18 +244,25 @@ export function getGasRelayConfig(allowTestRelayUrl = false): {
 }
 
 export function getCommunicationProviderStatus(customBaseDir?: string): CommunicationProviderStatus {
-  const sid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
-  const token = (process.env.TWILIO_AUTH_TOKEN || '').trim();
-  const fromNum = (process.env.TWILIO_FROM_NUMBER || '').trim();
   const ownerNum = (process.env.LARUA_OWNER_PHONE_NUMBER || '').trim();
-  const webhookSecret = (process.env.TWILIO_WEBHOOK_AUTH_TOKEN || token).trim();
   const gasRelay = getGasRelayConfig();
   const androidCompanion = getAndroidBridgeStatus(customBaseDir);
+  const telegram = getTelegramBotStatus(customBaseDir);
+  const effectiveOwnerPhone = ownerNum || androidCompanion.primaryPhoneNumber || '';
 
-  const missingEnvVars: string[] = [];
-  if (!sid) missingEnvVars.push('TWILIO_ACCOUNT_SID');
-  if (!token) missingEnvVars.push('TWILIO_AUTH_TOKEN');
-  if (!fromNum) missingEnvVars.push('TWILIO_FROM_NUMBER');
+  const activeProvider: CommunicationProviderStatus['sms']['provider'] =
+    (androidCompanion.pairedDevicesCount || 0) > 0
+      ? 'android_companion'
+      : telegram.configured
+      ? 'telegram_bot'
+      : gasRelay.configured
+      ? 'gas_relay'
+      : 'none';
+
+  const missingRequirements: string[] = [];
+  if (activeProvider === 'none') {
+    missingRequirements.push('Pair an Android phone companion OR configure TELEGRAM_BOT_TOKEN OR configure LARUA_GAS_RELAY_URL + LARUA_GAS_RELAY_SECRET');
+  }
 
   return {
     gmail: {
@@ -264,24 +271,22 @@ export function getCommunicationProviderStatus(customBaseDir?: string): Communic
       requiresSignInPerSession: true
     },
     sms: {
-      provider: 'twilio',
-      configured: missingEnvVars.length === 0,
-      hasAccountSid: Boolean(sid),
-      hasAuthToken: Boolean(token),
-      hasFromNumber: Boolean(fromNum),
-      hasOwnerPhone: Boolean(ownerNum),
-      fromNumberMasked: maskPhone(fromNum),
-      ownerPhoneMasked: maskPhone(ownerNum),
-      webhookSecretConfigured: Boolean(webhookSecret),
-      missingEnvVars
+      provider: activeProvider,
+      configured: activeProvider !== 'none',
+      androidPairedCount: androidCompanion.pairedDevicesCount || 0,
+      telegramConfigured: telegram.configured,
+      gasRelayConfigured: gasRelay.configured,
+      hasOwnerPhone: Boolean(effectiveOwnerPhone),
+      ownerPhoneMasked: maskPhone(effectiveOwnerPhone),
+      missingRequirements
     },
     androidCompanion,
-    telegram: getTelegramBotStatus(customBaseDir),
+    telegram,
     gasRelay: {
       configured: gasRelay.configured,
       relayHost: gasRelay.relayHost,
       callerId: gasRelay.callerId,
-      supportedOperations: ['email_send', 'email_draft', 'email_list', 'email_read', 'sms_send']
+      supportedOperations: ['email_send', 'email_draft', 'email_list', 'email_read']
     }
   };
 }
@@ -383,7 +388,7 @@ export function resolveParticipantTarget(
   rawTarget: string,
   channel: CommunicationChannel,
   customBaseDir?: string,
-  preferredProvider?: 'android' | 'twilio' | 'telegram' | 'auto'
+  preferredProvider?: 'android' | 'telegram' | 'auto'
 ): {
   resolved?: string;
   contactName?: string;
@@ -1850,13 +1855,14 @@ export async function draftOrSendEmail(
     attachments?: OutboundEmailAttachment[];
     authorizedByUser?: boolean;
     explicitUserRequest?: boolean;
+    confirmedFinancialCommitment?: boolean;
     confidence?: number;
     idempotencyKey?: string;
     maxRetries?: number;
     retryDelayMs?: number;
     forceGasRelay?: boolean;
     allowTestRelayUrl?: boolean;
-    preferredProvider?: 'android' | 'twilio' | 'auto';
+    preferredProvider?: 'android' | 'auto';
     fetchImpl?: FetchLike;
     customBaseDir?: string;
   }
@@ -2054,6 +2060,7 @@ export async function draftOrSendEmail(
     intentClarity: options.body?.trim() && options.subject?.trim() ? 'clear' : 'ambiguous',
     explicitUserRequest: options.explicitUserRequest ?? true,
     authorizedByUser: options.authorizedByUser ?? true,
+    confirmedFinancialCommitment: options.confirmedFinancialCommitment,
     confidence: options.confidence,
     recentDuplicateCount: options.mode === 'send' ? dupCount : 0,
     customBaseDir: options.customBaseDir
@@ -2558,7 +2565,7 @@ export async function draftOrSendEmail(
 }
 
 // ==========================================
-// TWILIO SMS & PHONE INTEGRATION (NO MOCKING)
+// SMS & TELEGRAM MESSAGING INTEGRATION (NO MOCKING)
 // ==========================================
 
 export async function sendSmsMessage(
@@ -2567,13 +2574,14 @@ export async function sendSmsMessage(
     body: string;
     authorizedByUser?: boolean;
     explicitUserRequest?: boolean;
+    confirmedFinancialCommitment?: boolean;
     isUrgent?: boolean;
     confidence?: number;
     idempotencyKey?: string;
     maxRetries?: number;
     retryDelayMs?: number;
     forceGasRelay?: boolean;
-    preferredProvider?: 'android' | 'twilio' | 'telegram' | 'auto';
+    preferredProvider?: 'android' | 'telegram' | 'auto';
     allowTestRelayUrl?: boolean;
     fetchImpl?: FetchLike;
     customBaseDir?: string;
@@ -2641,7 +2649,7 @@ export async function sendSmsMessage(
         participant: options.to || 'invalid',
         recipient: options.to,
         bodyPreview: sanitizeCredentialText(options.body || '').slice(0, 220),
-        provider: 'twilio_sms',
+        provider: 'none',
         error: errMsg,
         errorCode: 'INVALID_RECIPIENT',
         judgmentVerdict: judgment.verdict,
@@ -2705,7 +2713,7 @@ export async function sendSmsMessage(
         status: existing.status === 'sent' ? 'sent' : 'queued',
         deliveryState: existing.deliveryState || 'queued',
         deliveryVerified: Boolean(existing.deliveryVerified),
-        executionPath: existing.executionPath || 'direct_twilio_api',
+        executionPath: existing.executionPath || 'android_companion',
         deduplicated: true,
         recoverable: false,
         attempts: 0,
@@ -2761,6 +2769,7 @@ export async function sendSmsMessage(
     intentClarity: options.body?.trim() ? 'clear' : 'missing',
     explicitUserRequest: options.explicitUserRequest ?? true,
     authorizedByUser: options.authorizedByUser ?? true,
+    confirmedFinancialCommitment: options.confirmedFinancialCommitment,
     isUrgent: options.isUrgent,
     confidence: options.confidence,
     recentDuplicateCount: dupCount,
@@ -2789,7 +2798,7 @@ export async function sendSmsMessage(
         participantName: targetRes.contactName,
         recipient: recipient || options.to,
         bodyPreview: sanitizeCredentialText(options.body || '').slice(0, 220),
-        provider: 'twilio_sms',
+        provider: 'none',
         error: judgment.reason,
         errorCode: `JUDGMENT_${judgment.verdict.toUpperCase()}`,
         judgmentVerdict: judgment.verdict,
@@ -2937,23 +2946,19 @@ export async function sendSmsMessage(
     (hasTelegramBot &&
       !options.forceGasRelay &&
       options.preferredProvider !== 'android' &&
-      options.preferredProvider !== 'twilio' &&
       (isTelegramTarget ||
         process.env.LARUA_PREFER_TELEGRAM === 'true' ||
-        (!providerStatus.sms.configured && !hasAndroidCompanion && !gasRelayCfg.configured)));
+        (!hasAndroidCompanion && !gasRelayCfg.configured)));
 
   const shouldRouteViaAndroid =
     !shouldRouteViaTelegram &&
     (options.preferredProvider === 'android' ||
-      (hasAndroidCompanion &&
-        !options.forceGasRelay &&
-        options.preferredProvider !== 'twilio' &&
-        process.env.LARUA_PREFER_TWILIO_SMS !== 'true'));
+      (hasAndroidCompanion && !options.forceGasRelay));
 
-  if (!providerStatus.sms.configured && !options.forceGasRelay && !gasRelayCfg.configured && !shouldRouteViaAndroid && !shouldRouteViaTelegram) {
+  if (!shouldRouteViaAndroid && !shouldRouteViaTelegram && !gasRelayCfg.configured) {
     const error = hasAndroidCompanion
-      ? 'No active Android phone companion connected and Twilio SMS is unconfigured.'
-      : `Messaging transport is not configured on the server. Pair an Android phone companion, configure Telegram (TELEGRAM_BOT_TOKEN), or configure Twilio (${providerStatus.sms.missingEnvVars.join(', ')}).`;
+      ? 'No active Android phone companion connected and Telegram Bot is unconfigured.'
+      : 'Messaging transport is not configured on the server. Pair an Android phone companion or configure Telegram (TELEGRAM_BOT_TOKEN).';
     const receipt = recordActionReceipt({
       actionType: 'sms_send',
       actor: 'larua-sms',
@@ -3155,10 +3160,10 @@ export async function sendSmsMessage(
 
   setIdempotencyEntry({ state: 'in_flight' });
 
-  let executionPath: CommunicationExecutionPath = 'direct_twilio_api';
+  let executionPath: CommunicationExecutionPath = shouldRouteViaTelegram ? 'telegram_bot' : 'gas_relay';
   let ok = false;
   let statusCode = 0;
-  let errorCode = 'TWILIO_API_ERROR';
+  let errorCode = shouldRouteViaTelegram ? 'TELEGRAM_API_ERROR' : 'GAS_RELAY_ERROR';
   let errorMsg = '';
   let recoverable = true;
   let attempts = 0;
@@ -3187,56 +3192,6 @@ export async function sendSmsMessage(
       errorCode = tgRes.networkError ? 'TELEGRAM_NETWORK_ERROR' : 'TELEGRAM_API_ERROR';
       errorMsg = tgRes.error || `Telegram Bot API returned HTTP ${tgRes.status}`;
       recoverable = Boolean(tgRes.networkError) || isTransientHttpStatus(tgRes.status);
-    }
-  } else if (providerStatus.sms.configured && !options.forceGasRelay) {
-    const sid = process.env.TWILIO_ACCOUNT_SID!.trim();
-    const token = process.env.TWILIO_AUTH_TOKEN!.trim();
-    const from =
-      normalizePhoneNumber(process.env.TWILIO_FROM_NUMBER!.trim()) || process.env.TWILIO_FROM_NUMBER!.trim();
-    fromNumberUsed = from;
-
-    const form = new URLSearchParams({
-      From: from,
-      To: recipient!,
-      Body: options.body
-    });
-    const basicAuth = Buffer.from(`${sid}:${token}`).toString('base64');
-
-    const res = await fetchWithTransientRetry(
-      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${basicAuth}`,
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: form.toString()
-      },
-      {
-        fetchImpl: options.fetchImpl,
-        maxRetries: options.maxRetries ?? 2,
-        retryDelayMs: options.retryDelayMs
-      }
-    );
-
-    attempts += res.attempts;
-    statusCode = res.status;
-    networkError = res.networkError;
-
-    if (res.ok) {
-      ok = true;
-      executionPath = 'direct_twilio_api';
-      messageSid = String(res.data?.sid || '');
-      carrierStatus = String(res.data?.status || 'queued').toLowerCase();
-    } else {
-      errorMsg = String(res.error || `Twilio returned HTTP ${res.status}`);
-      if (res.networkError) {
-        errorCode = 'TWILIO_NETWORK_ERROR';
-        recoverable = true;
-      } else {
-        errorCode = 'TWILIO_API_ERROR';
-        recoverable = isTransientHttpStatus(res.status) || res.status === 401 || res.status === 403;
-      }
     }
   } else {
     executionPath = 'gas_relay';
@@ -3276,13 +3231,13 @@ export async function sendSmsMessage(
         ? 'larua-telegram-bot'
         : executionPath === 'gas_relay'
         ? 'larua-gas-relay'
-        : 'larua-sms';
+        : 'larua-android-bridge';
     const providerLabel =
       executionPath === 'telegram_bot'
         ? 'telegram_bot'
         : executionPath === 'gas_relay'
         ? 'gas_relay'
-        : 'twilio_sms';
+        : 'android_bridge';
     const receipt = recordActionReceipt({
       actionType: 'sms_send',
       actor: actorName,
@@ -3299,7 +3254,7 @@ export async function sendSmsMessage(
           ? 'Telegram Bot API'
           : executionPath === 'gas_relay'
           ? 'Google Apps Script Relay'
-          : 'Twilio REST API'
+          : 'Android Companion Bridge'
     });
     const record = appendCommunicationRecord(
       {
@@ -3384,13 +3339,13 @@ export async function sendSmsMessage(
       ? 'larua-telegram-bot'
       : executionPath === 'gas_relay'
       ? 'larua-gas-relay'
-      : 'larua-sms';
+      : 'larua-android-bridge';
   const providerLabel =
     executionPath === 'telegram_bot'
       ? 'telegram_bot'
       : executionPath === 'gas_relay'
       ? 'gas_relay'
-      : 'twilio_sms';
+      : 'android_bridge';
   const receipt = recordActionReceipt({
     actionType: 'sms_send',
     actor: actorName,
@@ -3413,7 +3368,7 @@ export async function sendSmsMessage(
         ? `Telegram Message ${messageSid || 'sent'}`
         : executionPath === 'gas_relay'
         ? `GAS Relay ${messageSid || 'accepted'}`
-        : `Twilio SID ${messageSid || 'accepted'}`
+        : `Android Bridge ${messageSid || 'accepted'}`
   });
   const record = appendCommunicationRecord(
     {
@@ -3546,77 +3501,10 @@ export async function refreshSmsDeliveryStatus(
     return { success: true, record: target };
   }
 
-  if (!target.providerMessageId) {
-    return { success: false, error: 'Record has no provider message SID to query' };
-  }
-
-  const providerStatus = getCommunicationProviderStatus(customBaseDir);
-  if (!providerStatus.sms.configured) {
-    return { success: false, error: 'SMS provider is not configured on the server' };
-  }
-
-  const sid = process.env.TWILIO_ACCOUNT_SID!.trim();
-  const token = process.env.TWILIO_AUTH_TOKEN!.trim();
-  const basicAuth = Buffer.from(`${sid}:${token}`).toString('base64');
-
-  const res = await fetchWithTransientRetry(
-    `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages/${encodeURIComponent(target.providerMessageId)}.json`,
-    {
-      headers: { Authorization: `Basic ${basicAuth}` }
-    },
-    { fetchImpl, maxRetries: 1 }
-  );
-  if (!res.ok) {
-    return { success: false, error: res.error || `Twilio HTTP ${res.status}` };
-  }
-
-  const st = String(res.data?.status || '').toLowerCase();
-  target.providerStatusRaw = st || target.providerStatusRaw;
-  if (st === 'delivered') {
-    target.status = 'delivered';
-    target.deliveryState = 'delivered';
-    target.deliveryVerified = true;
-  } else if (st === 'sent') {
-    target.status = 'sent';
-    target.deliveryState = 'provider_accepted';
-    target.deliveryVerified = false;
-  } else if (st === 'queued' || st === 'accepted' || st === 'sending') {
-    target.status = 'queued';
-    target.deliveryState = 'queued';
-    target.deliveryVerified = false;
-  } else if (st === 'undelivered' || st === 'failed') {
-    target.status = 'failed';
-    target.deliveryState = 'failed';
-    target.deliveryVerified = false;
-    target.error = res.data?.error_message || `Twilio reported status=${st}`;
-  } else if (st) {
-    target.deliveryState = 'delivery_status_unknown';
-    target.deliveryVerified = false;
-  }
-  target.updatedAt = new Date().toISOString();
-  store.messages[idx] = target;
-  saveCommunicationsStore(store, customBaseDir);
-  return { success: true, record: target };
-}
-
-export function verifyTwilioSignature(
-  fullUrl: string,
-  params: Record<string, any>,
-  signatureHeader: string,
-  authToken?: string
-): boolean {
-  const token = (authToken || process.env.TWILIO_WEBHOOK_AUTH_TOKEN || process.env.TWILIO_AUTH_TOKEN || '').trim();
-  if (!token || !signatureHeader) return false;
-  const sortedKeys = Object.keys(params || {}).sort();
-  let data = fullUrl;
-  for (const k of sortedKeys) {
-    data += k + String(params[k] ?? '');
-  }
-  const digest = crypto.createHmac('sha1', token).update(data, 'utf8').digest('base64');
-  const sigBuf = Buffer.from(signatureHeader.trim());
-  const digBuf = Buffer.from(digest);
-  if (sigBuf.length !== digBuf.length) return false;
-  return crypto.timingSafeEqual(sigBuf, digBuf);
+  return {
+    success: false,
+    error: 'Live carrier delivery status polling is only supported for Android Companion SMS records.'
+  };
 }
 
 export function recordInboundSms(
@@ -3626,7 +3514,7 @@ export function recordInboundSms(
     body: string;
     messageSid?: string;
     senderName?: string;
-    provider?: 'twilio_sms' | 'android_bridge' | 'telegram_bot';
+    provider?: 'android_bridge' | 'telegram_bot';
     executionPath?: CommunicationExecutionPath;
   },
   customBaseDir?: string
@@ -3635,7 +3523,7 @@ export function recordInboundSms(
   contact: AssistantContact;
   receipt: ActionReceipt;
 } {
-  const resolvedProvider = input.provider || 'twilio_sms';
+  const resolvedProvider = input.provider || 'android_bridge';
   const normFrom =
     resolvedProvider === 'telegram_bot'
       ? normalizeTelegramTarget(input.from) || input.from.trim()
@@ -3647,11 +3535,7 @@ export function recordInboundSms(
     : undefined;
   const resolvedPath: CommunicationExecutionPath =
     input.executionPath ||
-    (resolvedProvider === 'telegram_bot'
-      ? 'telegram_bot'
-      : resolvedProvider === 'android_bridge'
-      ? 'android_companion'
-      : 'direct_twilio_api');
+    (resolvedProvider === 'telegram_bot' ? 'telegram_bot' : 'android_companion');
   const contact = upsertContact(
     resolvedProvider === 'telegram_bot'
       ? { name: input.senderName, telegramChatId: normFrom, incrementInteraction: true }
@@ -3662,32 +3546,20 @@ export function recordInboundSms(
   const receipt = recordActionReceipt({
     actionType: 'sms_receive',
     actor:
-      resolvedProvider === 'telegram_bot'
-        ? 'larua-telegram-bot'
-        : resolvedProvider === 'android_bridge'
-        ? 'larua-android-companion'
-        : 'larua-sms-webhook',
+      resolvedProvider === 'telegram_bot' ? 'larua-telegram-bot' : 'larua-android-companion',
     capabilityUsed: 'communications_engine.recordInboundSms',
     riskLevel: 'low',
     reversible: true,
     rawInput: { from: normFrom, messageSid: input.messageSid, bodyLength: (input.body || '').length, provider: resolvedProvider },
     summary: `Received inbound message from ${contact.name} (${normFrom}) via ${
-      resolvedProvider === 'telegram_bot'
-        ? 'Telegram Bot'
-        : resolvedProvider === 'android_bridge'
-        ? 'Android Companion'
-        : 'Twilio webhook'
+      resolvedProvider === 'telegram_bot' ? 'Telegram Bot' : 'Android Companion'
     }`,
     outcome: 'executed',
     changedTarget: '.sovereign_state/communications.json',
     provenance:
       resolvedProvider === 'telegram_bot'
         ? `Telegram Message ${input.messageSid || 'inbound'}`
-        : resolvedProvider === 'android_bridge'
-        ? `Android Sync ${input.messageSid || 'inbound'}`
-        : input.messageSid
-        ? `Twilio SID ${input.messageSid}`
-        : 'Inbound SMS webhook'
+        : `Android Sync ${input.messageSid || 'inbound'}`
   });
 
   const record = appendCommunicationRecord(
@@ -3801,7 +3673,7 @@ export async function buildScopedCommunicationContext(input: {
   accessToken?: string;
   recentConversationMessages?: Array<{ role: string; content: string }>;
   maxMemories?: number;
-  preferredProvider?: 'android' | 'twilio' | 'telegram' | 'auto';
+  preferredProvider?: 'android' | 'telegram' | 'auto';
   customBaseDir?: string;
 }): Promise<ScopedCommunicationContextResult> {
   const channel = input.channel;
@@ -3872,7 +3744,8 @@ export async function buildScopedCommunicationContext(input: {
         query: memQuery,
         status: 'active',
         limit: maxMemories * 2,
-        minConfidence: 0.4
+        minConfidence: 0.4,
+        customBaseDir: input.customBaseDir
       });
       relevantMemories = hits
         .filter((h) => h.relevanceScore > 0 && !detectSensitiveDisclosure(h.item.content))
@@ -4135,7 +4008,10 @@ export async function resolveStagedProposal(
     inReplyTo: target.exactParams.inReplyTo,
     attachments: target.exactParams.attachments,
     accessToken: options.accessToken,
-    preferredProvider: target.exactParams.provider,
+    preferredProvider:
+      target.exactParams.provider === 'android' || target.exactParams.provider === 'telegram'
+        ? target.exactParams.provider
+        : 'auto',
     customBaseDir: options.customBaseDir
   });
   target.exactParams = {
@@ -4202,7 +4078,11 @@ export async function resolveStagedProposal(
       dispatchResult = await sendSmsMessage({
         to: recipient,
         body: finalBody,
-        preferredProvider: target.exactParams.provider,
+        preferredProvider:
+          target.exactParams.provider === 'android' || target.exactParams.provider === 'telegram'
+            ? target.exactParams.provider
+            : undefined,
+        forceGasRelay: target.exactParams.provider === 'gas_relay',
         idempotencyKey: target.id,
         authorizedByUser: options.authorizedByUser ?? true,
         customBaseDir: options.customBaseDir
@@ -4578,13 +4458,12 @@ export async function runProactiveInboundTriage(
         ));
 
     if (needsReply && msg.participant && msg.participant !== 'unknown') {
-      const memories = !options.customBaseDir
-        ? searchMemories({
-            query: `${senderLabel} ${subject} ${preview}`.slice(0, 100),
-            status: 'active',
-            limit: 2
-          })
-        : [];
+      const memories = searchMemories({
+        query: `${senderLabel} ${subject} ${preview}`.slice(0, 100),
+        status: 'active',
+        limit: 2,
+        customBaseDir: options.customBaseDir
+      });
       const planTargetLocal =
         relatedPlan?.targetAt && Number.isFinite(Date.parse(relatedPlan.targetAt))
           ? formatInTimezone(Date.parse(relatedPlan.targetAt), effectiveTimezone, effectiveOffset)
@@ -4612,8 +4491,7 @@ export async function runProactiveInboundTriage(
                 timingLocal ? ` I have noted the timing for ${timingLocal}.` : ''
               }${memSnippet}`,
               '',
-              'Best,',
-              'Will'
+              'Best regards,'
             ].join('\n');
 
       const replySubject =

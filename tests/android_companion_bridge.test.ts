@@ -276,39 +276,36 @@ describe('Android Companion Bridge, Gmail Attachments & Thread Replies', () => {
     assert.equal(blockedPull.success, false);
   });
 
-  it('preserves Twilio coexistence alongside paired Android device when preferredProvider is specified', async () => {
-    process.env.TWILIO_ACCOUNT_SID = 'AC_test_coexist';
-    process.env.TWILIO_AUTH_TOKEN = 'auth_secret_coexist';
-    process.env.TWILIO_FROM_NUMBER = '+14155550000';
+  it('coexists cleanly between paired Android device and Telegram Bot when preferredProvider is specified', async () => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456:MOCK_TG_TOKEN';
+    process.env.TELEGRAM_DEFAULT_CHAT_ID = '777888999';
 
     const pairing = generatePairingSession({ name: 'Coexist Phone', phoneNumber: '+14155550888' }, tmpBaseDir);
     completePairing({ pin: pairing.pin }, tmpBaseDir);
 
-    let twilioCalled = false;
+    let telegramCalled = false;
     const mockFetch: FetchLike = async (url) => {
-      if (String(url).includes('api.twilio.com')) {
-        twilioCalled = true;
-        return new Response(JSON.stringify({ sid: 'SM_coexist_123', status: 'queued' }), {
-          status: 201,
-          headers: { 'Content-Type': 'application/json' }
-        });
+      if (String(url).includes('api.telegram.org')) {
+        telegramCalled = true;
+        return new Response(
+          JSON.stringify({ ok: true, result: { message_id: 901, chat: { id: 777888999 } } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
       }
       return new Response('{}', { status: 404 });
     };
 
-    // Explicit Twilio beats paired Android
-    const twilioRes = await sendSmsMessage({
-      to: '+14155550999',
-      body: 'Via Twilio explicitly',
-      preferredProvider: 'twilio',
+    const tgRes = await sendSmsMessage({
+      to: 'tg:777888999',
+      body: 'Via Telegram explicitly',
+      preferredProvider: 'telegram',
       fetchImpl: mockFetch,
       customBaseDir: tmpBaseDir
     });
-    assert.equal(twilioRes.success, true);
-    assert.equal(twilioCalled, true);
-    assert.equal(twilioRes.executionPath, 'direct_twilio_api');
+    assert.equal(tgRes.success, true);
+    assert.equal(telegramCalled, true);
+    assert.equal(tgRes.executionPath, 'telegram_bot');
 
-    // Explicit Android ignores Twilio
     const andRes = await sendSmsMessage({
       to: '+14155550999',
       body: 'Via Android explicitly',
@@ -319,9 +316,8 @@ describe('Android Companion Bridge, Gmail Attachments & Thread Replies', () => {
     assert.equal(andRes.success, true);
     assert.equal(andRes.executionPath, 'android_companion');
 
-    delete process.env.TWILIO_ACCOUNT_SID;
-    delete process.env.TWILIO_AUTH_TOKEN;
-    delete process.env.TWILIO_FROM_NUMBER;
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    delete process.env.TELEGRAM_DEFAULT_CHAT_ID;
     assert.ok(getAndroidBridgeStatus(tmpBaseDir).pairedDevicesCount >= 1);
   });
 

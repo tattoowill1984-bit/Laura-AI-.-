@@ -223,7 +223,7 @@ export function runDefensiveEnvironmentScan(
     customBaseDir: options.customBaseDir
   });
   const canaryCheck = verifyCanarySentinels(options.customBaseDir);
-  const rwState = getDefenseState();
+  const rwState = getDefenseState(options.customBaseDir);
   const findings: string[] = [];
 
   if (!integrityCheck.ok) {

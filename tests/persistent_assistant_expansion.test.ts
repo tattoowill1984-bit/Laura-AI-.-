@@ -521,4 +521,37 @@ describe('LARUA Persistent Assistant Architecture Expansion Verification', () =>
     const briefingCtx = buildAssistantBriefingPromptContext(dir);
     assert.equal(typeof briefingCtx, 'string');
   });
+
+  it('8. Adaptive communication_style patterns surface in user understanding and chat injects reflection context', async () => {
+    const dir = fs.mkdtempSync(path.join(tmpBaseDir, 'adaptive-style-'));
+    const sessions = [
+      {
+        id: 'sess-style-1',
+        title: 'Onboarding',
+        updatedAt: Date.now() - 10_000,
+        messages: [
+          {
+            id: 'ms1',
+            role: 'user',
+            content: 'Please explain simply step by step and skip the jargon when breaking things down.',
+            timestamp: Date.now() - 10_000
+          }
+        ]
+      }
+    ];
+
+    const res = await runConversationReviewCycle({ customBaseDir: dir, sessionsOverride: sessions });
+    assert.ok(res.newObservationsCount >= 1);
+
+    const store = loadUserUnderstandingStore(dir);
+    const stylePattern = store.patterns.find((p) => p.category === 'communication_style');
+    assert.ok(stylePattern, 'Expected communication_style pattern to be classified');
+
+    const promptCtx = buildUserUnderstandingPromptContext(dir);
+    assert.ok(promptCtx.includes('Learned Communication & Working Style'));
+
+    const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+    assert.ok(serverSrc.includes('${reflectionContext}'), 'server.ts must inject reflectionContext into systemInstruction');
+    assert.ok(serverSrc.includes('JUDGMENT WITHOUT BEING JUDGMENTAL'));
+  });
 });

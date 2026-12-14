@@ -150,7 +150,7 @@ export function renderIdentityContinuityPromptBlock(
     `- Connected Resources & Capabilities: Engines=[${connectedModels}] | Gmail Session=${
       snapshot.connectedResources.gmailSessionConnected ? 'connected (OAuth active)' : 'not signed in for this request'
     } | SMS Gateway=${
-      snapshot.connectedResources.smsProviderConfigured ? 'Twilio configured' : 'not configured (requires server Twilio credentials)'
+      snapshot.connectedResources.smsProviderConfigured ? 'configured' : 'not configured (pair Android phone or configure SMS bridge)'
     } | Web Grounding=active | Reminders=active | Workspace Tools=active`,
     `- Ongoing Responsibilities: Pending Reminders=${snapshot.activeResponsibilities.pendingRemindersCount}, Triggered=${snapshot.activeResponsibilities.triggeredRemindersCount}, Overdue=${snapshot.activeResponsibilities.overdueRemindersCount}, Open Commitments=${snapshot.activeResponsibilities.openCommitmentsCount}, Bounded Tasks=${snapshot.activeResponsibilities.activeBoundedTasksCount}, Recent Failed Comms=${snapshot.activeResponsibilities.recentFailedCommsCount}${
       snapshot.activeResponsibilities.highlights.length > 0

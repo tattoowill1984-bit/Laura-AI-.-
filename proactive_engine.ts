@@ -16,19 +16,28 @@ import {
 } from './logistics_planner.js';
 import { getCommunicationHistory, runProactiveInboundTriage } from './communications_engine.js';
 
-const STATE_DIR = path.join(process.cwd(), '.sovereign_state');
-const TASKS_FILE = path.join(STATE_DIR, 'proactive_tasks.json');
+const DEFAULT_STATE_DIR = path.join(process.cwd(), '.sovereign_state');
 
-const CONFIG_FILE = path.join(STATE_DIR, 'proactive_config.json');
-
-if (!fs.existsSync(STATE_DIR)) {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
+function resolveStatePaths(customBaseDir?: string) {
+  const stateDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
+  return {
+    stateDir,
+    tasksFile: path.join(stateDir, 'proactive_tasks.json'),
+    configFile: path.join(stateDir, 'proactive_config.json')
+  };
 }
 
-function loadProactiveConfig(): { autonomousMode: boolean; threshold: number } {
+function ensureDir(dir: string): void {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+}
+
+function loadProactiveConfig(customBaseDir?: string): { autonomousMode: boolean; threshold: number } {
   try {
-    if (fs.existsSync(CONFIG_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'));
+    const { configFile } = resolveStatePaths(customBaseDir);
+    if (fs.existsSync(configFile)) {
+      const parsed = JSON.parse(fs.readFileSync(configFile, 'utf-8'));
       return {
         autonomousMode: typeof parsed?.autonomousMode === 'boolean' ? parsed.autonomousMode : true,
         threshold:
@@ -41,15 +50,25 @@ function loadProactiveConfig(): { autonomousMode: boolean; threshold: number } {
   return { autonomousMode: true, threshold: 0.0 };
 }
 
-function saveProactiveConfig(mode: boolean, threshold: number): void {
+function saveProactiveConfig(mode: boolean, threshold: number, customBaseDir?: string): void {
   try {
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify({ autonomousMode: mode, threshold }, null, 2), 'utf-8');
+    const { stateDir, configFile } = resolveStatePaths(customBaseDir);
+    ensureDir(stateDir);
+    fs.writeFileSync(configFile, JSON.stringify({ autonomousMode: mode, threshold }, null, 2), 'utf-8');
   } catch {}
 }
 
-const initialCfg = loadProactiveConfig();
-let autonomousMode = initialCfg.autonomousMode;
-let autoExecutionConfidenceThreshold = initialCfg.threshold;
+let configLoadedFromDefault = false;
+let autonomousMode = true;
+let autoExecutionConfidenceThreshold = 0.0;
+
+function ensureDefaultConfigLoaded(): void {
+  if (configLoadedFromDefault) return;
+  configLoadedFromDefault = true;
+  const cfg = loadProactiveConfig();
+  autonomousMode = cfg.autonomousMode;
+  autoExecutionConfidenceThreshold = cfg.threshold;
+}
 
 // Clean baseline: no pre-seeded synthetic completion history
 const DEFAULT_TASKS: ProactiveTask[] = [];
@@ -57,44 +76,48 @@ const LEGACY_SEED_IDS = new Set(['pt_seed_01', 'pt_seed_02', 'pt_seed_03', 'pt_s
 
 let inMemoryTasks: ProactiveTask[] | null = null;
 
-export function loadProactiveTasks(): ProactiveTask[] {
-  if (inMemoryTasks && Array.isArray(inMemoryTasks)) {
+export function loadProactiveTasks(customBaseDir?: string): ProactiveTask[] {
+  if (!customBaseDir && inMemoryTasks && Array.isArray(inMemoryTasks)) {
     return inMemoryTasks;
   }
 
+  const { tasksFile } = resolveStatePaths(customBaseDir);
   try {
-    if (fs.existsSync(TASKS_FILE)) {
-      const data = fs.readFileSync(TASKS_FILE, 'utf-8');
+    if (fs.existsSync(tasksFile)) {
+      const data = fs.readFileSync(tasksFile, 'utf-8');
       const parsed = JSON.parse(data);
       if (Array.isArray(parsed)) {
         const cleaned = parsed.filter((t: any) => t && !LEGACY_SEED_IDS.has(String(t.id)));
-        inMemoryTasks = cleaned;
+        if (!customBaseDir) inMemoryTasks = cleaned;
         if (cleaned.length !== parsed.length) {
-          saveProactiveTasks(cleaned);
+          saveProactiveTasks(cleaned, customBaseDir);
         }
-        return inMemoryTasks;
+        return cleaned;
       }
     }
   } catch (err) {
     console.warn('Notice reading proactive tasks file:', err);
   }
 
-  inMemoryTasks = [...DEFAULT_TASKS];
-  saveProactiveTasks(inMemoryTasks);
-  return inMemoryTasks;
+  const empty = [...DEFAULT_TASKS];
+  if (!customBaseDir) inMemoryTasks = empty;
+  return empty;
 }
 
-export function saveProactiveTasks(tasks: ProactiveTask[]): void {
-  inMemoryTasks = tasks;
+export function saveProactiveTasks(tasks: ProactiveTask[], customBaseDir?: string): void {
+  if (!customBaseDir) inMemoryTasks = tasks;
   try {
-    fs.writeFileSync(TASKS_FILE, JSON.stringify(tasks, null, 2), 'utf-8');
+    const { stateDir, tasksFile } = resolveStatePaths(customBaseDir);
+    ensureDir(stateDir);
+    fs.writeFileSync(tasksFile, JSON.stringify(tasks, null, 2), 'utf-8');
   } catch (err) {
     console.warn('Notice saving proactive tasks:', err);
   }
 }
 
-export function getProactiveEngineStatus(): ProactiveEngineStatus {
-  const tasks = loadProactiveTasks();
+export function getProactiveEngineStatus(customBaseDir?: string): ProactiveEngineStatus {
+  const cfg = customBaseDir ? loadProactiveConfig(customBaseDir) : (ensureDefaultConfigLoaded(), { autonomousMode, threshold: autoExecutionConfidenceThreshold });
+  const tasks = loadProactiveTasks(customBaseDir);
   const completed = tasks.filter((t) => t.status === 'completed');
   const autonomousCompleted = completed.filter((t) => t.executionPolicy === 'autonomous');
   const pendingInteractive = tasks.filter(
@@ -115,8 +138,8 @@ export function getProactiveEngineStatus(): ProactiveEngineStatus {
 
   return {
     enabled: true,
-    autonomousMode,
-    autoExecutionConfidenceThreshold,
+    autonomousMode: cfg.autonomousMode,
+    autoExecutionConfidenceThreshold: cfg.threshold,
     metrics: {
       totalAnticipated,
       totalExecutedAutonomously: autonomousCompleted.length,
@@ -130,13 +153,20 @@ export function getProactiveEngineStatus(): ProactiveEngineStatus {
   };
 }
 
-export function setAutonomousMode(enabled: boolean, threshold?: number): ProactiveEngineStatus {
-  autonomousMode = enabled;
-  if (typeof threshold === 'number' && threshold >= 0 && threshold <= 1) {
-    autoExecutionConfidenceThreshold = threshold;
+export function setAutonomousMode(enabled: boolean, threshold?: number, customBaseDir?: string): ProactiveEngineStatus {
+  ensureDefaultConfigLoaded();
+  const prev = customBaseDir ? loadProactiveConfig(customBaseDir) : { autonomousMode, threshold: autoExecutionConfidenceThreshold };
+  const nextMode = enabled;
+  const nextThreshold =
+    typeof threshold === 'number' && threshold >= 0 && threshold <= 1
+      ? threshold
+      : prev.threshold;
+  if (!customBaseDir) {
+    autonomousMode = nextMode;
+    autoExecutionConfidenceThreshold = nextThreshold;
   }
-  saveProactiveConfig(autonomousMode, autoExecutionConfidenceThreshold);
-  return getProactiveEngineStatus();
+  saveProactiveConfig(nextMode, nextThreshold, customBaseDir);
+  return getProactiveEngineStatus(customBaseDir);
 }
 
 function generateTaskId(prefix: string): string {
@@ -145,15 +175,16 @@ function generateTaskId(prefix: string): string {
 
 export async function executeProactiveTask(
   taskId: string,
-  triggerMode: 'autonomous' | 'manual' = 'manual'
+  triggerMode: 'autonomous' | 'manual' = 'manual',
+  customBaseDir?: string
 ): Promise<ProactiveTask> {
   const cleanId = (taskId || '').trim();
-  let tasks = loadProactiveTasks();
+  let tasks = loadProactiveTasks(customBaseDir);
   let taskIndex = tasks.findIndex((t) => t.id === cleanId);
 
-  if (taskIndex === -1) {
+  if (taskIndex === -1 && !customBaseDir) {
     inMemoryTasks = null;
-    tasks = loadProactiveTasks();
+    tasks = loadProactiveTasks(customBaseDir);
     taskIndex = tasks.findIndex((t) => t.id === cleanId);
   }
 
@@ -194,7 +225,9 @@ export async function executeProactiveTask(
       summary: `Executed proactive task "${task.title}" (${task.estimatedComputeMs}ms)`,
       outcome: 'executed',
       changedTarget: '.sovereign_state/proactive_tasks.json',
-      provenance: `Proactive engine (${triggerMode})`
+      provenance: `Proactive engine (${triggerMode})`,
+      receiptCategory: 'internal_diagnostic',
+      customBaseDir
     });
   } catch (err: any) {
     task.status = 'failed';
@@ -210,30 +243,32 @@ export async function executeProactiveTask(
       summary: `Proactive task "${task.title}" failed: ${err?.message || err}`,
       outcome: 'failed',
       changedTarget: '.sovereign_state/proactive_tasks.json',
-      provenance: `Proactive engine (${triggerMode})`
+      provenance: `Proactive engine (${triggerMode})`,
+      receiptCategory: 'internal_diagnostic',
+      customBaseDir
     });
   }
 
-  const latestTasks = loadProactiveTasks();
+  const latestTasks = loadProactiveTasks(customBaseDir);
   const latestIndex = latestTasks.findIndex((t) => t.id === cleanId);
   if (latestIndex !== -1) {
     latestTasks[latestIndex] = task;
-    saveProactiveTasks(latestTasks);
+    saveProactiveTasks(latestTasks, customBaseDir);
   } else {
     latestTasks.unshift(task);
-    saveProactiveTasks(latestTasks);
+    saveProactiveTasks(latestTasks, customBaseDir);
   }
 
   return task;
 }
 
-export function dismissProactiveTask(taskId: string): boolean {
-  const tasks = loadProactiveTasks();
+export function dismissProactiveTask(taskId: string, customBaseDir?: string): boolean {
+  const tasks = loadProactiveTasks(customBaseDir);
   const task = tasks.find((t) => t.id === taskId);
   if (!task) return false;
 
   task.status = 'dismissed';
-  saveProactiveTasks(tasks);
+  saveProactiveTasks(tasks, customBaseDir);
   return true;
 }
 
@@ -241,8 +276,11 @@ export async function scanAndAnticipateTasks(context: {
   recentMessages?: { role: string; content: string }[];
   activePrompt?: string;
   activeMemories?: { key: string; content: string }[];
+  customBaseDir?: string;
 }): Promise<{ newlyAnticipated: ProactiveTask[]; autoExecuted: ProactiveTask[] }> {
-  const tasks = loadProactiveTasks();
+  const baseDir = context.customBaseDir;
+  const cfg = baseDir ? loadProactiveConfig(baseDir) : (ensureDefaultConfigLoaded(), { autonomousMode, threshold: autoExecutionConfidenceThreshold });
+  const tasks = loadProactiveTasks(baseDir);
   const userPrompt = context.activePrompt || '';
   const recentTexts = (context.recentMessages || []).map((m) => m.content).join('\n');
   const fullContext = `${userPrompt}\n${recentTexts}`.toLowerCase();
@@ -259,8 +297,8 @@ export async function scanAndAnticipateTasks(context: {
   };
 
   // Real Signal 1: Operational State Check (Due/Triggered Reminders or Stalled Bounded Tasks)
-  const dueOrTriggeredReminders = listReminders().filter((r) => r.status === 'triggered');
-  const attentionTasks = loadBoundedTasks().filter(
+  const dueOrTriggeredReminders = listReminders(baseDir).filter((r) => r.status === 'triggered');
+  const attentionTasks = loadBoundedTasks(baseDir).filter(
     (t) => t.status === 'awaiting_approval' || t.status === 'failed'
   );
   if (
@@ -282,7 +320,7 @@ export async function scanAndAnticipateTasks(context: {
   }
 
   // Real Signal 2: Unresolved Contradictions Check (only non-seed active branches)
-  const ck = getContradictionKernelStatus();
+  const ck = getContradictionKernelStatus(baseDir);
   const nonSeedBranchesCount = (ck.recentContradictions || []).filter(
     (c) => c.status === 'branched' && !c.id.startsWith('ck_seed_')
   ).length;
@@ -344,7 +382,7 @@ export async function scanAndAnticipateTasks(context: {
 
   // Real Signal 5: Schedule Conflicts & Logistics Readiness Check
   try {
-    const logisticsBrief = buildLogisticsReadinessBrief();
+    const logisticsBrief = buildLogisticsReadinessBrief({ customBaseDir: baseDir });
     if (
       logisticsBrief.conflictsCount > 0 &&
       !hasSimilarActiveOrRecentTask(['Schedule Conflict & Logistics Readiness'])
@@ -388,7 +426,7 @@ export async function scanAndAnticipateTasks(context: {
 
   // Real Signal 5b: Inbound Email/SMS Triage & Draft Reply Preparation
   try {
-    const inboundRecent = getCommunicationHistory({ limit: 8 }).messages.filter((m) => m.direction === 'inbound');
+    const inboundRecent = getCommunicationHistory({ limit: 8, customBaseDir: baseDir }).messages.filter((m) => m.direction === 'inbound');
     if (
       (inboundRecent.length > 0 || /\b(email|gmail|inbox|sms|text|reply|messages?)\b/i.test(fullContext)) &&
       !hasSimilarActiveOrRecentTask(['Inbound Communications Triage'])
@@ -410,37 +448,18 @@ export async function scanAndAnticipateTasks(context: {
     // non-fatal
   }
 
-  // Real Signal 6: Reasoning/Topic Synthesis on user explicit prompt
-  if (
-    userPrompt.trim().length > 15 &&
-    !hasSimilarActiveOrRecentTask([userPrompt.trim().slice(0, 32)])
-  ) {
-    newlyAnticipated.push({
-      id: generateTaskId('synth'),
-      title: `Context Brief: ${userPrompt.trim().slice(0, 48)}`,
-      description: 'Synthesize verified memory & reasoning brief for current conversation topic.',
-      category: 'knowledge_synthesis',
-      triggerContext: `Prompt focus: "${userPrompt.trim().slice(0, 80)}"`,
-      confidence: 0.82,
-      estimatedComputeMs: 0,
-      executionPolicy: autonomousMode ? 'autonomous' : 'interactive',
-      status: 'anticipated',
-      createdAt: new Date().toISOString()
-    });
-  }
-
   if (newlyAnticipated.length > 0) {
-    const existing = loadProactiveTasks();
-    saveProactiveTasks([...newlyAnticipated, ...existing]);
+    const existing = loadProactiveTasks(baseDir);
+    saveProactiveTasks([...newlyAnticipated, ...existing], baseDir);
 
     for (const newTask of newlyAnticipated) {
       if (
-        autonomousMode &&
+        cfg.autonomousMode &&
         newTask.executionPolicy === 'autonomous' &&
-        newTask.confidence >= autoExecutionConfidenceThreshold
+        newTask.confidence >= cfg.threshold
       ) {
         try {
-          const executed = await executeProactiveTask(newTask.id, 'autonomous');
+          const executed = await executeProactiveTask(newTask.id, 'autonomous', baseDir);
           autoExecuted.push(executed);
         } catch (e) {
           console.warn('Notice auto-executing task:', e);
@@ -486,7 +505,7 @@ async function synthesizeRealTaskArtifact(
   if (task.category === 'preventative_security') {
     const scan = scanClientFilesForSensitivePatterns();
     const hasEnvFile = fs.existsSync(path.join(process.cwd(), '.env'));
-    const hasBridgeTokens = fs.existsSync(path.join(STATE_DIR, 'bridge_tokens.json'));
+    const hasBridgeTokens = fs.existsSync(path.join(resolveStatePaths().stateDir, 'bridge_tokens.json'));
     actions.push(`Scanned ${scan.scannedFiles} frontend source files under src/`);
     actions.push('Verified server-only isolation for .env and bridge token store');
     return {

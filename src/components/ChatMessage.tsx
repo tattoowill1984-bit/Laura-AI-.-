@@ -464,7 +464,7 @@ export function ChatMessage({
                           <MessageSquare className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
                         )}
                         <span>
-                          Review Exact {isEmail ? 'Email' : 'SMS'} {proposal.action === 'reply' ? 'Reply' : 'Send'} Before Dispatch
+                          Confirm {isEmail ? 'email' : 'text message'} before {proposal.action === 'reply' ? 'replying' : 'sending'}
                         </span>
                       </div>
                       <span

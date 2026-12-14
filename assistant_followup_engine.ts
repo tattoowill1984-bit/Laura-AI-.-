@@ -204,10 +204,52 @@ export function acknowledgeNotice(
     summary: `Marked assistant notice "${target.title.slice(0, 60)}" as ${action}`,
     outcome: 'executed',
     changedTarget: '.sovereign_state/assistant_followups.json',
-    provenance: target.id
+    provenance: target.id,
+    receiptCategory: 'workspace_mutation',
+    customBaseDir
   });
 
   return target;
+}
+
+/**
+ * Safely cleans demonstrably bogus auto-generated conversational learning pollution
+ * (e.g. "Follow-up learning: You didn't ... (depth 2/2)") while preserving all genuine
+ * user commitments, reminders, schedule items, and legitimate research notices.
+ */
+export function cleanBogusFollowUpPollution(customBaseDir?: string): {
+  removedCommitments: number;
+  removedNotices: number;
+} {
+  const store = loadFollowUpStore(customBaseDir);
+  const bogusPhrasePattern =
+    /(?:^Follow-up learning:|^(?:Learned & verified|Research check \(\d+\/100\)): (?:you didn'?t|you think|why (?:is|are|did)|i (?:didn'?t|think|just|got))|you think this will actually work|didn'?t answer\b|\(depth \d+\/\d+\)$)/i;
+
+  const prevCommitments = store.commitments.length;
+  const prevNotices = store.notices.length;
+
+  store.commitments = store.commitments.filter((c) => {
+    const title = String(c.title || '').trim();
+    const isAutoFollowupLearning = /^Follow-up learning:/i.test(title) && /\(depth \d+\/\d+\)$/i.test(title);
+    const isConversationalComplaintNoise =
+      c.source === 'proactive_followthrough' &&
+      c.checkStrategy === 'web_explore' &&
+      bogusPhrasePattern.test(title);
+    return !isAutoFollowupLearning && !isConversationalComplaintNoise;
+  });
+
+  store.notices = store.notices.filter((n) => {
+    if (n.category !== 'autonomous_learning_report') return true;
+    const text = `${n.title || ''} ${n.summary || ''}`;
+    return !bogusPhrasePattern.test(text);
+  });
+
+  const removedCommitments = prevCommitments - store.commitments.length;
+  const removedNotices = prevNotices - store.notices.length;
+  if (removedCommitments > 0 || removedNotices > 0) {
+    saveFollowUpStore(store, customBaseDir);
+  }
+  return { removedCommitments, removedNotices };
 }
 
 export function publishAssistantNotice(
@@ -277,7 +319,9 @@ export function createCommitment(
     summary: `Tracked follow-up commitment: "${cleanTitle}"`,
     outcome: 'executed',
     changedTarget: '.sovereign_state/assistant_followups.json',
-    provenance: input.source || 'assistant_tool'
+    provenance: input.source || 'assistant_tool',
+    receiptCategory: 'workspace_mutation',
+    customBaseDir
   });
 
   const commitment: AssistantCommitment = {
@@ -974,6 +1018,9 @@ function isStepStandingPolicyAutoRunnable(
   policy: ReturnType<typeof loadStandingPermissionPolicy>
 ): boolean {
   if (step.requiresApproval) return false;
+  if (step.policyDecision === 'allow' && typeof step.notes === 'string' && step.notes.startsWith('Owner clarified:')) {
+    return true;
+  }
   const tier = classifyToolTier(step.toolName, step.toolArgs);
   if (tier === 'explicit_approval_external') return false;
   const override = policy.toolOverrides[step.toolName];
@@ -1347,8 +1394,9 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
     c.nextCheckAt = new Date(nowMs + 10 * 60 * 1000).toISOString();
 
     if (c.status !== 'dismissed') {
+      const stateBucket = c.status === 'completed' ? 'completed' : c.status === 'needs_attention' ? 'needs_attention' : 'active';
       const noticeRes = upsertNoticeInStore(store, {
-        dedupeKey: `followup_due:${c.id}:v${c.checkCount}`,
+        dedupeKey: `followup_due:${c.id}:${stateBucket}`,
         category: c.status === 'completed' ? 'followup_completed' : 'followup_due',
         severity: c.status === 'completed' ? 'info' : 'attention',
         title: `${c.status === 'completed' ? 'Followed through' : c.status === 'in_progress' ? 'Progressing internally' : 'Follow-up ready'}: ${c.title.slice(0, 72)}`,
@@ -1601,7 +1649,7 @@ export function getAssistantBriefingSnapshot(
     channels: {
       gmailConnected,
       androidPairedCount: androidStatus.pairedDevicesCount,
-      twilioConfigured: commStatus.sms.configured,
+      smsConfigured: commStatus.sms.configured,
       recentInboundSms,
       recentFailedCommsCount
     },

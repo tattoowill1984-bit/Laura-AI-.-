@@ -122,6 +122,8 @@ let queueWakeHandler: (() => void) | null = null;
 let isExecutingPulse = false;
 let isShuttingDown = false;
 let activeGoogleTokenProvider: (() => string | null) | null = null;
+let lastSelfHealCycleAtMs = 0;
+const SELF_HEAL_COOLDOWN_MS = 300_000;
 const activeQueueWorkers = new Set<string>();
 
 function resolveExecutivePaths(customBaseDir?: string): { baseDir: string; filePath: string } {
@@ -191,11 +193,11 @@ export function getUnifiedExecutiveState(customBaseDir?: string): UnifiedExecuti
   const data = loadPersistedExecutiveData(customBaseDir);
   const awareness = getLiveSelfAwarenessState();
   const contradiction = getContradictionKernelStatus();
-  const proactive = getProactiveEngineStatus();
+  const proactive = getProactiveEngineStatus(customBaseDir);
   const web = getInternetGatewayStatus();
   const webLogs = getWebAuditLogs(15);
   const foundational = FOUNDATIONAL_ARCHITECTURE;
-  const sovereignMemories = getLongTermMemory();
+  const sovereignMemories = getLongTermMemory(customBaseDir);
   const llmState = loadLlmConnectionState(customBaseDir);
   const activeHealthRec =
     llmState.health?.[llmState.activeCandidateId] || llmState.health?.[llmState.activeEngineId];
@@ -205,10 +207,10 @@ export function getUnifiedExecutiveState(customBaseDir?: string): UnifiedExecuti
   const heap = awareness.computationalTelemetry.memoryDynamics;
   const heapHealth = heap.gcPressureStatus === 'nominal' ? 100 : heap.gcPressureStatus === 'elevated' ? 85 : 60;
   const contradictionHealth = contradiction.enabled
-    ? Math.max(70, 100 - contradiction.metrics.activeBranchesCount * 4)
-    : 70;
+    ? Math.max(0, 100 - contradiction.metrics.activeBranchesCount * 4)
+    : 0;
   const proactiveHealth =
-    proactive.metrics.totalAnticipated === 0 ? 95 : Math.max(60, proactive.metrics.autonomousSuccessRate);
+    proactive.metrics.totalAnticipated === 0 ? 100 : Math.round(proactive.metrics.autonomousSuccessRate);
 
   const webPolicyActive = web.ethicalBrowsing.robotsTxtEnforced && web.dataPrivacy.ssrfProtectionActive;
   const blockedOrFailedWeb = webLogs.filter(
@@ -216,27 +218,31 @@ export function getUnifiedExecutiveState(customBaseDir?: string): UnifiedExecuti
   ).length;
   const webFailureRate = webLogs.length > 0 ? blockedOrFailedWeb / webLogs.length : 0;
   const webHealth = webPolicyActive
-    ? Math.max(65, Math.round(100 - webFailureRate * 30))
-    : 65;
+    ? Math.max(0, Math.round(100 - webFailureRate * 100))
+    : 0;
 
   const enginesAvailable = listReasoningEngines().filter((e) => e.available).length;
   const llmHealthBonus =
     activeHealthStatus === 'connected'
       ? 100
       : activeHealthStatus === 'degraded'
-      ? 72
+      ? 70
       : activeHealthStatus === 'disconnected'
-      ? 50
-      : Math.min(92, 65 + enginesAvailable * 7);
-  const foundationalHealth = enginesAvailable === 0 ? 40 : llmHealthBonus;
+      ? 25
+      : Math.min(100, Math.round((enginesAvailable / 4) * 100));
+  const foundationalHealth = enginesAvailable === 0 ? 0 : llmHealthBonus;
 
-  const manifestValid = verifyIdentityManifestChain().valid;
-  const journalValid = verifyHistoricalJournalChain().valid;
-  const defenseActive = getDefenseState().canaryIntact;
+  const manifestPaths = customBaseDir
+    ? {
+        jsonPath: path.join(path.resolve(customBaseDir), 'identity_manifest.json'),
+        mdPath: path.join(path.resolve(customBaseDir), 'IDENTITY.md')
+      }
+    : undefined;
+  const manifestValid = verifyIdentityManifestChain(manifestPaths).valid;
+  const journalValid = verifyHistoricalJournalChain(customBaseDir).valid;
+  const defenseActive = getDefenseState(customBaseDir).canaryIntact;
   const sovereignHealth =
-    manifestValid && journalValid && defenseActive
-      ? Math.min(100, Math.max(75, 80 + sovereignMemories.length))
-      : 55;
+    (manifestValid ? 35 : 0) + (journalValid ? 35 : 0) + (defenseActive ? 30 : 0);
 
   const compositeHealth = Math.round(
     (heapHealth + contradictionHealth + proactiveHealth + webHealth + foundationalHealth + sovereignHealth) / 6
@@ -786,9 +792,10 @@ export async function executeAutonomousBackgroundPulse(
       }
     }
 
-    if (!options.customBaseDir) {
+    if (!options.customBaseDir && (nowMs - lastSelfHealCycleAtMs >= SELF_HEAL_COOLDOWN_MS)) {
       try {
         selfHealCycle();
+        lastSelfHealCycleAtMs = nowMs;
       } catch (healErr) {
         console.warn('[AutonomousExecutive] Self-heal cycle warning:', healErr);
       }
@@ -1100,10 +1107,16 @@ export async function executeAutonomousBackgroundPulse(
       }
     }
 
-    const manifestValid = verifyIdentityManifestChain().valid;
-    const journalValid = verifyHistoricalJournalChain().valid;
-    const defenseState = getDefenseState();
-    const recentReceipts = getActionReceipts(25);
+    const manifestPaths = options.customBaseDir
+      ? {
+          jsonPath: path.join(path.resolve(options.customBaseDir), 'identity_manifest.json'),
+          mdPath: path.join(path.resolve(options.customBaseDir), 'IDENTITY.md')
+        }
+      : undefined;
+    const manifestValid = verifyIdentityManifestChain(manifestPaths).valid;
+    const journalValid = verifyHistoricalJournalChain(options.customBaseDir).valid;
+    const defenseState = getDefenseState(options.customBaseDir);
+    const recentReceipts = getActionReceipts(25, options.customBaseDir);
     const failedReceipts = recentReceipts.filter((r) => r.outcome === 'failed').length;
     const receiptSuccessRate = recentReceipts.length > 0
       ? (recentReceipts.length - failedReceipts) / recentReceipts.length
@@ -1144,7 +1157,7 @@ export async function executeAutonomousBackgroundPulse(
         Math.round(
           (manifestValid ? 35 : 0) +
             (journalValid ? 35 : 0) +
-            (defenseState.canaryIntact && !defenseState.containmentActive ? 20 : 5) +
+            (defenseState.canaryIntact && !defenseState.containmentActive ? 20 : 0) +
             receiptSuccessRate * 10
         )
       )

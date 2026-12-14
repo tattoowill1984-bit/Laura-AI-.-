@@ -45,7 +45,7 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
 
   it('1. Sovereign Spine routes all domains to active gemini-4-hydrogen and rejects retired models', () => {
     assert.equal(PRIMARY_CLOUD_MODEL, 'gemini-4-hydrogen');
-    assert.equal(FALLBACK_CLOUD_MODEL, 'gemini-3.1-flash-lite');
+    assert.equal(FALLBACK_CLOUD_MODEL, 'gemini-3.5-flash-lite');
 
     for (const [prompt, hasAtt] of [
       ['Inspect this image attachment', true],
@@ -63,7 +63,7 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
     assert.equal(scores['gemini-flash-latest'], undefined);
 
     const top = getNASTopModel();
-    assert.ok(top === 'gemini-4-hydrogen' || top === 'gemini-3.1-flash-lite');
+    assert.ok(top === 'gemini-4-hydrogen' || top === 'gemini-3.5-flash-lite');
   });
 
   it('2. Gemini Quota Guard distinguishes non-mutating detection from cooldown activation', () => {
@@ -82,7 +82,7 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
     assert.equal(isGeminiQuotaExhausted(), false);
   });
 
-  it('3. Swappable Engine cascades Tier 1 (gemini-4-hydrogen) -> Tier 2 (gemini-3.1-flash-lite) with history preserved', async () => {
+  it('3. Swappable Engine cascades Tier 1 (gemini-4-hydrogen) -> Tier 2 (gemini-3.5-flash-lite) with history preserved', async () => {
     const calledModels: string[] = [];
     let sawHistory = false;
 
@@ -112,11 +112,11 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
       ]
     });
 
-    assert.deepEqual(calledModels, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+    assert.deepEqual(calledModels, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
     assert.equal(sawHistory, true);
-    assert.equal(res.modelUsed, 'gemini-3.1-flash-lite');
+    assert.equal(res.modelUsed, 'gemini-3.5-flash-lite');
     assert.equal(res.usedFallback, true);
-    assert.deepEqual(res.fallbackChain, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+    assert.deepEqual(res.fallbackChain, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
     assert.equal(res.responseText, 'Verified fallback answer from Flash-Lite.');
   });
 
@@ -238,6 +238,7 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
     });
     assert.ok(!binaryNotice.toLowerCase().includes('api key'));
     assert.ok(binaryNotice.includes('diagram.png'));
+    assert.ok(binaryNotice.includes('Visual Limitation'));
 
     const foundational = await runFoundationalInference('Verify logical consistency', {
       mode: 'reasoning',

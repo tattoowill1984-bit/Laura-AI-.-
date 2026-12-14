@@ -10,14 +10,14 @@ import { appendHistoricalEntry } from './open_memory_store.js';
 const SECRET_OR_PRIVATE_DISCLOSURE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   { label: 'Google/Gemini API Key', regex: /\bAIza[0-9A-Za-z\-_]{20,}\b/ },
   { label: 'OpenAI/Bearer API Secret', regex: /\bsk-[A-Za-z0-9\-_]{16,}\b/ },
-  { label: 'Twilio Auth/Account Secret', regex: /\b(?:AC|SK)[a-f0-9]{32}\b/i },
+  { label: 'Account/Token Hex Secret', regex: /\b(?:AC|SK)[a-f0-9]{32}\b/i },
   {
     label: 'Explicit Secret or Passcode Assignment',
     regex: /\b(?:api[_-]?key|auth[_-]?token|bridge[_-]?token|owner[_-]?passcode|private[_-]?key|password|secret)\s*[:=]\s*[^\s]{6,}/i
   },
   {
     label: 'Private Environment File Dump',
-    regex: /\b(?:GEMINI_API_KEY|TWILIO_AUTH_TOKEN|OPENAI_API_KEY|LARUA_BRIDGE_API_KEY|LARUA_OWNER_PASSCODE|LARUA_GAS_RELAY_SECRET)\s*=/
+    regex: /\b(?:GEMINI_API_KEY|OPENAI_API_KEY|LARUA_BRIDGE_API_KEY|LARUA_OWNER_PASSCODE|LARUA_GAS_RELAY_SECRET|TELEGRAM_BOT_TOKEN)\s*=/
   }
 ];
 
@@ -40,6 +40,11 @@ export function detectSensitiveDisclosure(text: string): string | null {
     }
   }
   return null;
+}
+
+export function detectFinancialOrLegalCommitment(text: string): boolean {
+  if (!text) return false;
+  return FINANCIAL_OR_LEGAL_COMMITMENT_PATTERN.test(text);
 }
 
 /**
@@ -127,11 +132,11 @@ export function evaluateAssistantActionJudgment(
     reason =
       'Financial commitments, payments, or legally binding terms will not be sent autonomously without direct user instruction.';
     riskLevel = 'high';
-  } else if (consequenceLevel === 'irreversible_or_financial' && input.explicitUserRequest && confidence < 0.92) {
+  } else if (consequenceLevel === 'irreversible_or_financial' && !input.confirmedFinancialCommitment) {
     verdict = 'ask_clarification';
     reason =
-      'Outbound message appears to carry financial or binding commitments; verify exact terms and recipient before sending.';
-    clarifyingQuestion = `Please confirm the exact recipient (${input.targetRecipient || 'unspecified'}) and final commitment details before I send this.`;
+      'Action appears to carry financial or legally binding commitments; explicit confirmation of terms and recipient is required before executing.';
+    clarifyingQuestion = `Please explicitly confirm the exact recipient (${input.targetRecipient || 'unspecified'}) and financial/legal commitment details before I proceed.`;
     riskLevel = 'high';
   }
   // 2. Clarification checks: missing/ambiguous target or low-confidence irreversible outbound action
@@ -195,7 +200,8 @@ export function evaluateAssistantActionJudgment(
       summary: `Judgment [${verdict.toUpperCase()}] for ${input.actionType}: ${reason}`,
       outcome: verdict === 'act_now' ? 'executed' : verdict === 'decline' ? 'blocked' : 'skipped',
       reasonIfBlocked: verdict === 'act_now' ? undefined : reason,
-      provenance: 'Pre-action assistant judgment evaluation'
+      provenance: 'Pre-action assistant judgment evaluation',
+      customBaseDir: input.customBaseDir
     });
     receiptId = receipt.id;
 

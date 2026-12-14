@@ -19,6 +19,7 @@ import {
   KnowledgeBaseStats
 } from './src/types.js';
 import { remember, setWorkingMemory } from './unified_memory_service.js';
+import { withCenturyMemory, nowUtcTs } from './century_memory.js';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const KB_FILE_PATH = path.join(STORAGE_PATH, 'knowledge_base.json');
@@ -831,6 +832,17 @@ export function deleteKnowledgeItem(id: string): boolean {
   store.items = store.items.filter(i => i.id !== id);
   if (store.items.length !== initialLen) {
     saveKnowledgeBase(store);
+    try {
+      withCenturyMemory(undefined, (century) => {
+        const recId = `KB-${id}`;
+        const rec = century.readRecord(recId);
+        if (rec && !rec.quarantinedAt) {
+          century.quarantineRecord(recId, nowUtcTs(), `Deleted knowledge item ${id}`, 'persistent_knowledge_base');
+        }
+      });
+    } catch {
+      // non-fatal
+    }
     return true;
   }
   return false;

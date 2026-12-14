@@ -18,8 +18,10 @@ import { sanitizeMemoryContent } from './larua_memory_engine.js';
 import {
   classifyProviderError,
   getLastGeminiProviderStatus,
+  getModelCooldownRemainingSec,
   getQuotaRemainingCooldownSec,
   isGeminiQuotaExhausted,
+  isModelInCooldown,
   isQuotaError,
   recordGeminiProviderStatus,
   recordGeminiQuotaError,
@@ -30,10 +32,25 @@ import {
 
 export const VALID_REASONING_ENGINES: ReasoningEngineId[] = [
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
   'local-openai-compatible',
   'deterministic-manifest-engine'
 ];
+
+export function normalizeLegacyEngineId(raw: unknown): ReasoningEngineId | undefined {
+  if (raw === 'gemini-3.1-flash-lite') return 'gemini-3.5-flash-lite';
+  if (typeof raw === 'string' && VALID_REASONING_ENGINES.includes(raw as ReasoningEngineId)) {
+    return raw as ReasoningEngineId;
+  }
+  return undefined;
+}
+
+function normalizeLegacyModelName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return trimmed === 'gemini-3.1-flash-lite' ? 'gemini-3.5-flash-lite' : trimmed;
+}
 
 function readStoredConnectionPrefs(customBaseDir?: string): {
   fallbackOrder: ReasoningEngineId[];
@@ -50,15 +67,17 @@ function readStoredConnectionPrefs(customBaseDir?: string): {
     }
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     const validOrder = Array.isArray(parsed.fallbackOrder)
-      ? parsed.fallbackOrder.filter((id: any) => VALID_REASONING_ENGINES.includes(id))
+      ? parsed.fallbackOrder
+          .map((id: any) => normalizeLegacyEngineId(id))
+          .filter((id: any): id is ReasoningEngineId => Boolean(id))
       : [];
     const fallbackOrder: ReasoningEngineId[] =
       validOrder.length > 0 ? Array.from(new Set(validOrder)) : defaultOrder;
     return {
       fallbackOrder,
       autoFallbackEnabled: typeof parsed.autoFallbackEnabled === 'boolean' ? parsed.autoFallbackEnabled : true,
-      activeEngineId: VALID_REASONING_ENGINES.includes(parsed.activeEngineId) ? parsed.activeEngineId : undefined,
-      activeModelName: typeof parsed.activeModelName === 'string' ? parsed.activeModelName : undefined,
+      activeEngineId: normalizeLegacyEngineId(parsed.activeEngineId),
+      activeModelName: normalizeLegacyModelName(parsed.activeModelName),
       activeLocalEndpoint: typeof parsed.activeLocalEndpoint === 'string' ? parsed.activeLocalEndpoint : undefined
     };
   } catch {
@@ -156,10 +175,10 @@ export function listReasoningEngines(options: { customLocalUrl?: string } = {}):
       availabilityReason: geminiAvailabilityReason
     },
     {
-      id: 'gemini-3.1-flash-lite',
-      label: 'Gemini 3.1 Flash Lite (Cloud Fast)',
+      id: 'gemini-3.5-flash-lite',
+      label: 'Gemini 3.5 Flash Lite (Cloud Fast)',
       providerType: 'cloud_gemini',
-      modelName: 'gemini-3.1-flash-lite',
+      modelName: 'gemini-3.5-flash-lite',
       available: hasGeminiKey && !geminiQuotaExhausted,
       availabilityReason: geminiAvailabilityReason
     },
@@ -195,8 +214,8 @@ export function listReasoningEngines(options: { customLocalUrl?: string } = {}):
 
 export function getActiveReasoningEngineId(customBaseDir?: string): ReasoningEngineId {
   const windowState = getWorkingWindow(customBaseDir);
-  const candidate = windowState.activeEngineId as ReasoningEngineId;
-  return VALID_REASONING_ENGINES.includes(candidate) ? candidate : 'gemini-4-hydrogen';
+  const candidate = normalizeLegacyEngineId(windowState.activeEngineId);
+  return candidate || 'gemini-4-hydrogen';
 }
 
 export function switchActiveReasoningEngine(
@@ -256,12 +275,18 @@ export function switchActiveReasoningEngine(
 function runDeterministicManifestSynthesis(
   prompt: string,
   retrieval: SixTierRetrievalResult,
-  manifestContext: string
+  manifestContext: string,
+  attachments?: OpenAiAttachmentInput[]
 ): string {
   const sections: string[] = [];
   sections.push(
-    `Response from Larua (Engine: deterministic-manifest-engine, grounded strictly in externalized Identity Manifest & 6-tier open memory):`
+    `Response from Larua (Engine: deterministic-manifest-engine, grounded strictly in externalized Identity Manifest & 6-tier open memory — not live generative inference):`
   );
+  if (Array.isArray(attachments) && attachments.some((att) => /^image\//i.test(String(att?.mimeType || '')))) {
+    sections.push(
+      `Visual Limitation: ${attachments.filter((att) => /^image\//i.test(String(att?.mimeType || ''))).length} image attachment(s) received, but Larua Local Core (deterministic-manifest-engine) cannot inspect pixel contents because multimodal cloud/local vision engines were unavailable for this turn.`
+    );
+  }
 
   const lower = prompt.toLowerCase();
   if (/who are you|identity|what are you|name/i.test(lower)) {
@@ -351,6 +376,7 @@ export interface SwappableTurnInput {
   localModelOverride?: string;
   localApiKeyOverride?: string;
   history?: Array<{ role: string; content: string }>;
+  attachments?: OpenAiAttachmentInput[];
   systemInstructionOverride?: string;
   allowFallback?: boolean;
 }
@@ -378,9 +404,8 @@ export function resolveGeminiCandidateModels(options: {
 }): string[] {
   const defaultModels = [
     'gemini-4-hydrogen',
-    'gemini-3.1-flash-lite',
-    'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
+    'gemini-3.5-flash',
     'gemini-3.6-flash'
   ];
   const isValidGeminiModel = (m?: string): m is string =>
@@ -388,24 +413,26 @@ export function resolveGeminiCandidateModels(options: {
       m &&
         m.startsWith('gemini-') &&
         !isCredentialLikeModelValue(m) &&
-        !/gemini-1\.5|gemini-2\.0|gemini-2\.5-flash/i.test(m)
+        !/gemini-1\.5|gemini-2\.0|gemini-2\.5-flash|gemini-3\.1-flash-lite/i.test(m)
     );
 
+  const normalizedRequested = normalizeLegacyEngineId(options.requestedEngineId);
+  const normalizedActiveModel = normalizeLegacyModelName(options.activeModelName);
   const primaryList: string[] = [];
   if (
-    options.requestedEngineId === 'gemini-3.1-flash-lite' ||
-    options.requestedEngineId === 'gemini-4-hydrogen'
+    normalizedRequested === 'gemini-3.5-flash-lite' ||
+    normalizedRequested === 'gemini-4-hydrogen'
   ) {
-    primaryList.push(options.requestedEngineId);
+    primaryList.push(normalizedRequested);
   } else if (
     (options.activeEngineProfile === 'gemini-4-hydrogen' ||
-      options.activeEngineProfile === 'gemini-3.1-flash-lite') &&
-    isValidGeminiModel(options.activeModelName)
+      options.activeEngineProfile === 'gemini-3.5-flash-lite') &&
+    isValidGeminiModel(normalizedActiveModel)
   ) {
-    primaryList.push(options.activeModelName);
+    primaryList.push(normalizedActiveModel);
   } else if (
     options.activeEngineProfile === 'gemini-4-hydrogen' ||
-    options.activeEngineProfile === 'gemini-3.1-flash-lite'
+    options.activeEngineProfile === 'gemini-3.5-flash-lite'
   ) {
     primaryList.push(options.activeEngineProfile);
   }
@@ -414,12 +441,14 @@ export function resolveGeminiCandidateModels(options: {
     return primaryList.length > 0 ? Array.from(new Set(primaryList)) : ['gemini-4-hydrogen'];
   }
 
-  const configuredGeminiFallbacks = (options.fallbackOrder || []).filter(
-    (id): id is 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite' =>
-      id === 'gemini-4-hydrogen' || id === 'gemini-3.1-flash-lite'
-  );
+  const configuredGeminiFallbacks = (options.fallbackOrder || [])
+    .map((id) => normalizeLegacyEngineId(id))
+    .filter(
+      (id): id is 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite' =>
+        id === 'gemini-4-hydrogen' || id === 'gemini-3.5-flash-lite'
+    );
   const validDiscovered = Array.isArray(options.discoveredModels)
-    ? options.discoveredModels.filter((m) => isValidGeminiModel(m))
+    ? options.discoveredModels.map((m) => normalizeLegacyModelName(m)).filter((m): m is string => isValidGeminiModel(m))
     : [];
   const validNas = isValidGeminiModel(options.nasTopModel) ? [options.nasTopModel] : [];
 
@@ -502,16 +531,36 @@ export async function executeGeminiStreamingTurn(
   const quotaFailedModels = new Set<string>();
   let lastQuotaErr: unknown = null;
 
-  for (let i = 0; i < candidateModels.length; i++) {
+  const uniqueModels = Array.from(new Set(candidateModels));
+  const cooledOut: string[] = [];
+  const activeCandidates: string[] = [];
+  for (const m of uniqueModels) {
+    if (isModelInCooldown(m)) {
+      cooledOut.push(m);
+      failures.push({
+        category: 'temporary_outage',
+        provider: 'Google Gemini',
+        model: m,
+        summary: `Skipped ${m} during active per-model cooldown (${getModelCooldownRemainingSec(m)}s remaining).`,
+        retryable: true,
+        retryAfterSec: getModelCooldownRemainingSec(m)
+      });
+    } else {
+      activeCandidates.push(m);
+    }
+  }
+  const modelsToRun = activeCandidates.length > 0 ? activeCandidates : cooledOut;
+
+  for (let i = 0; i < modelsToRun.length; i++) {
     if (isClientDisconnected?.() || streamedSuccessfully) break;
 
-    const model = candidateModels[i];
+    const model = modelsToRun[i];
     const stepStart = Date.now();
     const useModelConfig: Record<string, any> = model.startsWith('gemini-4-')
       ? { thinkingConfig: { thinkingLevel } }
       : { temperature };
     const nextFallbackTarget =
-      candidateModels[i + 1] ||
+      modelsToRun[i + 1] ||
       (hasOpenAiCompatibleConfigured ? 'local-openai-compatible' : 'Larua Local Core');
 
     // Step A: Attempt with Google Search Grounding if appropriate
@@ -852,12 +901,51 @@ export async function executeGeminiStreamingTurn(
   };
 }
 
+function buildGeminiUserParts(prompt: string, attachments?: OpenAiAttachmentInput[]): any[] {
+  const parts: any[] = [];
+  if (Array.isArray(attachments)) {
+    for (const att of attachments.slice(0, 8)) {
+      if (!att || !att.data || !att.mimeType) continue;
+      const cleanMime = String(att.mimeType).split(';')[0].trim().toLowerCase();
+      const normalizedMime = cleanMime === 'image/jpg' ? 'image/jpeg' : cleanMime;
+      const cleanBase64 = att.data.includes('base64,') ? att.data.split('base64,')[1] : att.data;
+      if (!cleanBase64 || cleanBase64.length > 14 * 1024 * 1024) continue;
+      if (
+        SAFE_OPENAI_RASTER_MIMES.has(normalizedMime) ||
+        normalizedMime.startsWith('audio/') ||
+        normalizedMime === 'application/pdf'
+      ) {
+        parts.push({
+          inlineData: {
+            mimeType: normalizedMime,
+            data: cleanBase64.trim()
+          }
+        });
+      } else if (
+        normalizedMime.startsWith('text/') ||
+        normalizedMime === 'application/json' ||
+        normalizedMime === 'image/svg+xml'
+      ) {
+        try {
+          const decoded = Buffer.from(cleanBase64.trim(), 'base64').toString('utf8').slice(0, 12000);
+          parts.push({ text: `[Attached file "${att.name || 'document'}" (${normalizedMime})]\n${decoded}` });
+        } catch {
+          // ignore undecodable attachment
+        }
+      }
+    }
+  }
+  parts.push({ text: prompt });
+  return parts;
+}
+
 async function callGeminiWithFallback(
   geminiCandidates: string[],
   prompt: string,
   systemInstruction: string,
   geminiClient?: GoogleGenAI | null,
-  history?: Array<{ role: string; content: string }>
+  history?: Array<{ role: string; content: string }>,
+  attachments?: OpenAiAttachmentInput[]
 ): Promise<{
   result: { modelUsed: string; text: string } | null;
   failures: ClassifiedProviderError[];
@@ -903,24 +991,41 @@ async function callGeminiWithFallback(
     };
   }
 
-  const contents =
-    Array.isArray(history) && history.length > 0
-      ? [
-          ...history
-            .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
-            .slice(-12)
-            .map((m) => ({
-              role: m.role === 'model' || m.role === 'assistant' ? 'model' : 'user',
-              parts: [{ text: m.content }]
-            })),
-          { role: 'user', parts: [{ text: prompt }] }
-        ]
-      : prompt;
+  const userParts = buildGeminiUserParts(prompt, attachments);
+  const hasHistory = Array.isArray(history) && history.length > 0;
+  const contents = hasHistory
+    ? [
+        ...history
+          .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
+          .slice(-12)
+          .map((m) => ({
+            role: m.role === 'model' || m.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: m.content }]
+          })),
+        { role: 'user', parts: userParts }
+      ]
+    : userParts.length > 1
+    ? [{ role: 'user', parts: userParts }]
+    : prompt;
 
   const quotaFailures: unknown[] = [];
   const failures: ClassifiedProviderError[] = [];
+  const uniqueCandidates = Array.from(new Set(geminiCandidates));
+  const runnable = uniqueCandidates.filter((m) => geminiClient || !isModelInCooldown(m));
+  for (const skipped of uniqueCandidates) {
+    if (!geminiClient && isModelInCooldown(skipped)) {
+      failures.push({
+        category: 'temporary_outage',
+        provider: 'Google Gemini',
+        model: skipped,
+        summary: `Skipped ${skipped} during active per-model cooldown (${getModelCooldownRemainingSec(skipped)}s remaining).`,
+        retryable: true,
+        retryAfterSec: getModelCooldownRemainingSec(skipped)
+      });
+    }
+  }
 
-  for (const model of geminiCandidates) {
+  for (const model of runnable) {
     try {
       const config: Record<string, any> = {
         systemInstruction,
@@ -953,11 +1058,14 @@ async function callGeminiWithFallback(
       if (classified.category === 'quota_exhausted') {
         quotaFailures.push(err);
       }
+      if (classified.category === 'auth_failure') {
+        break;
+      }
       // Cascade cleanly to next Gemini model tier
     }
   }
 
-  if (!geminiClient && quotaFailures.length >= geminiCandidates.length && quotaFailures.length > 0) {
+  if (!geminiClient && runnable.length > 0 && quotaFailures.length >= runnable.length && quotaFailures.length > 0) {
     recordGeminiQuotaError(quotaFailures[quotaFailures.length - 1]);
   }
   return { result: null, failures };
@@ -1219,7 +1327,7 @@ export async function executeSwappableReasoningTurn(
 ): Promise<SwappableTurnOutput> {
   const start = Date.now();
   const prefs = readStoredConnectionPrefs(input.customBaseDir);
-  const targetEngine = input.engineId || getActiveReasoningEngineId(input.customBaseDir);
+  const targetEngine = normalizeLegacyEngineId(input.engineId) || getActiveReasoningEngineId(input.customBaseDir);
   const allowFallback = typeof input.allowFallback === 'boolean' ? input.allowFallback : prefs.autoFallbackEnabled;
   const effectiveLocalEndpoint =
     input.localEndpointOverride ||
@@ -1262,23 +1370,20 @@ export async function executeSwappableReasoningTurn(
       const baseSynthesis = runDeterministicManifestSynthesis(
         input.prompt,
         retrieval,
-        retrieval.promptContextBlock
+        retrieval.promptContextBlock,
+        input.attachments
       );
       const failureCategory: ProviderFailureCategory =
         targetEngine === 'deterministic-manifest-engine'
           ? 'local_deterministic'
           : diagnosticFailures[0]?.category || 'disconnected';
-      const diagHeader =
-        targetEngine !== 'deterministic-manifest-engine' && diagnosticFailures.length > 0
-          ? `[Fallback Notice — ${failureCategory.replace(/_/g, ' ')}: ${diagnosticFailures.map((f) => `${f.provider}${f.model ? ` (${f.model})` : ''}: ${f.summary}`).join(' | ')}]\n\n`
-          : '';
       return {
         engineId: targetEngine === 'deterministic-manifest-engine' ? 'deterministic-manifest-engine' : targetEngine,
         modelUsed:
           targetEngine === 'deterministic-manifest-engine'
             ? 'deterministic-manifest-v1'
             : `${targetEngine} (offline-manifest-fallback:${failureCategory})`,
-        responseText: `${diagHeader}${baseSynthesis}`,
+        responseText: baseSynthesis,
         retrieval,
         latencyMs: Date.now() - start,
         usedFallback: targetEngine !== 'deterministic-manifest-engine',
@@ -1288,7 +1393,7 @@ export async function executeSwappableReasoningTurn(
       };
     }
 
-    if (engineCandidate === 'gemini-4-hydrogen' || engineCandidate === 'gemini-3.1-flash-lite') {
+    if (engineCandidate === 'gemini-4-hydrogen' || engineCandidate === 'gemini-3.5-flash-lite') {
       const preferredModel =
         engineCandidate === prefs.activeEngineId &&
         prefs.activeModelName &&
@@ -1298,11 +1403,8 @@ export async function executeSwappableReasoningTurn(
           : engineCandidate;
       const geminiModels: string[] =
         preferredModel !== engineCandidate ? [preferredModel, engineCandidate] : [engineCandidate];
-      if (
-        allowFallback &&
-        engineCandidate === 'gemini-3.1-flash-lite'
-      ) {
-        for (const extraModel of ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash']) {
+      if (allowFallback && engineCandidate === 'gemini-3.5-flash-lite') {
+        for (const extraModel of ['gemini-3.5-flash', 'gemini-3.6-flash']) {
           if (!geminiModels.includes(extraModel)) {
             geminiModels.push(extraModel);
           }
@@ -1313,7 +1415,8 @@ export async function executeSwappableReasoningTurn(
         input.prompt,
         systemInstruction,
         input.geminiClient,
-        input.history
+        input.history,
+        input.attachments
       );
       if (gemAttempt.failures.length > 0) {
         diagnosticFailures.push(...gemAttempt.failures);
@@ -1321,7 +1424,7 @@ export async function executeSwappableReasoningTurn(
       const gemRes = gemAttempt.result;
       if (gemRes) {
         const resolvedEngineId: ReasoningEngineId =
-          gemRes.modelUsed === 'gemini-3.1-flash-lite' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+          gemRes.modelUsed === 'gemini-3.5-flash-lite' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
         if (resolvedEngineId !== targetEngine) fallbackChain.push(resolvedEngineId);
         return {
           engineId: resolvedEngineId,
@@ -1349,7 +1452,8 @@ export async function executeSwappableReasoningTurn(
           localEndpointOverride: effectiveLocalEndpoint,
           localModelOverride: effectiveLocalModel,
           localApiKeyOverride: input.localApiKeyOverride,
-          history: input.history
+          history: input.history,
+          attachments: input.attachments
         });
         if (localRes) {
           if (targetEngine !== 'local-openai-compatible') {
@@ -1392,23 +1496,20 @@ export async function executeSwappableReasoningTurn(
   const responseText = runDeterministicManifestSynthesis(
     input.prompt,
     retrieval,
-    retrieval.promptContextBlock
+    retrieval.promptContextBlock,
+    input.attachments
   );
   const failureCategory: ProviderFailureCategory =
     targetEngine === 'deterministic-manifest-engine'
       ? 'local_deterministic'
       : diagnosticFailures[0]?.category || 'disconnected';
-  const diagHeader =
-    targetEngine !== 'deterministic-manifest-engine' && diagnosticFailures.length > 0
-      ? `[Fallback Notice — ${failureCategory.replace(/_/g, ' ')}: ${diagnosticFailures.map((f) => `${f.provider}${f.model ? ` (${f.model})` : ''}: ${f.summary}`).join(' | ')}]\n\n`
-      : '';
   return {
     engineId: targetEngine === 'deterministic-manifest-engine' ? 'deterministic-manifest-engine' : targetEngine,
     modelUsed:
       targetEngine === 'deterministic-manifest-engine'
         ? 'deterministic-manifest-v1'
         : `${targetEngine} (offline-manifest-fallback:${failureCategory})`,
-    responseText: `${diagHeader}${responseText}`,
+    responseText,
     retrieval,
     latencyMs: Date.now() - start,
     usedFallback: targetEngine !== 'deterministic-manifest-engine',

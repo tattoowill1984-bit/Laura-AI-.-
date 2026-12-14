@@ -1,6 +1,6 @@
 {
-  "name": "LUNA AI",
-  "description": "Autonomous AI entity featuring Objective-Driven Execution, Deep Capabilities, Decisive Autonomy, Real-Time Web & Memory Access, Proactive Task Anticipation, and Unified Communications Engine.",
+  "name": "LARUA AI",
+  "description": "Autonomous Personal AI Assistant for reminders, scheduling, memory, communications, and research.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

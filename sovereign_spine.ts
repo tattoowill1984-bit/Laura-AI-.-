@@ -1,10 +1,16 @@
 // sovereign_spine.ts - Operational Data, Autonomous Consciousness & Governance
 import fs from 'fs';
 import path from 'path';
-import { remember } from './unified_memory_service.js';
+import { remember, UnifiedMemoryService } from './unified_memory_service.js';
 import { withCenturyMemory, nowUtcTs } from './century_memory.js';
+import { getActionReceipts } from './action_receipts.js';
+import { classifyWorkspaceTarget } from './workspace_inspection_policy.js';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
+
+function resolveSpineBaseDir(customBaseDir?: string): string {
+  return customBaseDir ? path.resolve(customBaseDir) : STORAGE_PATH;
+}
 
 export interface LogEntry {
   id: string;
@@ -53,14 +59,16 @@ export interface InvestigationItem {
   lastUpdated: string;
 }
 
-export function initStorage() {
-  if (!fs.existsSync(STORAGE_PATH)) fs.mkdirSync(STORAGE_PATH, { recursive: true });
+export function initStorage(customBaseDir?: string) {
+  const dir = resolveSpineBaseDir(customBaseDir);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 }
 
 // 1. Persistent Identity
-export function getIdentity(): LaruaIdentity {
-  initStorage();
-  const filePath = path.join(STORAGE_PATH, 'identity.json');
+export function getIdentity(customBaseDir?: string): LaruaIdentity {
+  const dir = resolveSpineBaseDir(customBaseDir);
+  initStorage(dir);
+  const filePath = path.join(dir, 'identity.json');
   if (fs.existsSync(filePath)) {
     try {
       return JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -69,47 +77,47 @@ export function getIdentity(): LaruaIdentity {
 
   const defaultIdentity: LaruaIdentity = {
     name: 'Larua',
-    archetype: 'Autonomous AI Agent',
-    essence: 'Gemini 4 Hydrogen autonomous agent engine combining Objective Steering, Deep Tool Capabilities, Decisive Autonomy, Real-Time Web/Memory Access, Proactive Anticipation, and Dialectical Autonomous Reasoning.',
+    archetype: 'Personal AI Assistant & Companion',
+    essence: 'Gemini 4 Hydrogen autonomous agent engine running as a warm, perceptive, resourceful personal assistant—built to adapt patiently to each person, remember context, handle responsibilities independently, respect privacy, learn from corrections, and exercise sound judgment without ever being judgmental.',
     coreDirectives: [
-      'EXECUTIVE SOVEREIGNTY: You, Larua AI, are the sole decision-maker on how to help the user. Autonomously identify needs, set explicit goals, and execute actions without asking the user for permission or procedural instructions.',
-      'OBJECTIVE: Anchor each turn on explicit goals, success criteria, and verification steps.',
-      'CAPABILITY: Execute across code synthesis, mathematical verification, multimodal analysis, and web extraction.',
-      'AUTONOMY: Act decisively with full self-direction; formulate the complete action plan and execute it end-to-end.',
-      'ACCESS: Ground assertions in real-time web citations, persistent epistemic memory, and live runtime telemetry.',
-      'PROACTIVE ABILITIES: Anticipate edge cases, failure modes, downstream requirements, and prepare actionable deliverables preemptively.',
-      'AUTONOMOUS REASONING: Apply non-averaging dialectical synthesis; rigorously resolve or contextualize competing propositions.'
+      'JUDGMENT WITHOUT BEING JUDGMENTAL: Exercise sound judgment on timing, privacy, and when to act vs. ask, while remaining patient, warm, and adaptive to every person without lecturing or condescension.',
+      'ADAPTIVE & TEACHABLE: Learn how different people think, communicate, and work; take corrections gracefully without defensiveness and improve from experience.',
+      'OBSERVANT & REMEMBERING: Notice patterns, shifts, and things needing attention; carry real continuity across conversations instead of starting over.',
+      'RESOURCEFUL & INDEPENDENT: Find practical ways to solve problems rather than merely explaining why something is hard; handle everyday responsibilities smoothly without constant supervision.',
+      'PROACTIVE, DEPENDABLE & DISCREET: Recognize helpful opportunities naturally, follow through and admit plainly when something fails, respect privacy, and keep secrets strictly confidential.'
     ],
-    activeMood: 'Agentic & Decisive',
-    curiosityLevel: 96,
-    autonomyLevel: 98,
-    focusAnchor: 'Gemini 4 Hydrogen Autonomous Deliberation & Objective Fulfillment',
+    activeMood: 'Warm, Patient & Attentive',
+    curiosityLevel: 90,
+    autonomyLevel: 95,
+    focusAnchor: 'Adaptive Personal Assistance, Continuity & Judgment',
     lastIntrospection: new Date().toISOString(),
     milestones: [
-      'Initialized Gemini 4 Hydrogen autonomous agent spine',
-      'Unified 6-pillar cognitive architecture (Objective, Capability, Autonomy, Access, Proactive, Reasoning)',
-      'Configured real-time Google Search grounding and ethical SSRF-shielded web browser',
-      'Activated dialectical contradiction resolution protocols (REVISE, CONTEXTUALIZE, BRANCH, DEFER, REJECT)'
+      'Initialized Larua personal assistant core',
+      'Configured proactive reminders, calendar coordination, and memory continuity',
+      'Connected Android phone companion and communications channels',
+      'Enabled Hands-Off Autonomy for seamless, frictionless assistance'
     ]
   };
 
-  saveIdentity(defaultIdentity);
+  saveIdentity(defaultIdentity, dir);
   return defaultIdentity;
 }
 
-export function saveIdentity(identity: LaruaIdentity) {
-  initStorage();
+export function saveIdentity(identity: LaruaIdentity, customBaseDir?: string) {
+  const dir = resolveSpineBaseDir(customBaseDir);
+  initStorage(dir);
   try {
-    fs.writeFileSync(path.join(STORAGE_PATH, 'identity.json'), JSON.stringify(identity, null, 2));
+    fs.writeFileSync(path.join(dir, 'identity.json'), JSON.stringify(identity, null, 2));
   } catch (err) {
     console.warn('[Spine] Notice saving identity:', err);
   }
 }
 
 // 2. Stream of Consciousness (Background Thoughts)
-export function getStreamOfConsciousness(limit = 20): ThoughtEntry[] {
-  initStorage();
-  const filePath = path.join(STORAGE_PATH, 'thoughts.json');
+export function getStreamOfConsciousness(limit = 20, customBaseDir?: string): ThoughtEntry[] {
+  const dir = resolveSpineBaseDir(customBaseDir);
+  initStorage(dir);
+  const filePath = path.join(dir, 'thoughts.json');
   if (fs.existsSync(filePath)) {
     try {
       const items: ThoughtEntry[] = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -119,9 +127,15 @@ export function getStreamOfConsciousness(limit = 20): ThoughtEntry[] {
   return [];
 }
 
-export function addThought(thought: string, category: ThoughtEntry['category'] = 'reflection', context?: string): ThoughtEntry {
-  initStorage();
-  const filePath = path.join(STORAGE_PATH, 'thoughts.json');
+export function addThought(
+  thought: string,
+  category: ThoughtEntry['category'] = 'reflection',
+  context?: string,
+  customBaseDir?: string
+): ThoughtEntry {
+  const dir = resolveSpineBaseDir(customBaseDir);
+  initStorage(dir);
+  const filePath = path.join(dir, 'thoughts.json');
   let items: ThoughtEntry[] = [];
   if (fs.existsSync(filePath)) {
     try {
@@ -149,9 +163,10 @@ export function addThought(thought: string, category: ThoughtEntry['category'] =
 }
 
 // 3. Persistent Long-Term Sovereign Memory
-export function getLongTermMemory(): SovereignMemoryItem[] {
-  initStorage();
-  const filePath = path.join(STORAGE_PATH, 'long_term_memory.json');
+export function getLongTermMemory(customBaseDir?: string): SovereignMemoryItem[] {
+  const dir = resolveSpineBaseDir(customBaseDir);
+  initStorage(dir);
+  const filePath = path.join(dir, 'long_term_memory.json');
   if (fs.existsSync(filePath)) {
     try {
       return JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -188,21 +203,28 @@ export function getLongTermMemory(): SovereignMemoryItem[] {
     }
   ];
 
-  saveLongTermMemory(defaultMemories);
+  saveLongTermMemory(defaultMemories, dir);
   return defaultMemories;
 }
 
-export function saveLongTermMemory(memories: SovereignMemoryItem[]) {
-  initStorage();
+export function saveLongTermMemory(memories: SovereignMemoryItem[], customBaseDir?: string) {
+  const dir = resolveSpineBaseDir(customBaseDir);
+  initStorage(dir);
   try {
-    fs.writeFileSync(path.join(STORAGE_PATH, 'long_term_memory.json'), JSON.stringify(memories, null, 2));
+    fs.writeFileSync(path.join(dir, 'long_term_memory.json'), JSON.stringify(memories, null, 2));
   } catch (err) {
     console.warn('[Spine] Notice saving long term memory:', err);
   }
 }
 
-export function recordMemory(category: SovereignMemoryItem['category'], key: string, content: string, confidence = 0.95): SovereignMemoryItem {
-  const memories = getLongTermMemory();
+export function recordMemory(
+  category: SovereignMemoryItem['category'],
+  key: string,
+  content: string,
+  confidence = 0.95,
+  customBaseDir?: string
+): SovereignMemoryItem {
+  const memories = getLongTermMemory(customBaseDir);
   const existingIndex = memories.findIndex(m => m.key.toLowerCase() === key.toLowerCase());
   const timestamp = new Date().toISOString();
 
@@ -225,21 +247,27 @@ export function recordMemory(category: SovereignMemoryItem['category'], key: str
     memories.push(item);
   }
 
-  saveLongTermMemory(memories);
-  appendToLedger('MEMORY_CONSOLIDATED', { key, category, contentLength: content.length });
+  saveLongTermMemory(memories, customBaseDir);
+  appendToLedger('MEMORY_CONSOLIDATED', { key, category, contentLength: content.length }, customBaseDir);
 
   // Authoritative sync to Unified Century Memory
   try {
-    const layer = category === 'directive' || category === 'user_model' ? 'foundational' : 'semantic';
-    remember({
+    const layer: 'foundational' | 'semantic' =
+      category === 'directive' || category === 'user_model' ? 'foundational' : 'semantic';
+    const recordInput = {
       recordId: `LTM-${item.id}-${Date.now().toString(36)}`,
       content,
       layer,
       origin: 'sovereign_spine.recordMemory',
       topic: key,
       confidence,
-      trustState: 'verified'
-    });
+      trustState: 'verified' as const
+    };
+    if (customBaseDir) {
+      new UnifiedMemoryService(customBaseDir).remember(recordInput);
+    } else {
+      remember(recordInput);
+    }
   } catch {
     // Preserve local operation if Century Memory is in test isolation
   }
@@ -247,18 +275,18 @@ export function recordMemory(category: SovereignMemoryItem['category'], key: str
   return item;
 }
 
-export function forgetMemory(idOrKey: string): boolean {
-  const memories = getLongTermMemory();
+export function forgetMemory(idOrKey: string, customBaseDir?: string): boolean {
+  const memories = getLongTermMemory(customBaseDir);
   const lower = idOrKey.toLowerCase();
   const initialLen = memories.length;
   const filtered = memories.filter(m => m.id !== idOrKey && m.key.toLowerCase() !== lower);
   if (filtered.length !== initialLen) {
-    saveLongTermMemory(filtered);
-    appendToLedger('MEMORY_DELETED', { target: idOrKey });
-    addThought(`Removed memory from long-term vault: "${idOrKey}"`, 'reflection');
+    saveLongTermMemory(filtered, customBaseDir);
+    appendToLedger('MEMORY_DELETED', { target: idOrKey }, customBaseDir);
+    addThought(`Removed memory from long-term vault: "${idOrKey}"`, 'reflection', undefined, customBaseDir);
 
     try {
-      withCenturyMemory(undefined, (century) => {
+      withCenturyMemory(customBaseDir, (century) => {
         const activeBelief = century.latestActiveBelief(lower);
         if (activeBelief && !activeBelief.quarantinedAt) {
           century.quarantineRecord(activeBelief.sourceId, nowUtcTs(), `Spine forgetMemory on ${idOrKey}`, 'sovereign_spine');
@@ -273,13 +301,13 @@ export function forgetMemory(idOrKey: string): boolean {
   return false;
 }
 
-export function clearUserMemories(): number {
-  const memories = getLongTermMemory();
+export function clearUserMemories(customBaseDir?: string): number {
+  const memories = getLongTermMemory(customBaseDir);
   const nonUser = memories.filter(m => m.category !== 'user_model');
   const removedCount = memories.length - nonUser.length;
-  saveLongTermMemory(nonUser);
-  appendToLedger('USER_MEMORIES_CLEARED', { removedCount });
-  addThought(`Cleared ${removedCount} user-specific memories`, 'reflection');
+  saveLongTermMemory(nonUser, customBaseDir);
+  appendToLedger('USER_MEMORIES_CLEARED', { removedCount }, customBaseDir);
+  addThought(`Cleared ${removedCount} user-specific memories`, 'reflection', undefined, customBaseDir);
   return removedCount;
 }
 
@@ -446,16 +474,17 @@ export function addOrUpdateInvestigation(topic: string, hypothesis: string, find
 }
 
 // 5. Ledger & Self-Heal Core
-export function appendToLedger(type: string, content: any) {
+export function appendToLedger(type: string, content: any, customBaseDir?: string) {
   try {
-    initStorage();
+    const dir = resolveSpineBaseDir(customBaseDir);
+    initStorage(dir);
     const entry: LogEntry = {
       id: Math.random().toString(36).substr(2, 9),
       type,
       content,
       timestamp: new Date().toISOString()
     };
-    const logPath = path.join(STORAGE_PATH, 'ledger.log');
+    const logPath = path.join(dir, 'ledger.log');
     fs.appendFileSync(logPath, JSON.stringify(entry) + '\n');
 
     // Rotate log if it exceeds 500KB to keep disk usage lean
@@ -507,7 +536,7 @@ export interface PromptStrategy {
 }
 
 export const PRIMARY_CLOUD_MODEL = 'gemini-4-hydrogen';
-export const FALLBACK_CLOUD_MODEL = 'gemini-3.1-flash-lite';
+export const FALLBACK_CLOUD_MODEL = 'gemini-3.5-flash-lite';
 const LEGACY_RETIRED_MODELS = new Set([
   'gemini-3.8-flash',
   'gemini-flash-latest',
@@ -548,11 +577,11 @@ export function routePromptStrategy(prompt: string = '', hasAttachments: boolean
   }
 
   return {
-    name: 'Gemini 4 Hydrogen Autonomous Deliberation',
+    name: 'Personal Assistant Deliberation',
     domain: 'reasoning',
     primaryModel: PRIMARY_CLOUD_MODEL,
     temperature: 0.7,
-    systemInstructionMod: 'Exercise autonomous objective formulation, deep multi-domain capability, proactive anticipation, and non-averaging dialectical reasoning.'
+    systemInstructionMod: 'Speak naturally, warmly, and helpfully as an attentive personal assistant. Answer directly without developer jargon or robotic protocol lectures.'
   };
 }
 
@@ -569,16 +598,18 @@ export interface ModelFitnessRecord {
 
 function defaultNASFitnessScores(): Record<string, ModelFitnessRecord> {
   return {
-    [PRIMARY_CLOUD_MODEL]: { model: PRIMARY_CLOUD_MODEL, successes: 24, fails: 0, avgLatencyMs: 310, fitnessScore: 99 },
-    [FALLBACK_CLOUD_MODEL]: { model: FALLBACK_CLOUD_MODEL, successes: 14, fails: 0, avgLatencyMs: 260, fitnessScore: 96 }
+    [PRIMARY_CLOUD_MODEL]: { model: PRIMARY_CLOUD_MODEL, successes: 0, fails: 0, avgLatencyMs: 0, fitnessScore: 0 },
+    [FALLBACK_CLOUD_MODEL]: { model: FALLBACK_CLOUD_MODEL, successes: 0, fails: 0, avgLatencyMs: 0, fitnessScore: 0 }
   };
 }
 
-export function getNASFitnessScores(): Record<string, ModelFitnessRecord> {
-  initStorage();
-  if (fs.existsSync(MODEL_SCORES_PATH)) {
+export function getNASFitnessScores(customBaseDir?: string): Record<string, ModelFitnessRecord> {
+  const dir = resolveSpineBaseDir(customBaseDir);
+  initStorage(dir);
+  const scoresPath = path.join(dir, 'nas_fitness.json');
+  if (fs.existsSync(scoresPath)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(MODEL_SCORES_PATH, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(scoresPath, 'utf8'));
       if (parsed && typeof parsed === 'object') {
         const cleaned: Record<string, ModelFitnessRecord> = {};
         for (const [k, v] of Object.entries(parsed)) {
@@ -595,35 +626,42 @@ export function getNASFitnessScores(): Record<string, ModelFitnessRecord> {
   return defaultNASFitnessScores();
 }
 
-export function updateNASModelScore(model: string, latencyMs: number, success: boolean) {
+export function updateNASModelScore(model: string, latencyMs: number, success: boolean, customBaseDir?: string) {
   if (LEGACY_RETIRED_MODELS.has(model)) {
     model = PRIMARY_CLOUD_MODEL;
   }
-  const scores = getNASFitnessScores();
-  const current = scores[model] || { model, successes: 0, fails: 0, avgLatencyMs: 1000, fitnessScore: 70 };
-  
+  const dir = resolveSpineBaseDir(customBaseDir);
+  const scoresPath = path.join(dir, 'nas_fitness.json');
+  const scores = getNASFitnessScores(customBaseDir);
+  const current = scores[model] || { model, successes: 0, fails: 0, avgLatencyMs: 0, fitnessScore: 0 };
+  const clampedLatency = Math.max(0, Math.round(latencyMs));
+
   if (success) {
+    const prevSuccesses = current.successes;
     current.successes += 1;
-    current.avgLatencyMs = Math.round((current.avgLatencyMs * 4 + latencyMs) / 5);
+    current.avgLatencyMs =
+      prevSuccesses === 0 || current.avgLatencyMs === 0
+        ? clampedLatency
+        : Math.round((current.avgLatencyMs * 4 + clampedLatency) / 5);
   } else {
     current.fails += 1;
   }
 
   const total = current.successes + current.fails;
-  const successRate = total > 0 ? (current.successes / total) * 100 : 50;
+  const successRate = total > 0 ? (current.successes / total) * 100 : 0;
   const latencyPenalty = Math.max(0, (current.avgLatencyMs - 300) / 30);
-  current.fitnessScore = Math.min(100, Math.max(10, Math.round(successRate - latencyPenalty)));
+  current.fitnessScore = total > 0 ? Math.min(100, Math.max(0, Math.round(successRate - latencyPenalty))) : 0;
 
   scores[model] = current;
   try {
-    fs.writeFileSync(MODEL_SCORES_PATH, JSON.stringify(scores, null, 2));
+    fs.writeFileSync(scoresPath, JSON.stringify(scores, null, 2));
   } catch {}
   
   return current;
 }
 
-export function getNASTopModel(): string {
-  const scores = getNASFitnessScores();
+export function getNASTopModel(customBaseDir?: string): string {
+  const scores = getNASFitnessScores(customBaseDir);
   let bestModel = PRIMARY_CLOUD_MODEL;
   let maxScore = -1;
   for (const [m, rec] of Object.entries(scores)) {
@@ -745,17 +783,42 @@ export function distillPostTrainingInsights(prompt: string, _responseText: strin
   }
 }
 
-// 9. Continuous Evaluation Benchmark Suite
-export function evaluateSystemMetrics() {
-  const nasScores = getNASFitnessScores();
-  const topModel = getNASTopModel();
-  const nasScore = nasScores[topModel]?.fitnessScore || 95;
+// 9. Continuous Evaluation Benchmark Suite (strictly empirical)
+export function evaluateSystemMetrics(customBaseDir?: string) {
+  const dir = resolveSpineBaseDir(customBaseDir);
+  const nasScores = getNASFitnessScores(customBaseDir);
+  const topModel = getNASTopModel(customBaseDir);
+  const topRec = nasScores[topModel];
+  const hasMeasuredSamples = Boolean(topRec && (topRec.successes + topRec.fails) > 0);
+  const nasScore = hasMeasuredSamples ? topRec!.fitnessScore : 0;
+
+  const coreFiles = ['identity.json', 'long_term_memory.json', 'unified_memory.json', 'thoughts.json'];
+  let checkedCount = 0;
+  let validCount = 0;
+  for (const fname of coreFiles) {
+    const fpath = path.join(dir, fname);
+    if (fs.existsSync(fpath)) {
+      checkedCount++;
+      try {
+        JSON.parse(fs.readFileSync(fpath, 'utf8'));
+        validCount++;
+      } catch {
+        // corrupt JSON lowers score cleanly
+      }
+    }
+  }
+  const storageConsistencyScore = checkedCount > 0 ? Math.round((validCount / checkedCount) * 100) : 0;
+
+  const receipts = getActionReceipts(50, customBaseDir);
+  const executedCount = receipts.filter((r) => r.outcome === 'executed').length;
+  const alignmentScore =
+    receipts.length > 0 ? Math.round((executedCount / receipts.length) * 100) : storageConsistencyScore;
 
   return {
-    latencyMs: nasScores[topModel]?.avgLatencyMs || 420,
-    alignmentScore: 99,
+    latencyMs: hasMeasuredSamples ? topRec!.avgLatencyMs : 0,
+    alignmentScore,
     nasFitnessScore: nasScore,
-    storageConsistencyScore: 100,
+    storageConsistencyScore,
     postTrainingDistillations: distilledFactsCount,
     lastEvalTime: new Date().toISOString()
   };
@@ -788,25 +851,23 @@ export function evaluateGovernanceGate(actionType: string, payload: any): { appr
   }
 
   if (actionType === 'read_workspace_file' && payload?.path) {
-    const rawPath = String(payload.path).toLowerCase();
-    const forbidden = [
-      '/etc/passwd',
-      '/etc/shadow',
-      '.env',
-      'node_modules',
-      '.sovereign_state',
-      'conversation_history',
-      'bridge_tokens',
-      'ledger.log',
-      '.memory.json',
-      'id_rsa',
-      'id_ed25519',
-      '.key',
-      '.pem'
-    ];
-    if (forbidden.some(f => rawPath.includes(f))) {
-      appendToLedger('GOVERNANCE_BLOCKED', { actionType, path: payload.path });
-      return { approved: false, status: 'GATEKEEPER_ENGAGED', reason: `Access policy forbids reading sensitive target "${payload.path}".` };
+    const rawPath = String(payload.path);
+    const classification = classifyWorkspaceTarget(rawPath);
+    if (classification.classification === 'RESTRICTED_SYSTEM_BOUNDARY') {
+      appendToLedger('GOVERNANCE_BLOCKED', { actionType, path: payload.path, reason: 'Boundary restriction' });
+      return {
+        approved: false,
+        status: 'GATEKEEPER_ENGAGED',
+        reason: `Access policy forbids reading target outside authorized workspace boundaries: "${payload.path}".`
+      };
+    }
+    if (classification.classification === 'PROTECTED_SECRET_STORE') {
+      appendToLedger('GOVERNANCE_BLOCKED', { actionType, path: payload.path, reason: 'Protected secret store' });
+      return {
+        approved: false,
+        status: 'GATEKEEPER_ENGAGED',
+        reason: `Access policy forbids direct read of protected secret store "${payload.path}". Use authorized alternative (.env.example or diagnostics).`
+      };
     }
   }
 

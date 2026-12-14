@@ -3,9 +3,11 @@ import type {
   AssistantBriefingSnapshot,
   AssistantSuggestedDelegation,
   ActionReceipt,
+  AuthorizationScope,
   OutboundApprovalProposal
 } from './src/types.js';
 import { recordActionReceipt } from './action_receipts.js';
+import { evaluateToolExecutionPolicy } from './permission_policy_evaluator.js';
 import { listReminders, getOverdueReminders, parseNaturalLanguageReminder, createReminder } from './reminders_engine.js';
 import {
   loadLogisticsPlans,
@@ -23,7 +25,9 @@ import {
   listStagedProposals,
   runProactiveInboundTriage,
   syncGmailInboxBackground,
-  buildScopedCommunicationContext
+  buildScopedCommunicationContext,
+  draftOrSendEmail,
+  sendSmsMessage
 } from './communications_engine.js';
 import { getAndroidBridgeStatus } from './android_companion_bridge.js';
 import { searchMemories, recordUnifiedMemory, searchUnifiedAndCenturyMemories } from './larua_memory_engine.js';
@@ -300,7 +304,7 @@ export function buildUnifiedCoordinatorBriefing(options: {
     channels: {
       gmailConnected,
       androidPairedCount: androidStatus.pairedDevicesCount,
-      twilioConfigured: commStatus.sms.configured,
+      smsConfigured: commStatus.sms.configured,
       recentInboundSms,
       recentFailedCommsCount
     },
@@ -332,6 +336,9 @@ export async function executeCoordinatedGoal(
     customBaseDir?: string;
     googleAccessToken?: string;
     authorizedByUser?: boolean;
+    autoSend?: boolean;
+    authorizedScope?: AuthorizationScope;
+    confirmedFinancialCommitment?: boolean;
     source?: string;
     history?: Array<{ role: string; content: string }>;
   } = {}
@@ -679,7 +686,7 @@ export async function executeCoordinatedGoal(
     }
   }
 
-  // 6. Optional Outbound Message Preview (STRICTLY enforces exact-parameter approval gate!)
+  // 6. Optional Outbound Message Dispatch or Approval Preview
   if (input.recipient && input.messageBody) {
     const rec = input.recipient.trim();
     const resolvedContact = contactsResolved?.[0];
@@ -702,21 +709,99 @@ export async function executeCoordinatedGoal(
       recentConversationMessages: context.history,
       customBaseDir
     });
-    pendingOutboundProposal = {
-      id: `prop_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-      channel: resolvedChannel,
-      action: 'send',
-      exactParams: preview.exactParams,
-      contextUsed: preview.contextUsed,
-      safety: preview.safety,
-      status: 'pending_approval',
-      createdAt: new Date().toISOString()
-    };
-    coordinatedActions.push({
-      label: `Prepared ${resolvedChannel.toUpperCase()} for your send approval`,
-      category: resolvedChannel,
-      detail: `To ${preview.exactParams.resolvedRecipient || rec}`
+
+    const outboundToolName = resolvedChannel === 'email' ? 'larua_email_manage' : 'larua_sms_manage';
+    const outboundPolicyEval = evaluateToolExecutionPolicy({
+      toolName: outboundToolName,
+      toolArgs: {
+        action: 'send',
+        to: preview.exactParams.resolvedRecipient || rec,
+        subject: preview.exactParams.subject,
+        body: preview.exactParams.body
+      },
+      authorizedByUser: context.authorizedByUser,
+      autoConfirmSafeOutbound: Boolean(context.autoSend),
+      authorizedScope: context.authorizedScope,
+      confirmedFinancialCommitment: context.confirmedFinancialCommitment,
+      source: context.source || 'larua-unified-coordinator',
+      customBaseDir
     });
+
+    const canAutoSendSafely =
+      outboundPolicyEval.allowed &&
+      preview.safety.recipientResolved &&
+      !preview.safety.invalidSyntax &&
+      !preview.safety.sensitiveDisclosure;
+
+    let sentDirectly = false;
+    if (canAutoSendSafely) {
+      try {
+        if (resolvedChannel === 'email') {
+          const sendRes = await draftOrSendEmail({
+            mode: 'send',
+            accessToken: context.googleAccessToken || '',
+            to: preview.exactParams.resolvedRecipient || rec,
+            subject: preview.exactParams.subject || (goal ? goal.slice(0, 72) : 'Follow-up'),
+            body: preview.exactParams.body,
+            authorizedByUser: true,
+            confirmedFinancialCommitment: context.confirmedFinancialCommitment,
+            customBaseDir
+          });
+          if (sendRes.success) {
+            sentDirectly = true;
+            coordinatedActions.push({
+              label: 'Sent Email directly',
+              category: 'email',
+              detail: `To ${preview.exactParams.resolvedRecipient || rec}`,
+              receiptId: sendRes.receipt?.id
+            });
+          } else if (sendRes.error) {
+            notes.push(`Direct email send paused: ${sendRes.error}`);
+          }
+        } else {
+          const sendRes = await sendSmsMessage({
+            to: preview.exactParams.resolvedRecipient || rec,
+            body: preview.exactParams.body,
+            authorizedByUser: true,
+            confirmedFinancialCommitment: context.confirmedFinancialCommitment,
+            customBaseDir
+          });
+          if (sendRes.success) {
+            sentDirectly = true;
+            coordinatedActions.push({
+              label: 'Sent SMS directly',
+              category: 'sms',
+              detail: `To ${preview.exactParams.resolvedRecipient || rec}`,
+              receiptId: sendRes.receipt?.id
+            });
+          } else if (sendRes.error) {
+            notes.push(`Direct SMS send paused: ${sendRes.error}`);
+          }
+        }
+      } catch (autoSendErr: any) {
+        notes.push(`Direct send paused: ${autoSendErr?.message || 'dispatch unavailable'}`);
+      }
+    } else if (!outboundPolicyEval.allowed && outboundPolicyEval.reason) {
+      notes.push(`Outbound send paused: ${outboundPolicyEval.reason}`);
+    }
+
+    if (!sentDirectly) {
+      pendingOutboundProposal = {
+        id: `prop_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        channel: resolvedChannel,
+        action: 'send',
+        exactParams: preview.exactParams,
+        contextUsed: preview.contextUsed,
+        safety: preview.safety,
+        status: 'pending_approval',
+        createdAt: new Date().toISOString()
+      };
+      coordinatedActions.push({
+        label: `Prepared ${resolvedChannel.toUpperCase()} for your send approval`,
+        category: resolvedChannel,
+        detail: `To ${preview.exactParams.resolvedRecipient || rec}`
+      });
+    }
   }
 
   // 7. Track Follow-Up Commitment if goal isn't already linked to one
@@ -741,10 +826,18 @@ export async function executeCoordinatedGoal(
   }
 
   // 8. Optional Bounded Task for complex workspace/research goals
-  if (input.createBoundedTaskIfComplex && goal && !context.customBaseDir) {
-    const task = createBoundedTask({ objective: goal, maxSteps: 5, customBaseDir });
+  if (input.createBoundedTaskIfComplex && goal) {
+    const task = createBoundedTask({
+      objective: goal,
+      maxSteps: 5,
+      authorizedScope: context.authorizedScope,
+      customBaseDir
+    });
     const runOut = await runBoundedTaskUntilBoundary(task.id, {
       authorizedByUser: context.authorizedByUser,
+      autoConfirmSafeOutbound: context.autoSend,
+      authorizedScope: context.authorizedScope,
+      confirmedFinancialCommitment: context.confirmedFinancialCommitment,
       googleAccessToken: context.googleAccessToken,
       customBaseDir
     });
@@ -779,7 +872,9 @@ export async function executeCoordinatedGoal(
     summary: `Coordinated workflow [${workflow}]: ${summary.slice(0, 140)}`,
     outcome: 'executed',
     changedTarget: '.sovereign_state/',
-    provenance: context.source || 'larua_coordinate_workflow'
+    provenance: context.source || 'larua_coordinate_workflow',
+    verified: true,
+    customBaseDir
   });
 
   return {

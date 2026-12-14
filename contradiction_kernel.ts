@@ -649,7 +649,7 @@ Respond ONLY with valid JSON in this exact structure:
   "resolution": "Proposed resolution adhering strictly to the protocol"
 }`;
 
-      const candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+      const candidateModels = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
       for (const model of candidateModels) {
         try {
           const res = await geminiClient.models.generateContent({

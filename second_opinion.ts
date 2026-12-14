@@ -72,14 +72,14 @@ export async function requestScopedSecondOpinion(
         redactedContext ? `\n\nContext Excerpt:\n${redactedContext}` : ''
       }`;
       const resp = await req.geminiClient.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
+        model: 'gemini-3.5-flash-lite',
         contents: prompt,
         config: { temperature: 0.3, abortSignal: AbortSignal.timeout(15000) }
       });
       const geminiText = resp.text?.trim() || '';
       if (geminiText) {
         externalResponse = geminiText;
-        providerLabel = 'Gemini Independent Adversarial Critic (gemini-3.1-flash-lite)';
+        providerLabel = 'Gemini Independent Adversarial Critic (gemini-3.5-flash-lite)';
       }
     } catch (err) {
       if (isQuotaError(err)) {

@@ -253,11 +253,13 @@ export function loadPersistedDefenseState(customStoragePath?: string): DefenseSt
       activeSignals = new Set(['STATE_PERSISTENCE_TAMPERED']);
       lastAnomalyTimestamp = new Date().toISOString();
       savePersistedDefenseState(root);
-      try {
-        const selfState = getSelfState();
-        selfState.posture = 'CRITICAL_HALT';
-        saveSelfState(selfState);
-      } catch {}
+      if (!customStoragePath || path.resolve(customStoragePath) === STORAGE_PATH) {
+        try {
+          const selfState = getSelfState();
+          selfState.posture = 'CRITICAL_HALT';
+          saveSelfState(selfState);
+        } catch {}
+      }
       return getDefenseState(root);
     }
 
@@ -268,7 +270,8 @@ export function loadPersistedDefenseState(customStoragePath?: string): DefenseSt
     activeSignals = new Set(parsed.activeSignals || []);
     lastAnomalyTimestamp = parsed.lastAnomalyAt;
 
-    if (currentDefenseState === 'CONTAINMENT' || currentDefenseState === 'CRITICAL_EMERGENCY') {
+    if ((currentDefenseState === 'CONTAINMENT' || currentDefenseState === 'CRITICAL_EMERGENCY') &&
+        (!customStoragePath || path.resolve(customStoragePath) === STORAGE_PATH)) {
       try {
         const selfState = getSelfState();
         selfState.posture = 'CRITICAL_HALT';
@@ -284,11 +287,13 @@ export function loadPersistedDefenseState(customStoragePath?: string): DefenseSt
     activeSignals = new Set(['STATE_PERSISTENCE_UNREADABLE']);
     lastAnomalyTimestamp = new Date().toISOString();
     savePersistedDefenseState(root);
-    try {
-      const selfState = getSelfState();
-      selfState.posture = 'CRITICAL_HALT';
-      saveSelfState(selfState);
-    } catch {}
+    if (!customStoragePath || path.resolve(customStoragePath) === STORAGE_PATH) {
+      try {
+        const selfState = getSelfState();
+        selfState.posture = 'CRITICAL_HALT';
+        saveSelfState(selfState);
+      } catch {}
+    }
   }
 
   return getDefenseState(root);
@@ -493,12 +498,14 @@ export function transitionDefenseState(
     if (!activeIncidentId) {
       activeIncidentId = `inc_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     }
-    // Synchronize posture with sovereign spine
-    try {
-      const selfState = getSelfState();
-      selfState.posture = 'CRITICAL_HALT';
-      saveSelfState(selfState);
-    } catch {}
+    // Synchronize posture with sovereign spine only for primary storage root
+    if (!customStoragePath || path.resolve(customStoragePath) === STORAGE_PATH) {
+      try {
+        const selfState = getSelfState();
+        selfState.posture = 'CRITICAL_HALT';
+        saveSelfState(selfState);
+      } catch {}
+    }
   }
 
   savePersistedDefenseState(root);
@@ -510,7 +517,7 @@ export function transitionDefenseState(
     reason,
     incidentId: activeIncidentId,
     details
-  });
+  }, root);
 
   return getDefenseState(root);
 }
@@ -569,12 +576,14 @@ export function resetDefenseStateToVerifiedNormal(
     };
   }
 
-  // Restore spine posture
-  try {
-    const selfState = getSelfState();
-    selfState.posture = 'OPTIMAL';
-    saveSelfState(selfState);
-  } catch {}
+  // Restore spine posture only when resetting primary storage root
+  if (!options?.customStoragePath || path.resolve(options.customStoragePath) === STORAGE_PATH) {
+    try {
+      const selfState = getSelfState();
+      selfState.posture = 'OPTIMAL';
+      saveSelfState(selfState);
+    } catch {}
+  }
 
   transitionDefenseState('VERIFIED_NORMAL', 'Operator verified clean and confirmed recovery.', {
     operator: options?.operatorIdentity || 'system_admin'
@@ -589,7 +598,7 @@ export function resetDefenseStateToVerifiedNormal(
     event: 'CONTAINMENT_RESET_CLEAN',
     operator: options?.operatorIdentity || 'system_admin',
     timestamp: new Date().toISOString()
-  });
+  }, root);
 
   return { success: true, info: getDefenseState(root) };
 }
@@ -629,11 +638,12 @@ export function evaluateProposedFileOperation(params: {
   content?: string | Buffer;
   destination?: string;
   isTestContext?: boolean;
+  customStoragePath?: string;
 }): { approved: boolean; reason?: string; anomalyScore: number; triggerContainment?: boolean } {
-  const { operation, targetPath, content, destination, isTestContext } = params;
+  const { operation, targetPath, content, destination, isTestContext, customStoragePath } = params;
 
   // 1. Check if containment is currently engaged
-  const containmentCheck = isFilesystemMutationAllowed();
+  const containmentCheck = isFilesystemMutationAllowed(customStoragePath);
   if (!containmentCheck.allowed) {
     return { approved: false, reason: containmentCheck.reason, anomalyScore: 100 };
   }
@@ -1071,15 +1081,17 @@ export function stageRestoreFile(
 // 10. REDACTED FORENSIC AUDIT LOGGING
 // ============================================================================
 
-export function logDefenseAudit(entry: Record<string, any>): void {
+export function logDefenseAudit(entry: Record<string, any>, customStoragePath?: string): void {
   try {
-    ensureDefenseDirectories();
+    const root = customStoragePath || STORAGE_PATH;
+    ensureDefenseDirectories(root);
+    const auditLogPath = path.join(root, 'ransomware_defense_audit.log');
     const redacted = redactSecretsDeep(entry);
     const line = JSON.stringify({
       timestamp: new Date().toISOString(),
       ...redacted
     }) + '\n';
-    fs.appendFileSync(AUDIT_LOG_PATH, line, 'utf8');
+    fs.appendFileSync(auditLogPath, line, 'utf8');
   } catch {}
 }
 
@@ -1109,8 +1121,8 @@ function redactSecretsDeep(obj: any): any {
   return obj;
 }
 
-// Ensure canaries, defense state, and directories are initialized on import
-try {
-  initializeCanarySentinel();
-  loadPersistedDefenseState();
-} catch {}
+// Explicit startup initializer (called during server boot or test setup instead of module import side-effects)
+export function initializeRansomwareDefense(customStoragePath?: string): DefenseStateInfo {
+  initializeCanarySentinel(customStoragePath);
+  return loadPersistedDefenseState(customStoragePath);
+}

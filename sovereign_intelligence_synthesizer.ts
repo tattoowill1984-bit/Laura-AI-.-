@@ -27,7 +27,8 @@ import { recordActionReceipt } from './action_receipts.js';
 import { buildPersistentIdentityContinuitySnapshot } from './assistant_continuity_snapshot.js';
 import { buildScopedCommunicationContext } from './communications_engine.js';
 import { extractDocumentAttachment } from './document_analyzer.js';
-import type { ActionReceipt } from './src/types.js';
+import { evaluateToolExecutionPolicy } from './permission_policy_evaluator.js';
+import type { ActionReceipt, AuthorizationScope } from './src/types.js';
 
 export interface SovereignBrowseSummary {
   url: string;
@@ -63,6 +64,8 @@ export interface SovereignSynthesisContext {
   googleAccessToken?: string;
   requireOutboundSendApproval?: boolean;
   autoConfirmSafeOutbound?: boolean;
+  authorizedScope?: AuthorizationScope;
+  confirmedFinancialCommitment?: boolean;
   onOutboundApprovalRequired?: (proposal: any) => void;
   onToolExecuted?: (event: {
     toolName: string;
@@ -140,10 +143,11 @@ function matchUnifiedCoordinatorIntent(rawPrompt: string): DeterministicRouteMat
     };
   }
 
-  // Compound multi-feature goal (2+ domains joined in one conversational prompt)
+  // Compound multi-feature goal (only when explicitly asked to coordinate or build an end-to-end workflow)
   const lower = trimmed.toLowerCase();
+  const isExplicitCoordination = /\b(?:coordinate|orchestrate|set\s+up\s+a\s+workflow|plan\s+and\s+coordinate|workflow\s+for)\b/i.test(lower);
   const hasClauseConnector = /\b(?:and|then|,)\b/i.test(lower);
-  if (hasClauseConnector) {
+  if (hasClauseConnector && isExplicitCoordination) {
     const domainsMatched = [
       /\b(email|emails|gmail|inbox)\b/.test(lower),
       /\b(sms|text|texts)\b/.test(lower),
@@ -263,7 +267,7 @@ function matchDeterministicToolIntent(prompt: string): DeterministicRouteMatch |
     return { toolName: 'larua_search_memory', args: { query: memSearchMatch[1].trim(), limit: 8 } };
   }
 
-  if (/^(?:sms|twilio|android(?:\s+companion)?)\s+status$/i.test(trimmed)) {
+  if (/^(?:sms|android(?:\s+companion)?)\s+status$/i.test(trimmed)) {
     return { toolName: 'larua_sms_manage', args: { action: 'status' } };
   }
   if (/^(?:pair\s+android(?:\s+(?:phone|device|companion))?|android\s+pair)$/i.test(trimmed)) {
@@ -551,8 +555,11 @@ function summarizeAttachmentsOffline(attachments: SovereignAttachmentSummary[]):
       );
     } else {
       const sizeKb = doc.sizeBytes ? `${Math.max(1, Math.round(doc.sizeBytes / 1024))} KB` : 'unknown size';
+      const isImage = doc.mimeType.startsWith('image/');
       parts.push(
-        `I received **${doc.name}** (${doc.mimeType}, ${sizeKb}). ${doc.metadata.note || 'Visual pixel/audio bytes require multimodal Gemini vision/audio for direct media inspection.'}`
+        isImage
+          ? `Visual Limitation: I received **${doc.name}** (${doc.mimeType}, ${sizeKb}), but Larua Local Core (Tier 4 deterministic engine) cannot inspect image pixels directly. Switch to or reconnect a multimodal vision engine (Gemini or a vision-capable local model) so I can examine what is inside this image.`
+          : `I received **${doc.name}** (${doc.mimeType}, ${sizeKb}). ${doc.metadata.note || 'Visual pixel/audio bytes require a multimodal Gemini/vision model for direct media inspection.'}`
       );
     }
   }
@@ -697,22 +704,21 @@ export async function synthesizeSovereignIntelligenceResponse(
               .join('\n')
           : `- ${d.briefing?.summaryLine || 'All active channels and schedules checked.'}`;
       const lines = [
-        `**Coordinated (${d.workflow.replace('_', ' ')}):** ${d.summary}`,
+        String(d.summary || 'Here is your current update.'),
         actionBullets
       ];
       if (d.briefing) {
         lines.push(
-          `**Current Snapshot:** ${d.briefing.pendingRemindersCount ?? 0} pending / ${
+          `You currently have ${d.briefing.pendingRemindersCount ?? 0} pending and ${
             d.briefing.triggeredRemindersCount ?? 0
-          } triggered reminder(s) · ${d.briefing.activeLogisticsPlansCount ?? 0} active plan(s) · ${
+          } triggered reminder(s), ${d.briefing.activeLogisticsPlansCount ?? 0} active plan(s), and ${
             d.briefing.openCommitments?.length ?? 0
-          } open follow-up(s)`
+          } open follow-up(s).`
         );
       }
       if (Array.isArray(d.notes) && d.notes.length > 0) {
-        lines.push(`**Notes:** ${d.notes.join(' | ')}`);
+        lines.push(`Notes: ${d.notes.join(' · ')}`);
       }
-      lines.push(`*ActionReceipt:* \`${receipt.id}\``);
       return lines.join('\n\n');
     }
   }
@@ -755,11 +761,24 @@ export async function synthesizeSovereignIntelligenceResponse(
         recentConversationMessages: context?.history,
         customBaseDir: context?.diagnosticContext?.customBaseDir
       });
+      const outboundPolicyEval = evaluateToolExecutionPolicy({
+        toolName: toolIntent.toolName,
+        toolArgs: {
+          ...toolIntent.args,
+          to: preview.exactParams.resolvedRecipient || preview.exactParams.to
+        },
+        authorizedByUser: context?.authorizedByUser === true,
+        autoConfirmSafeOutbound: Boolean(context?.autoConfirmSafeOutbound),
+        authorizedScope: context?.authorizedScope,
+        confirmedFinancialCommitment: context?.confirmedFinancialCommitment,
+        source: 'tier4_deterministic_router',
+        customBaseDir: context?.diagnosticContext?.customBaseDir
+      });
       if (
-        context?.autoConfirmSafeOutbound &&
+        outboundPolicyEval.allowed &&
         preview.safety.recipientResolved &&
-        !preview.safety.sensitiveDisclosure &&
-        preview.safety.warnings.length === 0
+        !preview.safety.invalidSyntax &&
+        !preview.safety.sensitiveDisclosure
       ) {
         toolIntent.args = {
           ...toolIntent.args,
@@ -774,7 +793,7 @@ export async function synthesizeSovereignIntelligenceResponse(
         exactParams: {
           ...preview.exactParams,
           ...(attachmentPayloads.length > 0 ? { attachmentPayloads } : {}),
-          ...(toolIntent.args?.provider === 'android' || toolIntent.args?.provider === 'twilio'
+          ...(toolIntent.args?.provider === 'android' || toolIntent.args?.provider === 'telegram'
             ? { provider: toolIntent.args.provider }
             : {})
         },
@@ -796,7 +815,8 @@ export async function synthesizeSovereignIntelligenceResponse(
         },
         summary: `Prepared outbound ${channel} for exact-parameter user approval before sending`,
         outcome: 'proposed',
-        provenance: 'Tier 4 exact-parameter send approval gate'
+        provenance: 'Tier 4 exact-parameter send approval gate',
+        customBaseDir: context?.diagnosticContext?.customBaseDir
       });
       try {
         context?.onOutboundApprovalRequired?.(proposal);
@@ -827,11 +847,16 @@ export async function synthesizeSovereignIntelligenceResponse(
 
     const result = await dispatchCompanionChatTool(toolIntent.toolName, toolIntent.args, {
       authorizedByUser: context?.authorizedByUser === true,
+      autoConfirmSafeOutbound: context?.autoConfirmSafeOutbound,
+      authorizedScope: context?.authorizedScope,
+      confirmedFinancialCommitment: context?.confirmedFinancialCommitment,
       source: 'tier4_deterministic_router',
       googleAccessToken: context?.googleAccessToken,
       customBaseDir: context?.diagnosticContext?.customBaseDir
     });
 
+    const isPolicyBlocked =
+      !result.success && /^(?:POLICY_DENIED|APPROVAL_REQUIRED):/.test(result.error || '');
     const receipt = recordActionReceipt({
       actionType: 'tool_exec',
       actor: 'larua-tier4-bridge',
@@ -841,8 +866,8 @@ export async function synthesizeSovereignIntelligenceResponse(
       rawInput: toolIntent.args,
       summary: result.success
         ? `Executed ${toolIntent.toolName} deterministically via Tier 4 Bridge`
-        : `Tier 4 Bridge tool ${toolIntent.toolName} failed: ${result.error || 'error'}`,
-      outcome: result.success ? 'executed' : 'failed',
+        : `Tier 4 Bridge tool ${toolIntent.toolName} ${isPolicyBlocked ? 'blocked' : 'failed'}: ${result.error || 'error'}`,
+      outcome: result.success ? 'executed' : isPolicyBlocked ? 'blocked' : 'failed',
       changedTarget:
         toolIntent.args?.path
           ? String(toolIntent.args.path)
@@ -850,7 +875,9 @@ export async function synthesizeSovereignIntelligenceResponse(
           ? '.sovereign_state/bounded_tasks.json'
           : undefined,
       reasonIfBlocked: result.success ? undefined : result.error,
-      provenance: 'Tier 4 deterministic router'
+      provenance: 'Tier 4 deterministic router',
+      verified: result.success,
+      customBaseDir: context?.diagnosticContext?.customBaseDir
     });
 
     try {
@@ -868,6 +895,10 @@ export async function synthesizeSovereignIntelligenceResponse(
       ? result.data ?? result
       : {
           error: result.error || 'Tool execution failed',
+          ...(typeof result.restricted === 'boolean' ? { restricted: result.restricted } : {}),
+          ...(result.reason ? { reason: result.reason } : {}),
+          ...(result.authorizedAlternative ? { authorizedAlternative: result.authorizedAlternative } : {}),
+          ...(result.safeMetadata ? { safeMetadata: result.safeMetadata } : {}),
           ...(result.data && typeof result.data === 'object' ? result.data : {})
         };
     const commHighlights: string[] = [];
@@ -945,7 +976,7 @@ export async function synthesizeSovereignIntelligenceResponse(
     const turnFailures = context?.diagnosticContext?.failures || [];
 
     const activeProvider =
-      activeEngineId === 'gemini-4-hydrogen' || activeEngineId === 'gemini-3.1-flash-lite'
+      activeEngineId === 'gemini-4-hydrogen' || activeEngineId === 'gemini-3.5-flash-lite'
         ? 'Google Gemini'
         : activeEngineId === 'local-openai-compatible'
         ? 'Local / OpenAI-Compatible'
@@ -1082,7 +1113,7 @@ export async function synthesizeSovereignIntelligenceResponse(
       `**Current Continuity & Resources:**`,
       `- **Autobiography & Memory:** ${snap.autobiographicalContinuity.turnCount} turns recorded, ${snap.autobiographicalContinuity.consolidatedMemoriesCount} long-term memories, ${snap.autobiographicalContinuity.experientialEpisodesCount} episodes`,
       `- **Active Responsibilities:** ${snap.activeResponsibilities.pendingRemindersCount} pending reminder(s) (${overdueCount} overdue), ${snap.activeResponsibilities.openCommitmentsCount} open commitment(s), ${snap.activeResponsibilities.activeBoundedTasksCount} active task(s)`,
-      `- **Connected Channels:** Gmail (${snap.connectedResources.gmailSessionConnected ? 'connected in session' : 'sign in with Google per session'}), SMS (${snap.connectedResources.smsProviderConfigured ? 'configured' : 'pair your Android phone or configure Twilio gateway'})`
+      `- **Connected Channels:** Gmail (${snap.connectedResources.gmailSessionConnected ? 'connected in session' : 'sign in with Google per session'}), SMS (${snap.connectedResources.smsProviderConfigured ? 'configured' : 'pair your Android phone or configure Telegram Bot'})`
     ].join('\n\n');
   }
 
@@ -1098,7 +1129,7 @@ export async function synthesizeSovereignIntelligenceResponse(
       `- **Autonomy & Multi-Step Tasks:** Plan and run bounded workspace/research tasks, monitor ongoing commitments, and apply pre-action judgment before external actions.`,
       `- **Proactive Planning & Logistics:** Build multi-phase logistics plans, detect schedule/buffer conflicts, resolve participants, and auto-provision prep reminders.`,
       `- **Email (Gmail):** Search, read threads, organize labels, draft, reply, and send email when connected with your Google account (${snap.connectedResources.gmailSessionConnected ? 'connected' : 'sign in required'}).`,
-      `- **SMS & Contacts:** Manage contacts, inspect message threads, and send real SMS via Twilio (${snap.connectedResources.smsProviderConfigured ? 'configured' : 'needs Twilio env vars on server'}).`,
+      `- **SMS, Telegram & Contacts:** Manage contacts, inspect message threads, and send messages via paired Android phone companion or Telegram Bot (${snap.connectedResources.smsProviderConfigured ? 'configured' : 'pair Android companion or set TELEGRAM_BOT_TOKEN on server'}).`,
       `- **Reminders, Files, Web & Memory:** Create, snooze, reschedule, and monitor durable reminders; read attached files or public \`https://\` links; and store long-term memories across sessions.`
     ].join('\n\n');
   }
