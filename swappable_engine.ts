@@ -33,12 +33,12 @@ import {
 export const VALID_REASONING_ENGINES: ReasoningEngineId[] = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
-  'local-openai-compatible',
   'deterministic-manifest-engine'
 ];
 
 export function normalizeLegacyEngineId(raw: unknown): ReasoningEngineId | undefined {
   if (raw === 'gemini-3.1-flash-lite') return 'gemini-3.5-flash-lite';
+  if (raw === 'local-openai-compatible') return 'gemini-4-hydrogen';
   if (typeof raw === 'string' && VALID_REASONING_ENGINES.includes(raw as ReasoningEngineId)) {
     return raw as ReasoningEngineId;
   }
@@ -57,7 +57,6 @@ function readStoredConnectionPrefs(customBaseDir?: string): {
   autoFallbackEnabled: boolean;
   activeEngineId?: ReasoningEngineId;
   activeModelName?: string;
-  activeLocalEndpoint?: string;
 } {
   const defaultOrder: ReasoningEngineId[] = [...VALID_REASONING_ENGINES];
   try {
@@ -77,8 +76,7 @@ function readStoredConnectionPrefs(customBaseDir?: string): {
       fallbackOrder,
       autoFallbackEnabled: typeof parsed.autoFallbackEnabled === 'boolean' ? parsed.autoFallbackEnabled : true,
       activeEngineId: normalizeLegacyEngineId(parsed.activeEngineId),
-      activeModelName: normalizeLegacyModelName(parsed.activeModelName),
-      activeLocalEndpoint: typeof parsed.activeLocalEndpoint === 'string' ? parsed.activeLocalEndpoint : undefined
+      activeModelName: normalizeLegacyModelName(parsed.activeModelName)
     };
   } catch {
     return { fallbackOrder: defaultOrder, autoFallbackEnabled: true };
@@ -100,24 +98,6 @@ export function parseValidHttpUrl(rawUrl: string): URL | null {
   }
 }
 
-function sanitizeEndpointForDisplay(rawUrl: string): string {
-  const parsed = parseValidHttpUrl(rawUrl);
-  if (!parsed) return '';
-  if (parsed.username || parsed.password) {
-    parsed.username = '[REDACTED]';
-    parsed.password = '';
-  }
-  return parsed.toString().replace(/\/$/, '');
-}
-
-function getLocalEndpointApiKey(): string {
-  return (process.env.LOCAL_LLM_API_KEY || '').trim();
-}
-
-export function hasValidOpenAiCompatibleProvider(): boolean {
-  return Boolean(parseValidHttpUrl(process.env.LOCAL_LLM_BASE_URL || ''));
-}
-
 export function isCredentialLikeModelValue(val: string): boolean {
   const trimmed = (val || '').trim();
   if (!trimmed) return false;
@@ -136,19 +116,11 @@ export function resolveSafeModelName(rawModel: string | undefined, fallback: str
   return trimmed;
 }
 
-export function listReasoningEngines(options: { customLocalUrl?: string } = {}): ReasoningEngineDescriptor[] {
+export function listReasoningEngines(): ReasoningEngineDescriptor[] {
   const hasGeminiKey = Boolean(resolveGeminiApiKey().length > 5);
   const geminiQuotaExhausted = isGeminiQuotaExhausted();
   const cooldownSec = getQuotaRemainingCooldownSec();
   const lastGeminiStatus = getLastGeminiProviderStatus();
-  const rawLocalUrl = (options.customLocalUrl || process.env.LOCAL_LLM_BASE_URL || '').trim();
-  const safeLocalUrl = sanitizeEndpointForDisplay(rawLocalUrl);
-  const hasValidLocalUrl = Boolean(safeLocalUrl);
-  const hasInvalidLocalConfig = Boolean(rawLocalUrl && !hasValidLocalUrl);
-  const hasLocalKey = Boolean(getLocalEndpointApiKey());
-  const rawLocalModel = (process.env.LOCAL_LLM_MODEL || '').trim();
-  const hasMaskedModelEnv = isCredentialLikeModelValue(rawLocalModel);
-  const localModel = resolveSafeModelName(rawLocalModel, 'llama3.2');
 
   const isStaleCooldownStatus =
     !geminiQuotaExhausted && lastGeminiStatus && !lastGeminiStatus.ok && lastGeminiStatus.category === 'quota_exhausted';
@@ -181,25 +153,6 @@ export function listReasoningEngines(options: { customLocalUrl?: string } = {}):
       modelName: 'gemini-3.5-flash-lite',
       available: hasGeminiKey && !geminiQuotaExhausted,
       availabilityReason: geminiAvailabilityReason
-    },
-    {
-      id: 'local-openai-compatible',
-      label: `Local / OpenAI-Compatible (${localModel})`,
-      providerType: 'openai_compatible_local',
-      modelName: localModel,
-      available: hasValidLocalUrl,
-      endpointHint:
-        safeLocalUrl ||
-        (hasInvalidLocalConfig
-          ? 'LOCAL_LLM_BASE_URL is configured with an invalid non-URL value (masked); enter a valid http(s):// URL'
-          : hasMaskedModelEnv
-          ? 'LOCAL_LLM_MODEL contained a credential-like value (masked); using safe default model'
-          : 'Set LOCAL_LLM_BASE_URL in server env (e.g. http://127.0.0.1:11434/v1)'),
-      availabilityReason: hasValidLocalUrl
-        ? `Server LOCAL_LLM_BASE_URL configured (${safeLocalUrl})${hasLocalKey ? ' · LOCAL_LLM_API_KEY authenticated (server-only)' : ''}`
-        : hasInvalidLocalConfig
-        ? 'Server LOCAL_LLM_BASE_URL is invalid (masked; must be http(s):// URL)'
-        : 'Set LOCAL_LLM_BASE_URL (+ optional LOCAL_LLM_API_KEY) on server'
     },
     {
       id: 'deterministic-manifest-engine',
@@ -276,7 +229,7 @@ function runDeterministicManifestSynthesis(
   prompt: string,
   retrieval: SixTierRetrievalResult,
   manifestContext: string,
-  attachments?: OpenAiAttachmentInput[]
+  attachments?: EngineAttachmentInput[]
 ): string {
   const sections: string[] = [];
   sections.push(
@@ -284,7 +237,7 @@ function runDeterministicManifestSynthesis(
   );
   if (Array.isArray(attachments) && attachments.some((att) => /^image\//i.test(String(att?.mimeType || '')))) {
     sections.push(
-      `Visual Limitation: ${attachments.filter((att) => /^image\//i.test(String(att?.mimeType || ''))).length} image attachment(s) received, but Larua Local Core (deterministic-manifest-engine) cannot inspect pixel contents because multimodal cloud/local vision engines were unavailable for this turn.`
+      `Visual Limitation: ${attachments.filter((att) => /^image\//i.test(String(att?.mimeType || ''))).length} image attachment(s) received, but Larua Local Core (deterministic-manifest-engine) cannot inspect pixel contents because multimodal Gemini vision was unavailable for this turn.`
     );
   }
 
@@ -372,11 +325,8 @@ export interface SwappableTurnInput {
   customBaseDir?: string;
   manifestPaths?: { jsonPath?: string; mdPath?: string };
   geminiClient?: GoogleGenAI | null;
-  localEndpointOverride?: string;
-  localModelOverride?: string;
-  localApiKeyOverride?: string;
   history?: Array<{ role: string; content: string }>;
-  attachments?: OpenAiAttachmentInput[];
+  attachments?: EngineAttachmentInput[];
   systemInstructionOverride?: string;
   allowFallback?: boolean;
 }
@@ -483,7 +433,6 @@ export interface GeminiStreamingTurnOptions {
   onCitations?: (citations: Array<{ title: string; url: string; snippet?: string }>) => void;
   onFailover?: (ev: { from: string; to: string; reason: string }) => void;
   onModelSuccess?: (meta: { model: string; latencyMs: number; mode: string }) => void;
-  hasOpenAiCompatibleConfigured?: boolean;
   promptStrategyName?: string;
   specialistName?: string;
   recordQuotaCooldownOnExhaustion?: boolean;
@@ -516,7 +465,6 @@ export async function executeGeminiStreamingTurn(
     onCitations,
     onFailover,
     onModelSuccess,
-    hasOpenAiCompatibleConfigured = false,
     promptStrategyName = 'Adaptive Synthesis',
     specialistName = 'Larua Core',
     recordQuotaCooldownOnExhaustion = true
@@ -559,9 +507,7 @@ export async function executeGeminiStreamingTurn(
     const useModelConfig: Record<string, any> = model.startsWith('gemini-4-')
       ? { thinkingConfig: { thinkingLevel } }
       : { temperature };
-    const nextFallbackTarget =
-      modelsToRun[i + 1] ||
-      (hasOpenAiCompatibleConfigured ? 'local-openai-compatible' : 'Larua Local Core');
+    const nextFallbackTarget = modelsToRun[i + 1] || 'Larua Local Core';
 
     // Step A: Attempt with Google Search Grounding if appropriate
     let skipDirectAttempt = false;
@@ -639,7 +585,7 @@ export async function executeGeminiStreamingTurn(
           turnBlocked.push(`Gemini (${model}) authentication failure: ${classified.summary}`);
           onFailover?.({
             from: model,
-            to: hasOpenAiCompatibleConfigured ? 'local-openai-compatible' : 'Larua Local Core',
+            to: 'Larua Local Core',
             reason: 'Provider authentication failure'
           });
         } else if (classified.category === 'model_unavailable') {
@@ -864,7 +810,7 @@ export async function executeGeminiStreamingTurn(
       if (classified.category === 'auth_failure') {
         onFailover?.({
           from: model,
-          to: hasOpenAiCompatibleConfigured ? 'local-openai-compatible' : 'Larua Local Core',
+          to: 'Larua Local Core',
           reason: 'Provider authentication failure'
         });
         break;
@@ -901,7 +847,7 @@ export async function executeGeminiStreamingTurn(
   };
 }
 
-function buildGeminiUserParts(prompt: string, attachments?: OpenAiAttachmentInput[]): any[] {
+function buildGeminiUserParts(prompt: string, attachments?: EngineAttachmentInput[]): any[] {
   const parts: any[] = [];
   if (Array.isArray(attachments)) {
     for (const att of attachments.slice(0, 8)) {
@@ -911,7 +857,7 @@ function buildGeminiUserParts(prompt: string, attachments?: OpenAiAttachmentInpu
       const cleanBase64 = att.data.includes('base64,') ? att.data.split('base64,')[1] : att.data;
       if (!cleanBase64 || cleanBase64.length > 14 * 1024 * 1024) continue;
       if (
-        SAFE_OPENAI_RASTER_MIMES.has(normalizedMime) ||
+        SAFE_RASTER_IMAGE_MIMES.has(normalizedMime) ||
         normalizedMime.startsWith('audio/') ||
         normalizedMime === 'application/pdf'
       ) {
@@ -945,7 +891,7 @@ async function callGeminiWithFallback(
   systemInstruction: string,
   geminiClient?: GoogleGenAI | null,
   history?: Array<{ role: string; content: string }>,
-  attachments?: OpenAiAttachmentInput[]
+  attachments?: EngineAttachmentInput[]
 ): Promise<{
   result: { modelUsed: string; text: string } | null;
   failures: ClassifiedProviderError[];
@@ -1071,23 +1017,14 @@ async function callGeminiWithFallback(
   return { result: null, failures };
 }
 
-export interface OpenAiToolDefinition {
-  type: 'function';
-  function: {
-    name: string;
-    description?: string;
-    parameters?: Record<string, any>;
-  };
-}
-
-export interface OpenAiAttachmentInput {
+export interface EngineAttachmentInput {
   name?: string;
   mimeType: string;
   data: string;
   size?: number;
 }
 
-const SAFE_OPENAI_RASTER_MIMES = new Set([
+const SAFE_RASTER_IMAGE_MIMES = new Set([
   'image/png',
   'image/jpeg',
   'image/jpg',
@@ -1095,227 +1032,6 @@ const SAFE_OPENAI_RASTER_MIMES = new Set([
   'image/gif',
   'image/bmp'
 ]);
-
-export async function callOpenAiCompatibleEngine(
-  prompt: string,
-  systemInstruction: string,
-  options: {
-    localEndpointOverride?: string;
-    localModelOverride?: string;
-    localApiKeyOverride?: string;
-    history?: Array<{ role: string; content: string }>;
-    attachments?: OpenAiAttachmentInput[];
-    tools?: OpenAiToolDefinition[];
-    executeTool?: (call: {
-      id?: string;
-      name: string;
-      args: Record<string, unknown>;
-    }) => Promise<{ success: boolean; data?: any; error?: string }>;
-    maxToolTurns?: number;
-  } = {}
-): Promise<{ modelUsed: string; text: string; toolsUsed?: string[] } | null> {
-  const overrideRaw = (options.localEndpointOverride || '').trim();
-  const envLocalRaw = (process.env.LOCAL_LLM_BASE_URL || '').trim();
-
-  const validOverrideUrl = overrideRaw ? parseValidHttpUrl(overrideRaw) : null;
-  if (overrideRaw && !validOverrideUrl) {
-    throw new Error('Invalid local endpoint override URL (must be http:// or https://)');
-  }
-
-  const validEnvLocalUrl = !overrideRaw && envLocalRaw ? parseValidHttpUrl(envLocalRaw) : null;
-  const localApiKey = (options.localApiKeyOverride || getLocalEndpointApiKey()).trim();
-
-  const baseMessages: Array<Record<string, any>> = [
-    { role: 'system', content: systemInstruction }
-  ];
-  if (Array.isArray(options.history)) {
-    for (const m of options.history.slice(-12)) {
-      if (m && typeof m.content === 'string' && m.content.trim().length > 0) {
-        baseMessages.push({
-          role: m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user',
-          content: m.content
-        });
-      }
-    }
-  }
-
-  const rasterImageParts: Array<{ type: 'image_url'; image_url: { url: string } }> = [];
-  if (Array.isArray(options.attachments)) {
-    for (const att of options.attachments.slice(0, 6)) {
-      if (!att || !att.data || !att.mimeType) continue;
-      const cleanMime = String(att.mimeType).split(';')[0].trim().toLowerCase();
-      if (!SAFE_OPENAI_RASTER_MIMES.has(cleanMime)) continue;
-      const normalizedMime = cleanMime === 'image/jpg' ? 'image/jpeg' : cleanMime;
-      const cleanBase64 = att.data.includes('base64,') ? att.data.split('base64,')[1] : att.data;
-      if (!cleanBase64 || cleanBase64.length > 14 * 1024 * 1024) continue;
-      rasterImageParts.push({
-        type: 'image_url',
-        image_url: { url: `data:${normalizedMime};base64,${cleanBase64.trim()}` }
-      });
-    }
-  }
-
-  if (rasterImageParts.length > 0) {
-    baseMessages.push({
-      role: 'user',
-      content: [{ type: 'text', text: prompt }, ...rasterImageParts]
-    });
-  } else {
-    baseMessages.push({ role: 'user', content: prompt });
-  }
-
-  const invokeChatCompletions = async (
-    baseUrl: string,
-    modelName: string,
-    authToken?: string
-  ): Promise<{ modelUsed: string; text: string; toolsUsed?: string[] }> => {
-    const normalizedUrl = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (authToken) {
-      headers.Authorization = `Bearer ${authToken}`;
-    }
-
-    const messages = baseMessages.map((m) => ({ ...m }));
-    const hasTools = Array.isArray(options.tools) && options.tools.length > 0 && typeof options.executeTool === 'function';
-    const maxTurns = hasTools ? Math.max(1, Math.min(options.maxToolTurns ?? 8, 12)) : 1;
-    const toolsUsed: string[] = [];
-
-    for (let turn = 0; turn < maxTurns; turn++) {
-      const payload: Record<string, any> = {
-        model: modelName,
-        messages,
-        temperature: 0.2,
-        max_tokens: 2048
-      };
-      if (hasTools) {
-        payload.tools = options.tools;
-      }
-
-      const res = await fetch(normalizedUrl, {
-        method: 'POST',
-        headers,
-        signal: AbortSignal.timeout(30000),
-        body: JSON.stringify(payload)
-      });
-      if (!res.ok) {
-        throw new Error(sanitizeMemoryContent(`OpenAI-compatible engine returned HTTP ${res.status}`));
-      }
-      const json: any = await res.json();
-      const msg = json?.choices?.[0]?.message;
-      if (!msg) {
-        throw new Error('OpenAI-compatible engine returned empty choice message');
-      }
-
-      const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-      if (toolCalls.length === 0 || !hasTools || !options.executeTool) {
-        const content = typeof msg.content === 'string' ? msg.content.trim() : '';
-        if (!content) {
-          throw new Error('OpenAI-compatible engine returned empty content');
-        }
-        return {
-          modelUsed: modelName,
-          text: content,
-          ...(toolsUsed.length > 0 ? { toolsUsed } : {})
-        };
-      }
-
-      messages.push(msg);
-      for (const call of toolCalls) {
-        const fnName = call?.function?.name;
-        if (!fnName || typeof fnName !== 'string') continue;
-        let parsedArgs: Record<string, unknown> = {};
-        if (typeof call.function?.arguments === 'string' && call.function.arguments.trim()) {
-          try {
-            parsedArgs = JSON.parse(call.function.arguments);
-          } catch {
-            parsedArgs = {};
-          }
-        } else if (call.function?.arguments && typeof call.function.arguments === 'object') {
-          parsedArgs = call.function.arguments;
-        }
-
-        const toolResult = await options.executeTool({
-          id: call.id,
-          name: fnName,
-          args: parsedArgs
-        });
-        toolsUsed.push(fnName);
-        messages.push({
-          role: 'tool',
-          tool_call_id: call.id || `${fnName}_${turn}`,
-          name: fnName,
-          content: JSON.stringify(toolResult)
-        });
-      }
-    }
-
-    if (toolsUsed.length > 0) {
-      try {
-        const summaryRes = await fetch(normalizedUrl, {
-          method: 'POST',
-          headers,
-          signal: AbortSignal.timeout(20000),
-          body: JSON.stringify({
-            model: modelName,
-            messages: [
-              ...messages,
-              {
-                role: 'user',
-                content: 'Summarize the actions completed and results observed from the tool executions above clearly and concisely.'
-              }
-            ],
-            temperature: 0.2,
-            max_tokens: 1024
-          })
-        });
-        if (summaryRes.ok) {
-          const summaryJson: any = await summaryRes.json();
-          const summaryContent = typeof summaryJson?.choices?.[0]?.message?.content === 'string'
-            ? summaryJson.choices[0].message.content.trim()
-            : '';
-          if (summaryContent) {
-            return {
-              modelUsed: modelName,
-              text: summaryContent,
-              toolsUsed
-            };
-          }
-        }
-      } catch {
-        // Fall through to deterministic summary of toolsUsed
-      }
-      return {
-        modelUsed: modelName,
-        text: `Completed ${toolsUsed.length} tool execution(s): ${Array.from(new Set(toolsUsed)).join(', ')}.`,
-        toolsUsed
-      };
-    }
-
-    throw new Error('OpenAI-compatible tool loop reached maximum turns without final text');
-  };
-
-  // 1. Explicit test/caller override endpoint
-  if (validOverrideUrl) {
-    const modelName = resolveSafeModelName(options.localModelOverride || process.env.LOCAL_LLM_MODEL, 'llama3.2');
-    return invokeChatCompletions(
-      validOverrideUrl.toString().replace(/\/+$/, ''),
-      modelName,
-      localApiKey || undefined
-    );
-  }
-
-  // 2. Validly configured LOCAL_LLM_BASE_URL
-  if (validEnvLocalUrl) {
-    const localModel = resolveSafeModelName(options.localModelOverride || process.env.LOCAL_LLM_MODEL, 'llama3.2');
-    return await invokeChatCompletions(
-      validEnvLocalUrl.toString().replace(/\/+$/, ''),
-      localModel,
-      localApiKey || undefined
-    );
-  }
-
-  return null;
-}
 
 /**
  * Orchestrates one reasoning turn through whichever inference engine is attached,
@@ -1329,16 +1045,6 @@ export async function executeSwappableReasoningTurn(
   const prefs = readStoredConnectionPrefs(input.customBaseDir);
   const targetEngine = normalizeLegacyEngineId(input.engineId) || getActiveReasoningEngineId(input.customBaseDir);
   const allowFallback = typeof input.allowFallback === 'boolean' ? input.allowFallback : prefs.autoFallbackEnabled;
-  const effectiveLocalEndpoint =
-    input.localEndpointOverride ||
-    (targetEngine === 'local-openai-compatible' && prefs.activeEngineId === 'local-openai-compatible'
-      ? prefs.activeLocalEndpoint
-      : undefined);
-  const effectiveLocalModel =
-    input.localModelOverride ||
-    (targetEngine === 'local-openai-compatible' && prefs.activeEngineId === 'local-openai-compatible'
-      ? prefs.activeModelName
-      : undefined);
 
   const retrieval = retrieveSixTierMemorySlice(input.prompt, {
     customBaseDir: input.customBaseDir,
@@ -1428,10 +1134,7 @@ export async function executeSwappableReasoningTurn(
         if (resolvedEngineId !== targetEngine) fallbackChain.push(resolvedEngineId);
         return {
           engineId: resolvedEngineId,
-          modelUsed:
-            resolvedEngineId !== targetEngine && targetEngine === 'local-openai-compatible'
-              ? `${gemRes.modelUsed} (cloud-fallback)`
-              : gemRes.modelUsed,
+          modelUsed: gemRes.modelUsed,
           responseText: gemRes.text,
           retrieval,
           latencyMs: Date.now() - start,
@@ -1444,47 +1147,6 @@ export async function executeSwappableReasoningTurn(
         fallbackChain.push(engineCandidate);
       }
       continue;
-    }
-
-    if (engineCandidate === 'local-openai-compatible') {
-      try {
-        const localRes = await callOpenAiCompatibleEngine(input.prompt, systemInstruction, {
-          localEndpointOverride: effectiveLocalEndpoint,
-          localModelOverride: effectiveLocalModel,
-          localApiKeyOverride: input.localApiKeyOverride,
-          history: input.history,
-          attachments: input.attachments
-        });
-        if (localRes) {
-          if (targetEngine !== 'local-openai-compatible') {
-            fallbackChain.push('local-openai-compatible');
-          }
-          return {
-            engineId: 'local-openai-compatible',
-            modelUsed:
-              targetEngine !== 'local-openai-compatible'
-                ? `${localRes.modelUsed} (local-fallback)`
-                : localRes.modelUsed,
-            responseText: localRes.text,
-            retrieval,
-            latencyMs: Date.now() - start,
-            usedFallback: targetEngine !== 'local-openai-compatible',
-            fallbackChain,
-            diagnosticFailures: diagnosticFailures.length > 0 ? diagnosticFailures : undefined
-          };
-        }
-        diagnosticFailures.push({
-          category: 'unconfigured',
-          provider: 'Local / OpenAI-Compatible',
-          summary: 'No LOCAL_LLM_BASE_URL configured.',
-          retryable: false
-        });
-      } catch (localErr) {
-        diagnosticFailures.push(
-          classifyProviderError(localErr, 'Local / OpenAI-Compatible', effectiveLocalModel)
-        );
-        if (!allowFallback) throw localErr;
-      }
     }
   }
 

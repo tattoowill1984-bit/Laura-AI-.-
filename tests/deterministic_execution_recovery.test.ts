@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import http from 'node:http';
 
 process.env.NODE_ENV = 'test';
 
@@ -11,9 +10,6 @@ import {
   resetGeminiQuotaGuard,
   recordGeminiQuotaError
 } from '../gemini_quota_guard.js';
-import {
-  callOpenAiCompatibleEngine
-} from '../swappable_engine.js';
 import { ensureSixTierOpenMemoryStore } from '../open_memory_store.js';
 import { synthesizeSovereignIntelligenceResponse } from '../sovereign_intelligence_synthesizer.js';
 import {
@@ -29,26 +25,18 @@ import {
   dispatchCompanionChatTool
 } from '../larua_control_bridge.js';
 
-describe('Deterministic Execution During Provider Outages & Tier 3/4 Tool Bridges', () => {
+describe('Deterministic Execution During Provider Outages & Tier 4 Tool Bridges', () => {
   let tmpBaseDir = '';
-  let savedLocalUrl: string | undefined;
-  let savedLocalModel: string | undefined;
   const createdTaskIdsToClean: string[] = [];
 
   beforeEach(() => {
     resetGeminiQuotaGuard();
-    savedLocalUrl = process.env.LOCAL_LLM_BASE_URL;
-    savedLocalModel = process.env.LOCAL_LLM_MODEL;
     tmpBaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'larua-det-exec-'));
     ensureSixTierOpenMemoryStore(tmpBaseDir);
   });
 
   afterEach(() => {
     resetGeminiQuotaGuard();
-    if (savedLocalUrl === undefined) delete process.env.LOCAL_LLM_BASE_URL;
-    else process.env.LOCAL_LLM_BASE_URL = savedLocalUrl;
-    if (savedLocalModel === undefined) delete process.env.LOCAL_LLM_MODEL;
-    else process.env.LOCAL_LLM_MODEL = savedLocalModel;
 
     while (createdTaskIdsToClean.length > 0) {
       const id = createdTaskIdsToClean.pop()!;
@@ -139,99 +127,7 @@ describe('Deterministic Execution During Provider Outages & Tier 3/4 Tool Bridge
     assert.equal(reloaded?.status, 'completed');
   });
 
-  it('4. Tier 3 OpenAI-compatible engine executes live tool_calls loop and returns synthesized final answer', async () => {
-    let round = 0;
-    const seenPayloads: any[] = [];
-    const server = http.createServer(async (req, res) => {
-      if (req.url === '/v1/chat/completions' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
-        const parsed = JSON.parse(body);
-        seenPayloads.push(parsed);
-        round++;
-
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        if (round === 1) {
-          assert.ok(Array.isArray(parsed.tools) && parsed.tools.length >= 20, 'Tier 3 must receive tool declarations');
-          res.end(
-            JSON.stringify({
-              choices: [
-                {
-                  message: {
-                    role: 'assistant',
-                    content: null,
-                    tool_calls: [
-                      {
-                        id: 'call_oai_1',
-                        type: 'function',
-                        function: {
-                          name: 'larua_get_health',
-                          arguments: '{}'
-                        }
-                      }
-                    ]
-                  }
-                }
-              ]
-            })
-          );
-          return;
-        }
-
-        const toolMsg = parsed.messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'call_oai_1');
-        assert.ok(toolMsg, 'Second OpenAI round must include role="tool" execution output');
-        const toolPayload = JSON.parse(toolMsg.content);
-        assert.equal(toolPayload.success, true);
-        assert.equal(toolPayload.data.status, 'operational');
-
-        res.end(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  role: 'assistant',
-                  content: 'Verified operational health via Tier 3 tool execution.'
-                }
-              }
-            ]
-          })
-        );
-        return;
-      }
-      res.writeHead(404);
-      res.end();
-    });
-
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-    const addr = server.address() as { port: number };
-    const endpoint = `http://127.0.0.1:${addr.port}/v1`;
-
-    try {
-      const openAiTools = [
-        ...CHAT_AUTONOMOUS_TOOL_DECLARATIONS,
-        ...COMPANION_CHAT_TOOL_DECLARATIONS
-      ].map((d: any) => ({
-        type: 'function' as const,
-        function: { name: d.name, description: d.description, parameters: { type: 'object', properties: {} } }
-      }));
-
-      const res = await callOpenAiCompatibleEngine('Check runtime health', 'Test system', {
-        localEndpointOverride: endpoint,
-        localModelOverride: 'local-tool-model',
-        tools: openAiTools,
-        executeTool: (call) => dispatchCompanionChatTool(call.name, call.args, { source: 'test_tier3' })
-      });
-
-      assert.ok(res);
-      assert.equal(res!.text, 'Verified operational health via Tier 3 tool execution.');
-      assert.deepEqual(res!.toolsUsed, ['larua_get_health']);
-      assert.equal(round, 2);
-    } finally {
-      await new Promise<void>((r) => server.close(() => r()));
-    }
-  });
-
-  it('5. Widened followUpRegex & AUTO_APPROVED_TOOLS queue non-destructive tasks without stalling on requiresApproval', () => {
+  it('4. Widened followUpRegex & AUTO_APPROVED_TOOLS queue non-destructive tasks without stalling on requiresApproval', () => {
     const tracked = extractAndTrackFollowUpsFromTurn(
       'Please inspect server.ts and verify startup config',
       { customBaseDir: tmpBaseDir, autoPlanBoundedTask: true }
@@ -254,7 +150,7 @@ describe('Deterministic Execution During Provider Outages & Tier 3/4 Tool Bridge
     assert.equal(customTask.steps[1].requiresApproval, true);
   });
 
-  it('6. Autonomous pulse Stage 5 runs scanAndAnticipateTasks and advances pending safe bounded task without an LLM', async () => {
+  it('5. Autonomous pulse Stage 5 runs scanAndAnticipateTasks and advances pending safe bounded task without an LLM', async () => {
     const pendingTask = createBoundedTask({
       objective: 'Audit workspace diagnostics readiness',
       maxSteps: 2,

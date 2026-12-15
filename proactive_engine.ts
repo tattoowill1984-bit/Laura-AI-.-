@@ -486,7 +486,7 @@ function scanClientFilesForSensitivePatterns(): { scannedFiles: number; flaggedL
         scannedFiles++;
         try {
           const content = fs.readFileSync(full, 'utf8');
-          if (/GEMINI_API_KEY|OPENAI_API_KEY|LOCAL_LLM_API_KEY/.test(content)) {
+          if (/GEMINI_API_KEY|OPENAI_API_KEY/.test(content)) {
             flaggedLines.push(`${path.relative(process.cwd(), full)}: references server env key name`);
           }
         } catch {}
@@ -642,7 +642,7 @@ async function synthesizeRealTaskArtifact(
     };
   }
 
-  // Use Swappable Engine Cascade (Gemini -> Flash-Lite -> OpenAI/Local -> Deterministic Manifest Core)
+  // Use Swappable Engine Cascade (Gemini primary -> fallback)
   const turn = await executeSwappableReasoningTurn({
     prompt: `Produce a concise, empirically grounded technical artifact for:\nTitle: ${task.title}\nDescription: ${task.description}\nContext: ${task.triggerContext}`,
     allowFallback: true

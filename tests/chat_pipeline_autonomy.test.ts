@@ -21,6 +21,17 @@ import {
   BLUETOOTH_TOOL_DECLARATIONS
 } from '../larua_control_bridge.js';
 import { evaluateToolExecutionPolicy } from '../permission_policy_evaluator.js';
+import {
+  isDeveloperOrAssistantNoise,
+  autoConsolidateTurnMemories
+} from '../larua_memory_engine.js';
+import { extractAndLearnFromInteraction } from '../autonomous_learning_engine.js';
+import {
+  runConversationReviewCycle,
+  loadUserUnderstandingStore
+} from '../conversation_review_engine.js';
+import { distillPostTrainingInsights } from '../sovereign_spine.js';
+import { requestScopedSecondOpinion } from '../second_opinion.js';
 
 const allTestDeclarations = [
   ...CHAT_AUTONOMOUS_TOOL_DECLARATIONS,
@@ -162,6 +173,30 @@ describe('LARUA — Chat Pipeline Autonomy & Intentional Tool Exposure', () => {
       assert.ok(intent.domains.includes('workspace'));
       assert.ok(intent.matchedToolNames.includes('larua_delete_file'));
       assert.ok(intent.matchedToolNames.includes('larua_write_file'));
+    });
+
+    it('routes expanded operational triggers while stripping polite prefixes and keeping GM conversational', () => {
+      const smsStatus = classifyChatTurnIntent('sms status');
+      assert.equal(smsStatus.category, 'RETRIEVAL');
+      assert.ok(smsStatus.domains.includes('communication'));
+      assert.ok(smsStatus.matchedToolNames.includes('larua_sms_manage'));
+
+      const briefing = classifyChatTurnIntent('Give me a morning briefing on open reminders and priorities');
+      assert.equal(briefing.category, 'ACTION');
+      assert.ok(briefing.matchedToolNames.includes('larua_get_unified_briefing'));
+
+      const investigate = classifyChatTurnIntent('investigate package.json');
+      assert.equal(investigate.category, 'ACTION');
+      assert.ok(investigate.matchedToolNames.includes('larua_coordinate_workflow'));
+
+      const politeFollowups = classifyChatTurnIntent('Hey Larua, can you please list open follow-ups?');
+      assert.equal(politeFollowups.category, 'ACTION');
+      assert.ok(politeFollowups.domains.includes('reminder'));
+      assert.ok(politeFollowups.matchedToolNames.includes('larua_manage_followup'));
+
+      const gm = classifyChatTurnIntent('GM');
+      assert.equal(gm.category, 'CONVERSATION');
+      assert.equal(gm.matchedToolNames.length, 0);
     });
   });
 
@@ -492,6 +527,81 @@ describe('LARUA — Chat Pipeline Autonomy & Intentional Tool Exposure', () => {
       assert.ok(toolRes);
       assert.equal(toolRes.success, false);
       assert.match(toolRes.error, /Explicit approval.*critical/i);
+    });
+  });
+
+  // ================================================================
+  // 5. DEVELOPER-NOISE FILTERING & SECOND-OPINION HONESTY
+  // ================================================================
+  describe('5. Memory Noise Guardrails & Second-Opinion Honesty', () => {
+    it('blocks TypeScript compiler errors, test logs, and dev recaps from polluting memory or learning', async () => {
+      const tsError = 'error TS2339: Property "foo" does not exist on type "Bar" during npm run lint';
+      const testLog = 'tsx --test tests/chat_pipeline_autonomy.test.ts Exited with code 1';
+      const devRecap = '/server.ts Modified route handler and Forwarded customBaseDir to helper';
+
+      assert.equal(isDeveloperOrAssistantNoise(tsError), true);
+      assert.equal(isDeveloperOrAssistantNoise(testLog), true);
+      assert.equal(isDeveloperOrAssistantNoise(devRecap), true);
+      assert.equal(isDeveloperOrAssistantNoise('Remember that I prefer concise morning briefings.'), false);
+
+      const isolatedState = path.join(tmpRoot, 'noise_guard', '.sovereign_state');
+      fs.mkdirSync(isolatedState, { recursive: true });
+
+      const learnRes = extractAndLearnFromInteraction({
+        prompt: `${tsError}. Instead of X do Y.`,
+        responseText: 'Done.',
+        toolsUsed: [],
+        customBaseDir: isolatedState
+      });
+      assert.equal(learnRes.rulesLearned.length, 0);
+
+      await runConversationReviewCycle({
+        customBaseDir: isolatedState,
+        sessionsOverride: [
+          {
+            id: 'noise_sess_1',
+            title: 'Dev log paste',
+            messages: [
+              { role: 'user', content: tsError },
+              { role: 'user', content: testLog },
+              { role: 'user', content: devRecap }
+            ]
+          }
+        ]
+      });
+      const understanding = loadUserUnderstandingStore(isolatedState);
+      assert.equal(understanding.observations.length, 0);
+
+      // Early-return smoke check on direct memory consolidation / spine distillation for dev noise
+      assert.doesNotThrow(() => autoConsolidateTurnMemories(tsError, 'TODO: fix TS2339 error in npm run lint'));
+      assert.doesNotThrow(() => distillPostTrainingInsights(`remember that ${devRecap}`, 'Noted.'));
+    });
+
+    it('rejects honestly when no Gemini client is available and returns real critique when configured', async () => {
+      await assert.rejects(
+        () =>
+          requestScopedSecondOpinion({
+            question: 'Should we deploy without staging?',
+            geminiClient: null
+          }),
+        /unavailable.*Gemini/i
+      );
+
+      const mockGemini = {
+        models: {
+          generateContent: async () => ({
+            text: 'Deploying without staging introduces regression risk unless automated canary rollback is verified.'
+          })
+        }
+      } as any;
+
+      const outcome = await requestScopedSecondOpinion({
+        question: 'Should we deploy without staging?',
+        geminiClient: mockGemini
+      });
+      assert.equal(outcome.result.assessment.authoritative, false);
+      assert.match(outcome.result.provider, /gemini/i);
+      assert.ok(outcome.result.assessment.potentialContradictions.length > 0);
     });
   });
 });

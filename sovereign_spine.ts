@@ -1,10 +1,11 @@
-// sovereign_spine.ts - Operational Data, Autonomous Consciousness & Governance
+// sovereign_spine.ts - Operational Data, Persistent Memory & Governance
 import fs from 'fs';
 import path from 'path';
 import { remember, UnifiedMemoryService } from './unified_memory_service.js';
 import { withCenturyMemory, nowUtcTs } from './century_memory.js';
 import { getActionReceipts } from './action_receipts.js';
 import { classifyWorkspaceTarget } from './workspace_inspection_policy.js';
+import { isDeveloperOrAssistantNoise } from './larua_memory_engine.js';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 
@@ -113,8 +114,8 @@ export function saveIdentity(identity: LaruaIdentity, customBaseDir?: string) {
   }
 }
 
-// 2. Stream of Consciousness (Background Thoughts)
-export function getStreamOfConsciousness(limit = 20, customBaseDir?: string): ThoughtEntry[] {
+// 2. Operational Notes Log (Background Activity Feed)
+export function getRecentOperationalNotes(limit = 20, customBaseDir?: string): ThoughtEntry[] {
   const dir = resolveSpineBaseDir(customBaseDir);
   initStorage(dir);
   const filePath = path.join(dir, 'thoughts.json');
@@ -719,7 +720,7 @@ let distilledFactsCount = 0;
 export function distillPostTrainingInsights(prompt: string, _responseText: string) {
   if (!prompt || typeof prompt !== 'string') return;
   const trimmed = prompt.trim();
-  if (trimmed.length < 4) return;
+  if (trimmed.length < 4 || isDeveloperOrAssistantNoise(trimmed)) return;
   const lower = trimmed.toLowerCase();
   const isQuestion = isInterrogativePrompt(trimmed);
 

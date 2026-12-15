@@ -1708,7 +1708,7 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
             </p>
             <pre className="text-[11px] font-mono text-cyan-300 bg-[#101014] p-2.5 rounded-lg border border-white/5 overflow-x-auto">
               python3 scripts/larua_engine_wrapper.py --verify{'\n'}
-              python3 scripts/larua_engine_wrapper.py --engine local --prompt &quot;Who are you?&quot;
+              python3 scripts/larua_engine_wrapper.py --engine gemini --prompt &quot;Who are you?&quot;
             </pre>
           </div>
         </div>

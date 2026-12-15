@@ -24,7 +24,9 @@ export type RetrievalDomain =
   | 'web_browse'
   | 'memory_search'
   | 'workspace_inspect'
-  | 'diagnostics';
+  | 'diagnostics'
+  | 'communication'
+  | 'tool_discovery';
 
 export interface ChatIntentResolution {
   category: ChatTurnCategory;
@@ -34,41 +36,60 @@ export interface ChatIntentResolution {
   matchedToolNames: string[];
 }
 
+function normalizeConversationalPrefix(prompt: string): string {
+  let current = (prompt || '').trim();
+  for (let i = 0; i < 3; i++) {
+    const next = current
+      .replace(/^(?:hey\s+larua|larua)[,:\s]+/i, '')
+      .replace(/^(?:can\s+you|could\s+you|would\s+you|will\s+you)\s+/i, '')
+      .replace(/^(?:please|kindly|just|go\s+ahead\s+and|i\s+need\s+you\s+to|i\s+want\s+you\s+to)\s+/i, '')
+      .trim();
+    if (next === current) break;
+    current = next;
+  }
+  return current.replace(/[?!.]+$/g, '').trim();
+}
+
 // 1. Pure conversational patterns (greetings, social check-ins, small talk, gratitude)
 const GREETING_OR_CHITCHAT_REGEX =
   /^(?:gm|good\s+morning|morning|good\s+afternoon|good\s+evening|good\s+day|g'day|gday|hello|hi|hey|howdy|yo|sup|what's\s+up|how\s+are\s+you|how\s+is\s+it\s+going|how\s+are\s+things|are\s+you\s+there|you\s+there|can\s+you\s+hear\s+me|ping|test|testing|hello\?|thanks|thank\s+you|thx|ty|appreciate\s+it|ok|okay|cool|nice|great|awesome|sounds\s+good|alright|sure|got\s+it|bye|goodbye|good\s+night|see\s+ya)[\s!.,?]*$/i;
 
 // 2. Action triggers (user requests an action, state change, or external communication)
 const COMMUNICATION_ACTION_REGEX =
-  /\b(?:send\s+(?:an?\s+)?email|draft\s+(?:an?\s+)?email|email\s+to\b|reply\s+to\s+(?:the\s+)?email|send\s+(?:an?\s+)?(?:sms|text)|text\s+(?:to\s+)?[a-z0-9+_-]+|send\s+(?:a\s+)?telegram|telegram\s+message)\b/i;
+  /\b(?:send\s+(?:an?\s+)?email|draft\s+(?:an?\s+)?email|email\s+to\b|reply\s+to\s+(?:the\s+)?email|send\s+(?:an?\s+)?(?:sms|text)|text\s+(?:to\s+)?[a-z0-9+_-]+|send\s+(?:a\s+)?telegram|telegram\s+message|pair\s+android(?:\s+(?:phone|device|companion))?|android\s+pair)\b/i;
 
 const REMINDER_ACTION_REGEX =
-  /\b(?:remind\s+me\s+(?:to|in|at|on|tomorrow|tonight)|set\s+(?:a\s+)?reminder|create\s+(?:a\s+)?reminder|schedule\s+(?:a\s+)?reminder|snooze\s+reminder|complete\s+reminder|dismiss\s+reminder|delete\s+reminder|clear\s+reminder|list\s+(?:my\s+)?reminders|show\s+reminders)\b/i;
+  /\b(?:remind\s+me\s+(?:to|in|at|on|tomorrow|tonight)|set\s+(?:a\s+)?reminder|create\s+(?:a\s+)?reminder|schedule\s+(?:a\s+)?reminder|snooze\s+reminder|complete\s+reminder|finish\s+reminder|done\s+reminder|dismiss\s+reminder|delete\s+reminder|remove\s+reminder|clear\s+reminder|list\s+(?:my\s+|open\s+)?(?:overdue\s+)?reminders|(?:show|check)\s+(?:overdue\s+)?(?:reminders|follow-?ups|commitments|assistant\s+briefing)|list\s+(?:open\s+)?(?:follow-?ups|commitments|assistant\s+briefing)|(?:complete|finish|resolve|track|create)\s+(?:commitment|follow-?up))\b/i;
 
 const LOGISTICS_ACTION_REGEX =
-  /\b(?:plan\s+logistics|manage\s+logistics|schedule\s+conflicts?|logistics\s+readiness|readiness\s+brief|logistics\s+scan|coordinate\s+(?:my\s+)?(?:schedule|plans?|day|itinerary))\b/i;
+  /\b(?:(?:plan|organize|prepare|manage)\s+logistics|(?:check|scan|show)\s+(?:schedule\s+conflicts?|conflicts?|buffer\s+conflicts?)|schedule\s+conflicts?|logistics\s+readiness|schedule\s+readiness|readiness\s+brief|logistics\s+scan|(?:list|show|check)\s+(?:my\s+)?logistics\s+plans?|coordinate\s+(?:logistics\s+)?plan|(?:resolve|fix|optimize|auto[- ]?prep)\s+(?:my\s+)?(?:schedule(?:\s+conflicts?)?|upcoming\s+plans?|conflicts?\s+and\s+prep)|coordinate\s+(?:my\s+)?(?:schedule|plans?|day|itinerary))\b/i;
 
 const WORKSPACE_MUTATION_REGEX =
-  /\b(?:write\s+file|create\s+file|save\s+file|delete\s+file|remove\s+file|move\s+file|rename\s+file|run\s+command|npm\s+(?:run\s+)?(?:test|lint|build)|git\s+(?:status|diff|log)|typecheck|run\s+tests?)\b/i;
+  /\b(?:write\s+file|create\s+file|save\s+file|delete\s+file|remove\s+file|move\s+file|rename\s+file|run\s+command|exec:|npm\s+(?:run\s+)?(?:test|lint|build)|git\s+(?:status|diff|log)|typecheck|env\s+check|run\s+(?:the\s+)?tests?|run\s+lint|run\s+build)\b/i;
 
 const TASK_OR_COORDINATION_REGEX =
-  /\b(?:create\s+(?:and\s+run\s+)?bounded\s+task|run\s+(?:bounded\s+)?task\s+bt_|execute\s+end-to-end|coordinate\s+workflow|triage\s+(?:all\s+)?(?:messages|communications|inbox)|autonomous\s+learning(?:\s+cycle)?)\b/i;
+  /\b(?:create\s+(?:and\s+run\s+|and\s+complete\s+)?(?:bounded\s+)?task|run\s+(?:bounded\s+)?task(?:\s+for|\s+bt_|\s+[a-z0-9_-]+)|complete\s+task|execute\s+end-to-end|coordinate\s+workflow|(?:morning|daily|unified|assistant)\s+(?:briefing|catch-?up|summary|overview)|catch\s+me\s+up|what(?:'s|\s+is)\s+on\s+my\s+plate|(?:triage|check\s+all)\s+(?:my\s+)?(?:messages|communications|comms|inbox|emails?)|autonomous\s+learning(?:\s+cycle)?)\b|^(?:investigate|research|audit)\s+\S+/i;
 
 const MEMORY_MUTATION_REGEX =
   /\b(?:remember\s+that\b|record\s+memory|verify\s+memory|delete\s+memory|archive\s+memory)\b/i;
 
-// 3. Retrieval triggers (read-only inspection of web, files, memory, or diagnostics)
+// 3. Retrieval triggers (read-only inspection of web, files, memory, diagnostics, comms)
+const COMMUNICATION_RETRIEVAL_REGEX =
+  /\b(?:(?:sms|android(?:\s+companion)?)\s+status|(?:sms|text|email|gmail)\s+history|(?:check|list|read|summarize|review)\s+(?:my\s+)?(?:latest\s+|unread\s+|recent\s+)?(?:email|emails|inbox|gmail)|search\s+(?:my\s+)?(?:email|emails|gmail)|(?:list|show)\s+(?:paired\s+)?(?:contacts|android\s+devices?))\b/i;
+
+const TOOL_DISCOVERY_REGEX = /^(?:search|find|list)\s+tools(?:\s|$)/i;
+
 const WEB_SEARCH_TRIGGER_REGEX =
   /\b(?:web\s+search|search\s+(?:the\s+)?web|search\s+for|google(?:\s+for|\s+search)?|look\s+up\s+online|latest\s+news(?:\s+on|\s+about)?|weather\s+in|stock\s+price\s+of|live\s+score)\b/i;
 
 const MEMORY_SEARCH_TRIGGER_REGEX =
-  /\b(?:search\s+(?:my\s+)?memory|find\s+in\s+memory|recall\s+(?:what|who|when|where|why|how)|what\s+did\s+we\s+decide|check\s+(?:my\s+)?memory)\b/i;
+  /\b(?:(?:search|query)\s+(?:my\s+)?memory|find\s+in\s+memory|recall\s+(?:what|who|when|where|why|how)|what\s+did\s+we\s+decide|check\s+(?:my\s+)?memory|what\s+do\s+you\s+(?:remember|know)\s+about\s+me)\b/i;
 
 const WORKSPACE_INSPECT_TRIGGER_REGEX =
-  /\b(?:list\s+files|list\s+dir(?:ectory)?|\bls\b|inspect\s+file|read\s+file|\bcat\b\s+[\w.-]+|view\s+file|show\s+files|inspect\s+(?:package\.json|server\.ts|tsconfig|src\/))\b/i;
+  /\b(?:list\s+files|list\s+dir(?:ectory)?|\bls\b|inspect\s+file|read\s+file|\bcat\b\s+[\w.-]+|view\s+file|show\s+files|inspect\s+(?:package\.json|server\.ts|tsconfig|src\/))\b|^(?:inspect|read|open|view)\s+(?!https?:\/\/)[\w./-]+$/i;
 
 const DIAGNOSTICS_TRIGGER_REGEX =
-  /\b(?:check\s+health|health\s+check|system\s+status|run\s+diagnostics|system\s+diagnostics|check\s+engine\s+health)\b/i;
+  /\b(?:check\s+health|health\s+check|system\s+health|system\s+status|run\s+(?:system\s+)?diagnostics|system\s+diagnostics|check\s+engine\s+health)\b|^diagnostics$/i;
 
 /**
  * Classifies an incoming chat turn into CONVERSATION, RETRIEVAL, or ACTION,
@@ -104,13 +125,14 @@ export function classifyChatTurnIntent(
     };
   }
 
+  const normalizedPrompt = normalizeConversationalPrefix(prompt) || prompt;
   const domains: Array<ActionDomain | RetrievalDomain> = [];
   const toolNames = new Set<string>();
 
   // 2. Action domain checks
   let isAction = false;
 
-  if (COMMUNICATION_ACTION_REGEX.test(prompt)) {
+  if (COMMUNICATION_ACTION_REGEX.test(normalizedPrompt) || COMMUNICATION_ACTION_REGEX.test(prompt)) {
     isAction = true;
     domains.push('communication');
     toolNames.add('larua_email_manage');
@@ -120,7 +142,7 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_search_memory');
   }
 
-  if (REMINDER_ACTION_REGEX.test(prompt)) {
+  if (REMINDER_ACTION_REGEX.test(normalizedPrompt)) {
     isAction = true;
     domains.push('reminder');
     toolNames.add('larua_create_reminder');
@@ -129,7 +151,7 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_manage_followup');
   }
 
-  if (LOGISTICS_ACTION_REGEX.test(prompt)) {
+  if (LOGISTICS_ACTION_REGEX.test(normalizedPrompt)) {
     isAction = true;
     domains.push('logistics');
     toolNames.add('larua_plan_logistics');
@@ -139,7 +161,7 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_manage_followup');
   }
 
-  if (WORKSPACE_MUTATION_REGEX.test(prompt)) {
+  if (WORKSPACE_MUTATION_REGEX.test(normalizedPrompt) || WORKSPACE_MUTATION_REGEX.test(prompt)) {
     isAction = true;
     domains.push('workspace');
     toolNames.add('larua_write_file');
@@ -150,7 +172,7 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_list_directory');
   }
 
-  if (TASK_OR_COORDINATION_REGEX.test(prompt)) {
+  if (TASK_OR_COORDINATION_REGEX.test(normalizedPrompt)) {
     isAction = true;
     domains.push('task');
     toolNames.add('larua_create_bounded_task');
@@ -160,7 +182,7 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_autonomous_learning');
   }
 
-  if (MEMORY_MUTATION_REGEX.test(prompt)) {
+  if (MEMORY_MUTATION_REGEX.test(normalizedPrompt)) {
     isAction = true;
     domains.push('memory');
     toolNames.add('larua_record_memory');
@@ -193,7 +215,7 @@ export function classifyChatTurnIntent(
   const naturalSearch =
     options.searchGroundingToggle !== false &&
     options.searchGroundingToggle !== 'off' &&
-    WEB_SEARCH_TRIGGER_REGEX.test(prompt);
+    WEB_SEARCH_TRIGGER_REGEX.test(normalizedPrompt);
 
   if (explicitSearch || naturalSearch) {
     isRetrieval = true;
@@ -203,20 +225,34 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_web_browse');
   }
 
-  if (MEMORY_SEARCH_TRIGGER_REGEX.test(prompt)) {
+  if (COMMUNICATION_RETRIEVAL_REGEX.test(normalizedPrompt)) {
+    isRetrieval = true;
+    domains.push('communication');
+    toolNames.add('larua_email_manage');
+    toolNames.add('larua_sms_manage');
+    toolNames.add('larua_telegram_manage');
+  }
+
+  if (TOOL_DISCOVERY_REGEX.test(normalizedPrompt)) {
+    isRetrieval = true;
+    domains.push('tool_discovery');
+    toolNames.add('larua_search_tools');
+  }
+
+  if (MEMORY_SEARCH_TRIGGER_REGEX.test(normalizedPrompt)) {
     isRetrieval = true;
     domains.push('memory_search');
     toolNames.add('larua_search_memory');
   }
 
-  if (WORKSPACE_INSPECT_TRIGGER_REGEX.test(prompt)) {
+  if (WORKSPACE_INSPECT_TRIGGER_REGEX.test(normalizedPrompt)) {
     isRetrieval = true;
     domains.push('workspace_inspect');
     toolNames.add('larua_list_directory');
     toolNames.add('larua_inspect_file');
   }
 
-  if (DIAGNOSTICS_TRIGGER_REGEX.test(prompt)) {
+  if (DIAGNOSTICS_TRIGGER_REGEX.test(normalizedPrompt)) {
     isRetrieval = true;
     domains.push('diagnostics');
     toolNames.add('larua_get_health');

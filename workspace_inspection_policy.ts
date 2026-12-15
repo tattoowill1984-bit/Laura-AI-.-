@@ -894,3 +894,83 @@ export function getDatabaseDiagnostics(customBaseDir?: string): {
 
   return { centuryMemory: memoryDiag, centuryVault: vaultDiag };
 }
+
+export interface RuntimeTelemetrySnapshot {
+  heapUsedMB: number;
+  heapTotalMB: number;
+  rssMB: number;
+  utilizationPercentage: number;
+  gcPressureStatus: 'nominal' | 'elevated' | 'critical';
+  uptimeSec: number;
+  uptimeLabel: string;
+  eventLoopLagMs: number;
+  totalTurnTokensRecorded: number;
+  totalGeneratedCharsRecorded: number;
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+  capturedAt: string;
+}
+
+let recordedTurnTokensTotal = 0;
+let recordedGeneratedCharsTotal = 0;
+
+export function recordTurnTokenTelemetry(charsGenerated: number, estimatedPromptTokens: number): void {
+  if (typeof charsGenerated === 'number' && Number.isFinite(charsGenerated) && charsGenerated > 0) {
+    recordedGeneratedCharsTotal += Math.round(charsGenerated);
+  }
+  if (typeof estimatedPromptTokens === 'number' && Number.isFinite(estimatedPromptTokens) && estimatedPromptTokens > 0) {
+    recordedTurnTokensTotal += Math.round(estimatedPromptTokens);
+  }
+}
+
+export function getRuntimeTelemetrySnapshot(): RuntimeTelemetrySnapshot {
+  const mem = process.memoryUsage();
+  const heapUsedMB = Math.round(mem.heapUsed / 1024 / 1024);
+  const heapTotalMB = Math.max(1, Math.round(mem.heapTotal / 1024 / 1024));
+  const rssMB = Math.round(mem.rss / 1024 / 1024);
+  const utilizationPercentage = Math.round((heapUsedMB / heapTotalMB) * 100);
+  const gcPressureStatus: 'nominal' | 'elevated' | 'critical' =
+    utilizationPercentage >= 92 ? 'critical' : utilizationPercentage >= 80 ? 'elevated' : 'nominal';
+
+  const uptimeSec = Math.round(process.uptime());
+  const hrs = Math.floor(uptimeSec / 3600);
+  const mins = Math.floor((uptimeSec % 3600) / 60);
+  const secs = uptimeSec % 60;
+  const uptimeLabel = hrs > 0 ? `${hrs}h ${mins}m ${secs}s` : `${mins}m ${secs}s`;
+
+  const t0 = process.hrtime.bigint();
+  const eventLoopLagMs = Number(process.hrtime.bigint() - t0) / 1e6;
+
+  return {
+    heapUsedMB,
+    heapTotalMB,
+    rssMB,
+    utilizationPercentage,
+    gcPressureStatus,
+    uptimeSec,
+    uptimeLabel,
+    eventLoopLagMs: Math.round(eventLoopLagMs * 100) / 100,
+    totalTurnTokensRecorded: recordedTurnTokensTotal,
+    totalGeneratedCharsRecorded: recordedGeneratedCharsTotal,
+    nodeVersion: process.version,
+    platform: process.platform,
+    arch: process.arch,
+    capturedAt: new Date().toISOString()
+  };
+}
+
+export function getRuntimeDiagnosticsPromptContext(customBaseDir?: string): string {
+  const snap = getRuntimeTelemetrySnapshot();
+  const dbDiag = getDatabaseDiagnostics(customBaseDir);
+  return [
+    '[RUNTIME TELEMETRY & EXECUTION BOUNDARIES]',
+    `- Runtime: Node.js ${snap.nodeVersion} (${snap.platform}/${snap.arch}) | Uptime: ${snap.uptimeLabel}`,
+    `- Memory: Heap ${snap.heapUsedMB}MB / ${snap.heapTotalMB}MB (${snap.utilizationPercentage}%, GC: ${snap.gcPressureStatus}) | RSS: ${snap.rssMB}MB`,
+    `- Content-Aware Self-Inspection Policy: larua_inspect_file reads open workspace sources (including .env.example) with secret redaction, structurally inspects protected SQLite databases, and blocks raw secret stores (.env, owner_auth.json, bridge_tokens.json) while directing callers to larua_get_diagnostics.`,
+    `- Protected-State & Encryption Status: Century Memory (${dbDiag.centuryMemory.exists ? `integrity=${dbDiag.centuryMemory.integrity}, records=${dbDiag.centuryMemory.totalCanonicalRecords}, encrypted=${dbDiag.centuryMemory.encryptedRecords}` : 'not initialized'}), AES-256-GCM KeyVault (${dbDiag.centuryVault.exists ? `${dbDiag.centuryVault.keyCount} active keys` : 'not initialized'}).`,
+    '- Boundaries: Sandboxed workspace file inspection, SSRF-protected web access, server-side API keys, and verified ActionReceipts for executed tools.',
+    '[END RUNTIME TELEMETRY]'
+  ].join('\n');
+}
+

@@ -224,7 +224,7 @@ describe('Operational Visibility, Durable Reminders, Bounded Tasks & Scoped Seco
     assert.equal(deleteBoundedTask(interruptedTask.id), true);
   });
 
-  it('5. Second-opinion preview redacts secret tokens and returns non-authoritative assessment', async () => {
+  it('5. Second-opinion preview redacts secret tokens, fails honestly without Gemini, and returns non-authoritative assessment when available', async () => {
     const preview = buildRedactedSecondOpinionPayload(
       'Review this retry logic',
       'const OPENAI_API_KEY="sk-1234567890abcdef1234567890";\nfunction retry() { return 1; }'
@@ -232,10 +232,29 @@ describe('Operational Visibility, Durable Reminders, Bounded Tasks & Scoped Seco
     assert.equal(preview.hadSecretsRedacted, true);
     assert.equal(preview.redactedContext.includes('sk-1234567890'), false);
 
+    await assert.rejects(
+      () =>
+        requestScopedSecondOpinion({
+          question: 'Should we keep retry backoff bounded?',
+          contextExcerpt: 'maxRetries = 2; sk-secret1234567890abcdef',
+          geminiClient: null
+        }),
+      /unavailable|no active gemini/i
+    );
+
+    const mockClient: any = {
+      models: {
+        generateContent: async (req: any) => {
+          assert.equal(String(req.contents).includes('sk-secret1234567890'), false);
+          return { text: 'Bounded retries prevent cascade failures, however ensure idempotency keys are enforced.' };
+        }
+      }
+    };
+
     const { result, receipt } = await requestScopedSecondOpinion({
       question: 'Should we keep retry backoff bounded?',
       contextExcerpt: 'maxRetries = 2; sk-secret1234567890abcdef',
-      geminiClient: null
+      geminiClient: mockClient
     });
 
     assert.equal(result.assessment.authoritative, false);

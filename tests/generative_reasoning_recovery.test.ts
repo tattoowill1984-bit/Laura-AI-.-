@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import http from 'node:http';
 import { ThinkingLevel } from '@google/genai';
 
 process.env.NODE_ENV = 'test';
@@ -56,14 +55,10 @@ function makeStream(chunks: any[]) {
 describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
   let tmpBaseDir = '';
   let savedGeminiKey: string | undefined;
-  let savedOpenAiKey: string | undefined;
-  let savedLocalUrl: string | undefined;
 
   beforeEach(() => {
     resetGeminiQuotaGuard();
     savedGeminiKey = process.env.GEMINI_API_KEY;
-    savedOpenAiKey = process.env.OPENAI_API_KEY;
-    savedLocalUrl = process.env.LOCAL_LLM_BASE_URL;
     tmpBaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'larua-gen-recovery-'));
     ensureSixTierOpenMemoryStore(tmpBaseDir);
   });
@@ -72,10 +67,6 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
     resetGeminiQuotaGuard();
     if (savedGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = savedGeminiKey;
-    if (savedOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = savedOpenAiKey;
-    if (savedLocalUrl === undefined) delete process.env.LOCAL_LLM_BASE_URL;
-    else process.env.LOCAL_LLM_BASE_URL = savedLocalUrl;
     try {
       fs.rmSync(tmpBaseDir, { recursive: true, force: true });
     } catch {}
@@ -208,40 +199,43 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
   });
 
   it('3. Provider disconnection (ECONNREFUSED) classifies as disconnected without erasing saved connection config', async () => {
-    const connServer = http.createServer((req, res) => {
-      if (req.url === '/v1/models') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ data: [{ id: 'mock-local-model' }] }));
-        return;
+    process.env.GEMINI_API_KEY = 'AIzaSyFakeConnTestKeyForMockUnitTest12345';
+    let simulateDisconnect = false;
+    const mockAi: any = {
+      models: {
+        list: async () => ({
+          page: [{ name: 'models/gemini-3.5-flash-lite' }, { name: 'models/gemini-4-hydrogen' }]
+        }),
+        get: async ({ model }: any) => {
+          if (simulateDisconnect) {
+            throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1'), { code: 'ECONNREFUSED' });
+          }
+          return { name: `models/${model}` };
+        },
+        generateContent: async () => ({ text: 'VERIFIED' })
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }));
-    });
-    await new Promise<void>((r) => connServer.listen(0, '127.0.0.1', () => r()));
-    const addr = connServer.address() as { port: number };
-    const localUrl = `http://127.0.0.1:${addr.port}/v1`;
+    };
 
-    await discoverAvailableModels({ customBaseDir: tmpBaseDir, probeLocalEndpoints: [localUrl], skipDefaultLoopbackScan: true });
+    await discoverAvailableModels({ customBaseDir: tmpBaseDir, geminiClient: mockAi });
     const connected = await connectSelectedModel({
-      candidateIdOrEngineId: `local:${localUrl}::mock-local-model`,
+      candidateIdOrEngineId: 'gemini:gemini-3.5-flash-lite',
       approved: true,
-      customBaseDir: tmpBaseDir
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockAi
     });
     assert.equal(connected.connected, true);
 
-    // Shut down server cleanly to simulate sudden disconnection
-    await new Promise<void>((r) => connServer.close(() => r()));
-
-    const hc = await runConnectionHealthCheck({ customBaseDir: tmpBaseDir });
-    assert.equal(hc.health['local-openai-compatible']?.status, 'disconnected');
+    // Simulate sudden network disconnection
+    simulateDisconnect = true;
+    const hc = await runConnectionHealthCheck({ customBaseDir: tmpBaseDir, geminiClient: mockAi });
+    assert.equal(hc.health['gemini-3.5-flash-lite']?.status, 'disconnected');
 
     // Saved connection configuration MUST NOT be erased on temporary/sudden disconnection
     const preservedState = loadLlmConnectionState(tmpBaseDir);
-    assert.equal(preservedState.activeEngineId, 'local-openai-compatible');
-    assert.equal(preservedState.activeModelName, 'mock-local-model');
-    assert.equal(preservedState.activeLocalEndpoint, localUrl);
+    assert.equal(preservedState.activeEngineId, 'gemini-3.5-flash-lite');
+    assert.equal(preservedState.activeModelName, 'gemini-3.5-flash-lite');
 
-    const netErr = classifyProviderError(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1'), { code: 'ECONNREFUSED' }), 'Local / OpenAI-Compatible');
+    const netErr = classifyProviderError(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1'), { code: 'ECONNREFUSED' }), 'Google Gemini');
     assert.equal(netErr.category, 'disconnected');
   });
 
@@ -363,47 +357,40 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
     assert.equal(getLastGeminiProviderStatus()?.ok, true);
   });
 
-  it('7. Fallback activation cascades to backup Gemini or Local OpenAI-compatible and respects autoFallbackEnabled=false', async () => {
-    // 7a. Primary fails 429 -> backup local HTTP server succeeds
-    const localServer = http.createServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ choices: [{ message: { content: 'Local HTTP fallback succeeded.' } }] }));
-    });
-    await new Promise<void>((r) => localServer.listen(0, '127.0.0.1', () => r()));
-    const addr = localServer.address() as { port: number };
-    const localUrl = `http://127.0.0.1:${addr.port}/v1`;
-
-    try {
-      const failingGemini: any = {
-        models: {
-          generateContent: async () => {
-            throw new Error('429 RESOURCE_EXHAUSTED');
+  it('7. Fallback activation cascades to backup Gemini model and respects autoFallbackEnabled=false', async () => {
+    process.env.GEMINI_API_KEY = 'AIzaSyFakeCascadeTestKeyForMockUnitTest12345';
+    const cascadingGemini: any = {
+      models: {
+        generateContent: async (req: any) => {
+          if (req.model === 'gemini-4-hydrogen') {
+            const err: any = new Error('503 UNAVAILABLE: temporary model congestion');
+            err.status = 503;
+            throw err;
           }
+          return { text: `Backup Gemini cascade served by ${req.model}.` };
         }
-      };
-      const turn = await executeSwappableReasoningTurn({
-        prompt: 'Fallback check',
-        engineId: 'gemini-4-hydrogen',
-        customBaseDir: tmpBaseDir,
-        geminiClient: failingGemini,
-        localEndpointOverride: localUrl,
-        localModelOverride: 'local-fallback-qwen'
-      });
-      assert.equal(turn.engineId, 'local-openai-compatible');
-      assert.equal(turn.usedFallback, true);
-      assert.equal(turn.responseText, 'Local HTTP fallback succeeded.');
+      }
+    };
 
-      // 7b. When autoFallbackEnabled is false, resolveGeminiCandidateModels must NOT append fallback models
-      const strictCandidates = resolveGeminiCandidateModels({
-        activeEngineProfile: 'gemini-4-hydrogen',
-        activeModelName: 'gemini-3.5-flash-lite',
-        fallbackOrder: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
-        autoFallbackEnabled: false
-      });
-      assert.deepEqual(strictCandidates, ['gemini-3.5-flash-lite']);
-    } finally {
-      await new Promise<void>((r) => localServer.close(() => r()));
-    }
+    const turn = await executeSwappableReasoningTurn({
+      prompt: 'Fallback check',
+      engineId: 'gemini-4-hydrogen',
+      customBaseDir: tmpBaseDir,
+      geminiClient: cascadingGemini
+    });
+    assert.equal(turn.engineId, 'gemini-3.5-flash-lite');
+    assert.equal(turn.modelUsed, 'gemini-3.5-flash-lite');
+    assert.equal(turn.usedFallback, true);
+    assert.match(turn.responseText, /Backup Gemini cascade served by gemini-3\.5-flash-lite/);
+
+    // 7b. When autoFallbackEnabled is false, resolveGeminiCandidateModels must NOT append fallback models
+    const strictCandidates = resolveGeminiCandidateModels({
+      activeEngineProfile: 'gemini-4-hydrogen',
+      activeModelName: 'gemini-3.5-flash-lite',
+      fallbackOrder: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+      autoFallbackEnabled: false
+    });
+    assert.deepEqual(strictCandidates, ['gemini-3.5-flash-lite']);
   });
 
   it('8. Correct provider registration surfaces discovered models in listReasoningEngines and larua_get_diagnostics', async () => {
@@ -418,8 +405,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
 
     const disc = await discoverAvailableModels({
       customBaseDir: tmpBaseDir,
-      geminiClient: mockAi,
-      skipDefaultLoopbackScan: true
+      geminiClient: mockAi
     });
     assert.ok(disc.candidates.some((c) => c.modelName === 'gemini-3.5-flash-lite'));
 
@@ -453,7 +439,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
       }
     };
 
-    await discoverAvailableModels({ customBaseDir: tmpBaseDir, geminiClient: mockAi, skipDefaultLoopbackScan: true });
+    await discoverAvailableModels({ customBaseDir: tmpBaseDir, geminiClient: mockAi });
     const conn = await connectSelectedModel({
       candidateIdOrEngineId: 'gemini:gemini-3.5-flash-lite',
       approved: true,
@@ -536,44 +522,42 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
 
   it('11. Recovery after explicitly approved model switch preserves invariants and resumes generation', async () => {
     process.env.GEMINI_API_KEY = 'AIzaSyFakeSwitchRecoveryKeyMockUnitTest12345';
-    const localServer = http.createServer((req, res) => {
-      if (req.url === '/v1/models') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ data: [{ id: 'healthy-local-qwen' }] }));
-        return;
+    const mockAi: any = {
+      models: {
+        list: async () => ({
+          page: [{ name: 'models/gemini-4-hydrogen' }, { name: 'models/gemini-3.5-flash-lite' }]
+        }),
+        generateContent: async (req: any) => ({
+          text: req.contents.includes('VERIFIED') ? 'VERIFIED' : `Resumed seamlessly on ${req.model}.`
+        })
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ choices: [{ message: { content: 'Resumed seamlessly on healthy-local-qwen.' } }] }));
+    };
+
+    // Simulate temporary failure on primary model and explicitly approve switch to flash-lite
+    recordGeminiQuotaError(new Error('429 RESOURCE_EXHAUSTED'));
+    assert.equal(isGeminiQuotaExhausted(), true);
+    resetGeminiQuotaGuard();
+
+    await discoverAvailableModels({ customBaseDir: tmpBaseDir, geminiClient: mockAi });
+    const switched = await connectSelectedModel({
+      candidateIdOrEngineId: 'gemini:gemini-3.5-flash-lite',
+      approved: true,
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockAi
     });
-    await new Promise<void>((r) => localServer.listen(0, '127.0.0.1', () => r()));
-    const addr = localServer.address() as { port: number };
-    const localUrl = `http://127.0.0.1:${addr.port}/v1`;
+    assert.equal(switched.connected, true);
+    assert.equal(switched.activeModelName, 'gemini-3.5-flash-lite');
+    assert.equal(switched.machineInvariantCheck?.preserved, true);
 
-    try {
-      // Simulate active Gemini suffering quota exhaustion
-      recordGeminiQuotaError(new Error('429 RESOURCE_EXHAUSTED'));
-      assert.equal(isGeminiQuotaExhausted(), true);
-
-      // Discover and explicitly approve switch to healthy local model
-      await discoverAvailableModels({ customBaseDir: tmpBaseDir, probeLocalEndpoints: [localUrl], skipDefaultLoopbackScan: true });
-      const switched = await connectSelectedModel({
-        candidateIdOrEngineId: `local:${localUrl}::healthy-local-qwen`,
-        approved: true,
-        customBaseDir: tmpBaseDir
-      });
-      assert.equal(switched.connected, true);
-      assert.equal(switched.machineInvariantCheck?.preserved, true);
-
-      const resumedTurn = await executeSwappableReasoningTurn({
-        prompt: 'Continue working after model switch',
-        customBaseDir: tmpBaseDir
-      });
-      assert.equal(resumedTurn.engineId, 'local-openai-compatible');
-      assert.equal(resumedTurn.usedFallback, false);
-      assert.ok(resumedTurn.responseText.includes('Resumed seamlessly on healthy-local-qwen'));
-    } finally {
-      await new Promise<void>((r) => localServer.close(() => r()));
-    }
+    const resumedTurn = await executeSwappableReasoningTurn({
+      prompt: 'Continue working after model switch',
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockAi
+    });
+    assert.equal(resumedTurn.engineId, 'gemini-3.5-flash-lite');
+    assert.equal(resumedTurn.modelUsed, 'gemini-3.5-flash-lite');
+    assert.equal(resumedTurn.usedFallback, false);
+    assert.ok(resumedTurn.responseText.includes('Resumed seamlessly on gemini-3.5-flash-lite'));
   });
 
   it('12. Context-aware fallback distinguishes failure causes instead of repeating a misleading static disconnected message', async () => {
@@ -679,7 +663,7 @@ describe('LARUA Generative Reasoning Availability & Fallback Recovery', () => {
     const candidates = resolveGeminiCandidateModels({
       activeEngineProfile: 'gemini-4-hydrogen',
       activeModelName: 'gemini-4-hydrogen',
-      fallbackOrder: ['gemini-3.5-flash-lite', 'local-openai-compatible', 'deterministic-manifest-engine'],
+      fallbackOrder: ['gemini-3.5-flash-lite', 'deterministic-manifest-engine'],
       autoFallbackEnabled: true,
       discoveredModels: ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-2.5-flash']
     });

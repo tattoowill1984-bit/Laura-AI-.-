@@ -5,7 +5,6 @@ import vm from 'node:vm';
 import type { GoogleGenAI } from '@google/genai';
 import type {
   AutonomousLearningState,
-  ConceptMasteryItem,
   ContradictionProtocol,
   LearnedBehavioralRule,
   LearningComparisonRow,
@@ -27,6 +26,7 @@ import {
   validateUrlSafety
 } from './autonomous_web_engine.js';
 import {
+  isDeveloperOrAssistantNoise,
   recordUnifiedMemory,
   sanitizeMemoryContent,
   searchUnifiedAndCenturyMemories
@@ -42,10 +42,9 @@ import {
   getContradictionKernelStatus
 } from './contradiction_kernel.js';
 import {
-  getLiveSelfAwarenessState,
-  recordEmpiricalLearningOutcome
-} from './self_awareness_module.js';
-import { getRecentReflections } from './reflection_engine.js';
+  getRecentReflections,
+  recordOperationalOutcome
+} from './reflection_engine.js';
 import { loadKnowledgeBase } from './persistent_knowledge_base.js';
 import { loadUserUnderstandingStore } from './conversation_review_engine.js';
 import { requestScopedSecondOpinion } from './second_opinion.js';
@@ -156,7 +155,9 @@ function normalizeTopicKey(topic: string): string {
     .slice(0, 64) || 'general_inquiry';
 }
 
-function inferConceptCategory(text: string): ConceptMasteryItem['category'] {
+function inferConceptCategory(
+  text: string
+): 'systems_concurrency' | 'dialectical_logic' | 'research' | 'security_boundaries' | 'operations' {
   const lower = text.toLowerCase();
   if (/(dialectic|contradict|branch|thesis|epistemic|consensus)/.test(lower)) {
     return 'dialectical_logic';
@@ -164,11 +165,11 @@ function inferConceptCategory(text: string): ConceptMasteryItem['category'] {
   if (/(security|ssrf|sandbox|auth|token|permission|isolation|vulnerability)/.test(lower)) {
     return 'security_boundaries';
   }
-  if (/(transformer|attention|token|model|llm|embedding|kv|inference)/.test(lower)) {
-    return 'transformer_mechanics';
+  if (/(research|web|search|study|documentation|api)/.test(lower)) {
+    return 'research';
   }
-  if (/(self-aware|awareness|metacognit|reflection|introspect)/.test(lower)) {
-    return 'epistemic_metacognition';
+  if (/(schedule|reminder|email|sms|telegram|workflow|followup|task)/.test(lower)) {
+    return 'operations';
   }
   return 'systems_concurrency';
 }
@@ -225,6 +226,9 @@ export function queueLearningTarget(
   const topic = sanitizeMemoryContent(input.topic || '').trim();
   if (!topic) {
     throw new Error('Learning target topic is required.');
+  }
+  if (input.source !== 'user_explicit' && isDeveloperOrAssistantNoise(topic)) {
+    throw new Error('Rejected non-user developer log noise as learning target.');
   }
   const state = loadAutonomousLearningState(customBaseDir);
   const now = new Date().toISOString();
@@ -406,6 +410,13 @@ export function extractAndLearnFromInteraction(
   let queuedTarget: LearningTargetItem | undefined;
 
   if (!trimmedPrompt && !input.blockedOrUnavailable?.length && !input.claimDiscrepancies?.length) {
+    return { rulesLearned };
+  }
+  if (
+    isDeveloperOrAssistantNoise(input.prompt || '') &&
+    !input.blockedOrUnavailable?.length &&
+    !input.claimDiscrepancies?.length
+  ) {
     return { rulesLearned };
   }
 
@@ -701,32 +712,7 @@ export function selectNextLearningTarget(options: {
     // non-fatal
   }
 
-  // 4. Emergent or lowest-mastery self-awareness concepts (skip when isolated customBaseDir has custom tests)
-  if (!options.customBaseDir) {
-    try {
-      const awareness = getLiveSelfAwarenessState();
-      const sortedConcepts = [...awareness.learningTrajectory.conceptsMastery]
-        .filter((c) => options.ignoreCooldown || !isTopicOnCooldown(state, c.conceptName, nowMs))
-        .sort((a, b) => a.proficiencyScore - b.proficiencyScore);
-      const weakest = sortedConcepts.find((c) => c.epistemicStatus === 'emergent' || c.proficiencyScore < 85) || sortedConcepts[0];
-      if (weakest) {
-        return queueLearningTarget(
-          {
-            topic: weakest.conceptName,
-            questionOrHypothesis: `Deepen verified operational mastery in "${weakest.conceptName}" beyond current ${weakest.proficiencyScore}% baseline.`,
-            source: 'emergent_awareness',
-            priority: 72,
-            maxDepth: 2
-          },
-          options.customBaseDir
-        );
-      }
-    } catch {
-      // non-fatal
-    }
-  }
-
-  // 5. Low-confidence Knowledge Base gaps (global runtime store only)
+  // 4. Low-confidence Knowledge Base gaps (global runtime store only)
   if (!options.customBaseDir) {
     try {
       const kb = loadKnowledgeBase();
@@ -1517,10 +1503,10 @@ export async function runAutonomousLearningCycle(
     stopReason
   };
 
-  // Update Larua's live empirical mastery when running in global runtime mode
+  // Update Larua's empirical outcome ledger when running in global runtime mode
   if (!baseDir) {
     try {
-      recordEmpiricalLearningOutcome({
+      recordOperationalOutcome({
         domain: target.topic,
         category: inferConceptCategory(`${target.topic} ${target.questionOrHypothesis}`),
         success: shouldConsolidate,

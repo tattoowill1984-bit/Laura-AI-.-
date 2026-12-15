@@ -142,7 +142,7 @@ const SENSITIVE_PATTERNS = [
   { pattern: /ghp_[A-Za-z0-9]{30,}/g, replacement: '[REDACTED_GH_TOKEN]' },
   // Env-style API key assignments
   {
-    pattern: /((?:LOCAL_LLM_API_KEY|LARUA_BRIDGE_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY)\s*=\s*['"]?)[^\s'"]{4,}/gi,
+    pattern: /((?:LARUA_BRIDGE_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY)\s*=\s*['"]?)[^\s'"]{4,}/gi,
     replacement: '$1[REDACTED_SECRET]'
   },
   // Credit Card Numbers (Luhn-like grouping)
@@ -167,7 +167,6 @@ export function scrubSensitiveData(text: string): { scrubbedText: string; redact
   }
 
   const runtimeSecrets = [
-    process.env.LOCAL_LLM_API_KEY,
     process.env.LARUA_BRIDGE_API_KEY,
     process.env.OPENAI_API_KEY,
     process.env.CUSTOM_GEMINI_API_KEY,

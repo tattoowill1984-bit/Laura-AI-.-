@@ -2708,49 +2708,14 @@ export default function App() {
               </div>
             </div>
 
-            <div className="rounded-xl bg-black/25 border border-white/8 p-3.5 space-y-2.5">
+            <div className="rounded-xl bg-black/25 border border-white/8 p-3.5 space-y-2">
               <div>
-                <p className="text-slate-100 font-medium">Interchangeable Capability Routing</p>
+                <p className="text-slate-100 font-medium">Multimodal Capability Provider</p>
                 <p className="text-[11px] text-slate-400">
-                  Switch active providers per capability when configured via server Secrets.
+                  Server-side capability status for Vision, Listening (STT), Speaking (TTS), and Image Generation.
                 </p>
               </div>
-
-              {(['vision', 'stt', 'tts', 'image_generation'] as ProviderCapability[]).map((cap) => {
-                const capLabel =
-                  cap === 'vision'
-                    ? 'Vision & Snapshots'
-                    : cap === 'stt'
-                    ? 'Listening (Speech-to-Text)'
-                    : cap === 'tts'
-                    ? 'Speaking (Neural TTS)'
-                    : 'Image Generation';
-                const currentPid = capabilityPrefs?.providers?.[cap] || 'gemini';
-                const candidates = capabilityProviders.filter((p) => p.capabilities.includes(cap));
-                return (
-                  <div key={cap} className="flex items-center justify-between gap-3 py-1.5 border-t border-white/6">
-                    <span className="text-slate-200">{capLabel}</span>
-                    <select
-                      value={currentPid}
-                      onChange={(e) =>
-                        void handleUpdateCapabilityPref({
-                          providers: { [cap]: e.target.value as CapabilityProviderId }
-                        })
-                      }
-                      aria-label={`Select provider for ${capLabel}`}
-                      className="bg-[#0E0F13] border border-white/15 rounded-lg px-2.5 py-1 text-slate-100 max-w-[200px]"
-                    >
-                      {candidates.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.id.toUpperCase()} {p.configured ? '(Ready)' : '(Needs server env)'}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                );
-              })}
-
-              <div className="pt-2 border-t border-white/8 space-y-1.5">
+              <div className="space-y-1.5 pt-1">
                 {capabilityProviders.map((p) => (
                   <div key={p.id} className="flex items-center justify-between text-[11px]">
                     <span className="text-slate-300">{p.displayName}</span>

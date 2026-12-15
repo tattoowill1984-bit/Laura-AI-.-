@@ -62,8 +62,6 @@ function buildLlmRuntimeDiagnosticSummary() {
   const activeProvider =
     activeEngineId === 'gemini-4-hydrogen' || activeEngineId === 'gemini-3.5-flash-lite'
       ? 'Google Gemini'
-      : activeEngineId === 'local-openai-compatible'
-      ? 'Local / OpenAI-Compatible'
       : 'Larua Local Core';
 
   return {
@@ -396,7 +394,7 @@ export const APPROVED_COMMAND_REGISTRY: Record<string, ApprovedCommandConfig> = 
     binary: 'node',
     args: [
       '-e',
-      'console.log(JSON.stringify({ nodeEnv: process.env.NODE_ENV || null, hasGeminiKey: Boolean((process.env.GEMINI_API_KEY || "").trim()), hasLocalLlmUrl: Boolean((process.env.LOCAL_LLM_BASE_URL || "").trim()), hasOwnerPasscode: Boolean((process.env.LARUA_OWNER_PASSCODE || "").trim()) }))'
+      'console.log(JSON.stringify({ nodeEnv: process.env.NODE_ENV || null, hasGeminiKey: Boolean((process.env.GEMINI_API_KEY || "").trim()), hasOwnerPasscode: Boolean((process.env.LARUA_OWNER_PASSCODE || "").trim()) }))'
     ],
     timeoutMs: 5000,
     description: 'Check boolean presence of runtime capabilities without revealing secret values'
@@ -4017,7 +4015,7 @@ export const COMPANION_CHAT_TOOL_DECLARATIONS = [
   },
   {
     name: 'larua_search_tools',
-    description: 'Search Larua dynamic tool ecosystem catalog by capability keyword or domain.',
+    description: 'Search Larua active tool catalog by capability keyword or domain.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -4546,6 +4544,34 @@ export const BLUETOOTH_TOOL_DECLARATIONS = [
   }
 ];
 
+export function getDeclaredToolCatalog(): Array<{ name: string; description: string }> {
+  const seen = new Set<string>();
+  const catalog: Array<{ name: string; description: string }> = [];
+  const groups = [
+    CHAT_INSPECT_TOOL_DECLARATIONS,
+    CHAT_AUTONOMOUS_TOOL_DECLARATIONS,
+    COMPANION_CHAT_TOOL_DECLARATIONS,
+    ASSISTANT_CAPABILITY_TOOL_DECLARATIONS,
+    PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
+    UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
+    AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
+    TELEGRAM_TOOL_DECLARATIONS,
+    BLUETOOTH_TOOL_DECLARATIONS
+  ];
+  for (const group of groups) {
+    for (const decl of group) {
+      if (decl?.name && !seen.has(decl.name)) {
+        seen.add(decl.name);
+        catalog.push({
+          name: decl.name,
+          description: decl.description || ''
+        });
+      }
+    }
+  }
+  return catalog;
+}
+
 export async function dispatchCompanionChatTool(
   toolName: string,
   rawArgs: any,
@@ -4923,10 +4949,20 @@ export async function dispatchCompanionChatTool(
       }
 
       case 'larua_search_tools': {
-        const query = typeof args.query === 'string' ? args.query : '';
+        const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
         const maxResults = typeof args.maxResults === 'number' ? Math.max(1, Math.min(20, args.maxResults)) : 6;
-        const { searchToolEcosystem } = await import('./frontier_agentic_engine.js');
-        const tools = searchToolEcosystem(query, maxResults);
+        const catalog = getDeclaredToolCatalog();
+        const terms = query.split(/\s+/).filter(Boolean);
+        const scored = catalog
+          .map((tool) => {
+            const hay = `${tool.name} ${tool.description}`.toLowerCase();
+            const hits = terms.length === 0 ? 1 : terms.reduce((sum, t) => sum + (hay.includes(t) ? 1 : 0), 0);
+            return { tool, hits };
+          })
+          .filter((entry) => entry.hits > 0)
+          .sort((a, b) => b.hits - a.hits)
+          .slice(0, maxResults)
+          .map((entry) => entry.tool);
         logBridgeAudit({
           clientIdentity,
           clientIp,
@@ -4934,11 +4970,11 @@ export async function dispatchCompanionChatTool(
           requiredPermission: 'INSPECT',
           clientPermission: 'OPERATE',
           decision: 'GRANTED',
-          details: { count: tools.length },
+          details: { count: scored.length },
           durationMs: Date.now() - startTime,
           success: true
         });
-        return { success: true, data: { count: tools.length, tools } };
+        return { success: true, data: { count: scored.length, tools: scored } };
       }
 
       case 'larua_manage_followup': {

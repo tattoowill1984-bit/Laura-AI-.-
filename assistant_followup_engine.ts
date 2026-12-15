@@ -7,7 +7,6 @@ import type {
   AssistantNotice,
   AssistantNoticeCategory,
   BoundedTask,
-  ConceptMasteryItem,
   ProactiveTask,
   ReminderItem
 } from './src/types.js';
@@ -39,7 +38,7 @@ import {
   retrieveSixTierMemorySlice,
   upsertSemanticKnowledgeNote
 } from './open_memory_store.js';
-import { recordEmpiricalLearningOutcome } from './self_awareness_module.js';
+import { recordOperationalOutcome } from './reflection_engine.js';
 import { autonomousSearch } from './autonomous_web_engine.js';
 import {
   analyzeScheduleAndConflicts,
@@ -911,7 +910,7 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
 export function distillExplorationFinding(
   input: {
     conceptName: string;
-    category?: ConceptMasteryItem['category'];
+    category?: string;
     searchResults: Array<{ title: string; url: string; snippet: string }>;
   },
   customBaseDir?: string
@@ -951,9 +950,9 @@ export function distillExplorationFinding(
     customBaseDir
   );
 
-  recordEmpiricalLearningOutcome({
+  recordOperationalOutcome({
     domain: input.conceptName,
-    category: input.category || 'epistemic_metacognition',
+    category: input.category || 'research',
     success: true,
     verificationPassed: true,
     summary: `Distilled ${validHits.length} grounded web finding(s) for "${input.conceptName}"`,

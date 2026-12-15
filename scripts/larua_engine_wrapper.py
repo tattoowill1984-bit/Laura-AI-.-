@@ -5,11 +5,11 @@ and 6-tier open memory store.
 
 Demonstrates hardware & vendor independence: any Python environment can mount the exact
 same identity_manifest.json and .sovereign_state/portable_memory/ directory and swap
-between local OpenAI-compatible servers (e.g., Ollama / vLLM) and cloud APIs.
+between reasoning providers.
 
 Usage:
   python3 scripts/larua_engine_wrapper.py --verify
-  python3 scripts/larua_engine_wrapper.py --engine local --prompt "Who are you?"
+  python3 scripts/larua_engine_wrapper.py --engine offline --prompt "Who are you?"
   python3 scripts/larua_engine_wrapper.py --engine gemini --prompt "Summarize Section 2 philosophy"
 """
 
@@ -20,7 +20,6 @@ import hashlib
 import json
 import os
 import sys
-import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List
@@ -195,29 +194,6 @@ def retrieve_six_tier_context(root_dir: Path, query: str, limit: int = 4) -> str
     return "\n".join(lines)
 
 
-def call_local_openai_compatible(system_prompt: str, user_prompt: str) -> str:
-    base_url = os.environ.get("LOCAL_LLM_BASE_URL", "http://127.0.0.1:11434/v1").rstrip("/")
-    model = os.environ.get("LOCAL_LLM_MODEL", "llama3.2")
-    req = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=json.dumps(
-            {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": 0.2,
-            }
-        ).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-        return payload["choices"][0]["message"]["content"]
-
-
 def call_gemini_rest(system_prompt: str, user_prompt: str) -> str:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -242,7 +218,7 @@ def call_gemini_rest(system_prompt: str, user_prompt: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Larua Model-Agnostic Identity & 6-Tier Memory Wrapper")
     parser.add_argument("--root", default=".", help="Workspace root containing identity_manifest.json")
-    parser.add_argument("--engine", choices=["local", "gemini", "offline"], default="offline")
+    parser.add_argument("--engine", choices=["gemini", "offline"], default="offline")
     parser.add_argument("--prompt", default="Who are you and how is your continuity preserved?")
     parser.add_argument("--verify", action="store_true", help="Verify manifest chain and 6-tier retrieval only")
     args = parser.parse_args()
@@ -267,9 +243,7 @@ def main() -> int:
         )
         return 0 if (chain.get("valid") and historical_chain.get("valid")) else 1
 
-    if args.engine == "local":
-        print(call_local_openai_compatible(context, args.prompt))
-    elif args.engine == "gemini":
+    if args.engine == "gemini":
         print(call_gemini_rest(context, args.prompt))
     else:
         print("[Offline Manifest + 6-Tier Memory Retrieval Context]\n" + context)

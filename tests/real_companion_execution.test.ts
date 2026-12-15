@@ -11,20 +11,12 @@ import {
   ASSISTANT_COMPANION_PRINCIPLES,
   verifyIdentityManifestChain
 } from '../identity_manifest.js';
-import { runFoundationalInference } from '../foundational_llm.js';
-import {
-  runSelfCorrectionTestLoop,
-  getFrontierAgenticSystemStatus,
-  executeProgrammaticToolPipeline,
-  runMultiAgentSwarm
-} from '../frontier_agentic_engine.js';
 import { requestScopedSecondOpinion } from '../second_opinion.js';
 import {
-  getLiveSelfAwarenessState,
+  getRuntimeTelemetrySnapshot,
   recordTurnTokenTelemetry,
-  recordEmpiricalLearningOutcome,
-  getSelfAwarenessPromptContext
-} from '../self_awareness_module.js';
+  getRuntimeDiagnosticsPromptContext
+} from '../workspace_inspection_policy.js';
 import {
   loadProactiveTasks,
   getProactiveEngineStatus,
@@ -34,12 +26,15 @@ import {
 import {
   CHAT_AUTONOMOUS_TOOL_DECLARATIONS,
   COMPANION_CHAT_TOOL_DECLARATIONS,
+  getDeclaredToolCatalog,
   dispatchCompanionChatTool
 } from '../larua_control_bridge.js';
+import { executeSwappableReasoningTurn } from '../swappable_engine.js';
 import { buildTemporalSnapshot, buildTemporalPromptBlock } from '../temporal_context.js';
 import {
   evaluateAndRecordTurnReflection,
-  buildReflectionPromptContext
+  buildReflectionPromptContext,
+  recordOperationalOutcome
 } from '../reflection_engine.js';
 import { synthesizeSovereignIntelligenceResponse } from '../sovereign_intelligence_synthesizer.js';
 import { validateRuntimeClaims } from '../runtime_claim_validator.js';
@@ -103,111 +98,110 @@ describe('Larua AI — Real Enforced Assistant Companion Verification', () => {
     assert.equal(verification.valid, true);
   });
 
-  it('2. Foundational inference produces normalized attention rows and deterministic lexical metrics without Math.random()', async () => {
-    const origGemini = process.env.GEMINI_API_KEY;
-    const origOpenai = process.env.OPENAI_API_KEY;
-    const origLocal = process.env.LOCAL_LLM_BASE_URL;
-    delete process.env.GEMINI_API_KEY;
-    delete process.env.OPENAI_API_KEY;
-    delete process.env.LOCAL_LLM_BASE_URL;
-
+  it('2. Deterministic fallback produces reproducible manifest-grounded output without randomness', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(osTempRoot(), 'larua-det-turn-'));
     try {
-      const r1 = await runFoundationalInference('Verify deterministic sequence stability', {
-        mode: 'reasoning',
-        temperature: 0.3,
-        maxTokens: 12
+      const r1 = await executeSwappableReasoningTurn({
+        prompt: 'Summarize identity manifest principles',
+        engineId: 'deterministic-manifest-engine',
+        customBaseDir: tmpDir
       });
-      const r2 = await runFoundationalInference('Verify deterministic sequence stability', {
-        mode: 'reasoning',
-        temperature: 0.3,
-        maxTokens: 12
+      const r2 = await executeSwappableReasoningTurn({
+        prompt: 'Summarize identity manifest principles',
+        engineId: 'deterministic-manifest-engine',
+        customBaseDir: tmpDir
       });
-
-      assert.ok(r1.forwardSteps.length > 0);
-      assert.ok(r1.attentionHeads.length > 0);
-      for (const row of r1.attentionHeads[0].weights) {
-        const rowSum = row.reduce((a, b) => a + b, 0);
-        assert.ok(Math.abs(rowSum - 1) < 0.05, `Attention row sum expected ~1, got ${rowSum}`);
-      }
-      assert.equal(r1.avgEntropy, r2.avgEntropy);
-      assert.equal(r1.tokensGenerated, r2.tokensGenerated);
-      assert.equal(r1.forwardSteps[0].topCandidates[0].prob, r2.forwardSteps[0].topCandidates[0].prob);
+      assert.equal(r1.engineId, 'deterministic-manifest-engine');
+      assert.equal(r1.responseText, r2.responseText);
+      assert.ok(r1.responseText.length > 0);
     } finally {
-      if (origGemini !== undefined) process.env.GEMINI_API_KEY = origGemini;
-      if (origOpenai !== undefined) process.env.OPENAI_API_KEY = origOpenai;
-      if (origLocal !== undefined) process.env.LOCAL_LLM_BASE_URL = origLocal;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  it('3. Self-correction loop runs real node:vm assertions (fail -> fix -> pass) and reports sandboxed_enforced status', async () => {
-    const loopResult = await runSelfCorrectionTestLoop('Rate Limiter');
-    assert.equal(loopResult.verificationPassed, true);
-    assert.equal(loopResult.testStatus, 'passed');
-    assert.equal(loopResult.totalAttempts, 2);
-    assert.ok((loopResult.detectedFailureMessage || '').length > 0);
-    assert.ok((loopResult.correctedCode || '').includes('allow'));
-
-    const status = getFrontierAgenticSystemStatus();
-    assert.equal(status.layer2_computerControl.status, 'sandboxed_enforced');
-    assert.ok(status.layer3_dynamicToolEcosystem.totalRegisteredTools >= 10);
+  it('3. Dynamic tool catalog exposes registered operational tools without synthetic placeholders', async () => {
+    const catalog = getDeclaredToolCatalog();
+    assert.ok(catalog.length >= 20);
+    const searchRes = await dispatchCompanionChatTool('larua_search_tools', {
+      query: 'inspect workspace files',
+      maxResults: 5
+    });
+    assert.equal(searchRes.success, true);
+    assert.ok(Array.isArray(searchRes.data.tools) && searchRes.data.tools.length > 0);
   });
 
-  it('4. Programmatic pipeline and multi-agent swarm execute against live workspace/memory stores without mock placeholders', async () => {
-    const pipeline = await executeProgrammaticToolPipeline('inspect workspace files and memory');
-    assert.equal(pipeline.stepsExecuted.length, 3);
-    assert.ok(pipeline.totalDurationMs >= 1);
-    assert.ok(!JSON.stringify(pipeline).includes('mockDocs'));
+  it('4. Operational tools execute against live workspace and memory stores cleanly', async () => {
+    const listRes = await dispatchCompanionChatTool('larua_list_directory', { path: '.' });
+    assert.equal(listRes.success, true);
+    assert.ok(Array.isArray(listRes.data.entries));
 
-    const swarm = await runMultiAgentSwarm('Verify workspace governance containment');
-    assert.equal(swarm.workers.length, 3);
-    assert.ok(swarm.synthesis.finalVerdict.length > 0);
-    assert.ok(!swarm.synthesis.finalVerdict.includes('78%'));
+    const diagRes = await dispatchCompanionChatTool('larua_get_diagnostics', {});
+    assert.equal(diagRes.success, true);
+    assert.ok(diagRes.data.database);
   });
 
-  it('5. Scoped second opinion reports honest offline status when all external providers are unavailable', async () => {
+  it('5. Scoped second opinion fails honestly without Gemini and redacts secrets on live critique calls', async () => {
     const origGemini = process.env.GEMINI_API_KEY;
-    const origOpenai = process.env.OPENAI_API_KEY;
-    const origLocal = process.env.LOCAL_LLM_BASE_URL;
     delete process.env.GEMINI_API_KEY;
-    delete process.env.OPENAI_API_KEY;
-    delete process.env.LOCAL_LLM_BASE_URL;
 
     try {
+      await assert.rejects(
+        () =>
+          requestScopedSecondOpinion({
+            question: 'Review containment rules with bearer sk-test-12345678901234567890',
+            contextExcerpt: 'Checking redaction and unavailability labeling',
+            geminiClient: null
+          }),
+        /unavailable|no active gemini/i
+      );
+
+      const mockGemini: any = {
+        models: {
+          generateContent: async (req: any) => {
+            assert.equal(String(req.contents).includes('sk-test-1234567890'), false);
+            return { text: 'Independent critique: verify containment boundary rules empirically.' };
+          }
+        }
+      };
+
       const outcome = await requestScopedSecondOpinion({
         question: 'Review containment rules with bearer sk-test-12345678901234567890',
-        contextExcerpt: 'Checking redaction and offline labeling',
-        geminiClient: null
+        contextExcerpt: 'Checking redaction',
+        geminiClient: mockGemini
       });
-      assert.equal(outcome.result.provider, 'Offline Epistemic Self-Check (External Providers Unavailable)');
       assert.equal(outcome.result.assessment.authoritative, false);
       assert.equal(outcome.result.hadSecretsRedacted, true);
     } finally {
       if (origGemini !== undefined) process.env.GEMINI_API_KEY = origGemini;
-      if (origOpenai !== undefined) process.env.OPENAI_API_KEY = origOpenai;
-      if (origLocal !== undefined) process.env.LOCAL_LLM_BASE_URL = origLocal;
     }
   });
 
-  it('6. Self-awareness tracks live telemetry and updates empirical learning outcomes', () => {
+  it('6. Runtime telemetry tracks turn tokens and reflection engine records empirical outcomes', () => {
+    const before = getRuntimeTelemetrySnapshot();
     recordTurnTokenTelemetry(800, 1200);
-    const beforeLearning = getLiveSelfAwarenessState();
-    assert.ok(beforeLearning.computationalTelemetry.contextBudgetSelfSensing.estimatedContextTokens >= 1200);
+    const after = getRuntimeTelemetrySnapshot();
+    assert.ok(after.totalTurnTokensRecorded >= before.totalTurnTokensRecorded + 1200);
+    assert.ok(after.totalGeneratedCharsRecorded >= before.totalGeneratedCharsRecorded + 800);
 
-    const updated = recordEmpiricalLearningOutcome({
-      domain: 'empirical_test_domain',
-      category: 'security_boundaries',
-      success: false,
-      verificationPassed: false,
-      summary: 'Observed test rejection boundary',
-      toolName: 'self_test_probe'
-    });
-    assert.ok(updated.epistemicCalibration.recognizedIgnorance >= 0);
-    const afterLearning = getLiveSelfAwarenessState();
-    assert.ok(
-      afterLearning.learningTrajectory.conceptsMastery.some(
-        (c) => c.conceptName.includes('empirical_test_domain') || c.category === 'security_boundaries'
-      )
-    );
+    const tmpDir = fs.mkdtempSync(path.join(osTempRoot(), 'larua-outcome-'));
+    try {
+      const outcome = recordOperationalOutcome(
+        {
+          domain: 'empirical_test_domain',
+          category: 'security_boundaries',
+          success: false,
+          verificationPassed: false,
+          summary: 'Observed test rejection boundary',
+          toolName: 'self_test_probe'
+        },
+        tmpDir
+      );
+      assert.ok(outcome.id.startsWith('out_'));
+      assert.equal(outcome.domain, 'empirical_test_domain');
+      assert.equal(outcome.verificationPassed, false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('7. Proactive engine has no synthetic seed tasks and records real action receipts on execution', async () => {
@@ -341,10 +335,10 @@ describe('Larua AI — Real Enforced Assistant Companion Verification', () => {
     }
   });
 
-  it('13. Awareness context surfaces real engine capability & limitation status and zero-cost synthesis answers Time & Reflection inquiries', async () => {
-    const awarenessCtx = getSelfAwarenessPromptContext();
-    assert.ok(awarenessCtx.includes('Live Engine Capabilities & Limitations:'));
-    assert.ok(awarenessCtx.includes('deterministic-manifest-engine: READY'));
+  it('13. Runtime diagnostics context surfaces inspection boundaries and zero-cost synthesis answers Time & Reflection inquiries', async () => {
+    const diagCtx = getRuntimeDiagnosticsPromptContext();
+    assert.ok(diagCtx.includes('Content-Aware Self-Inspection Policy'));
+    assert.ok(diagCtx.includes('AES-256-GCM'));
 
     const timeReply = await synthesizeSovereignIntelligenceResponse('What happened previously and how much elapsed time since last turn?');
     assert.ok(timeReply.includes('**Now:**'));

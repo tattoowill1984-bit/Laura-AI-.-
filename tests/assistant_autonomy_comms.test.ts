@@ -53,8 +53,6 @@ import {
 } from '../larua_control_bridge.js';
 import { executeFollowThroughCycle, runSituationalObservationPass } from '../assistant_followup_engine.js';
 import { createBoundedTask, deleteBoundedTask, loadBoundedTasks } from '../bounded_tasks.js';
-import { callOpenAiCompatibleEngine } from '../swappable_engine.js';
-import http from 'node:http';
 
 const STATE_FILES_TO_RESTORE = [
   path.resolve(process.cwd(), '.sovereign_state', 'reminders.json'),
@@ -499,7 +497,7 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
 
     const stateBefore = loadLlmConnectionState(tmpBaseDir);
     stateBefore.activeEngineId = 'gemini-4-hydrogen';
-    stateBefore.activeModelName = 'gemini-2.5-pro';
+    stateBefore.activeModelName = 'gemini-4-hydrogen';
     saveLlmConnectionState(stateBefore, tmpBaseDir);
 
     const snapA = buildPersistentIdentityContinuitySnapshot({
@@ -508,8 +506,8 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
     });
 
     const stateAfter = loadLlmConnectionState(tmpBaseDir);
-    stateAfter.activeEngineId = 'local-openai-compatible';
-    stateAfter.activeModelName = 'qwen2.5-coder:14b';
+    stateAfter.activeEngineId = 'gemini-3.5-flash-lite';
+    stateAfter.activeModelName = 'gemini-3.5-flash-lite';
     saveLlmConnectionState(stateAfter, tmpBaseDir);
 
     const snapB = buildPersistentIdentityContinuitySnapshot({
@@ -520,7 +518,7 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
     assert.equal(snapA.identity.name, 'Larua');
     assert.equal(snapB.identity.entityId, snapA.identity.entityId);
     assert.equal(snapB.identity.manifestChainValid, true);
-    assert.equal(snapB.connectedResources.activeEngineId, 'local-openai-compatible');
+    assert.equal(snapB.connectedResources.activeEngineId, 'gemini-3.5-flash-lite');
     assert.equal(snapB.connectedResources.gmailSessionConnected, true);
     assert.ok(snapB.autobiographicalContinuity.experientialEpisodesCount >= 1);
 
@@ -533,7 +531,7 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
       diagnosticContext: { customBaseDir: tmpBaseDir }
     });
     assert.match(reply, /LARUA/i);
-    assert.match(reply, /local-openai-compatible/i);
+    assert.match(reply, /gemini-3\.5-flash-lite/i);
     assert.match(reply, /without claiming consciousness/i);
   });
 
@@ -625,7 +623,7 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
     assert.match(String(emailNoAuthRes.error || ''), /not connected|sign in/i);
   });
 
-  it('8. End-to-end autonomy: runToCompletion tasks, full follow-through, conversational Tier 4 routing, and OpenAI turn-cap summary', async () => {
+  it('8. End-to-end autonomy: runToCompletion tasks, full follow-through, and conversational Tier 4 routing', async () => {
     // A. larua_create_bounded_task with runToCompletion: true executes all planned steps immediately (isolated via customRoot)
     const testWorkspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'larua-e2e-ws-'));
     try {
@@ -684,57 +682,6 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
     );
     assert.match(memResp, /larua_search_memory/);
     assert.ok(observed.includes('larua_search_memory'));
-
-    // D. OpenAI-compatible loop summarizes tool executions instead of throwing if maxToolTurns is hit
-    let turnCallCount = 0;
-    const mockOaiServer = http.createServer((req, res) => {
-      turnCallCount++;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      if (turnCallCount === 1) {
-        res.end(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  role: 'assistant',
-                  content: null,
-                  tool_calls: [
-                    { id: 'tc_1', type: 'function', function: { name: 'larua_get_health', arguments: '{}' } }
-                  ]
-                }
-              }
-            ]
-          })
-        );
-      } else {
-        res.end(
-          JSON.stringify({
-            choices: [{ message: { role: 'assistant', content: 'Health verified cleanly after tool turn.' } }]
-          })
-        );
-      }
-    });
-    await new Promise<void>((resolve) => mockOaiServer.listen(0, '127.0.0.1', () => resolve()));
-    const addr = mockOaiServer.address() as { port: number };
-    try {
-      const oaiRes = await callOpenAiCompatibleEngine('Check health', 'System', {
-        localEndpointOverride: `http://127.0.0.1:${addr.port}/v1`,
-        localModelOverride: 'mock-model',
-        maxToolTurns: 1,
-        tools: [
-          {
-            type: 'function',
-            function: { name: 'larua_get_health', description: 'Health check', parameters: { type: 'object', properties: {} } }
-          }
-        ],
-        executeTool: async (call) => dispatchCompanionChatTool(call.name, call.args)
-      });
-      assert.ok(oaiRes);
-      assert.deepEqual(oaiRes!.toolsUsed, ['larua_get_health']);
-      assert.match(oaiRes!.text, /Health verified cleanly/);
-    } finally {
-      await new Promise<void>((resolve) => mockOaiServer.close(() => resolve()));
-    }
   });
 
   it('9. Tier 4 autoConfirmSafeOutbound sends safe owner-initiated messages directly while pausing on secrets or unresolved recipients', async () => {

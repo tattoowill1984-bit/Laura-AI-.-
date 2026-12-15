@@ -196,3 +196,60 @@ export function buildReflectionPromptContext(limit = 4, customStorageDir?: strin
   lines.push('[END REFLECTION]');
   return lines.join('\n');
 }
+
+export interface OperationalOutcomeRecord {
+  id: string;
+  timestamp: string;
+  domain: string;
+  category: string;
+  success: boolean;
+  verificationPassed: boolean;
+  summary: string;
+  toolName?: string;
+}
+
+const OUTCOMES_FILENAME = 'operational_outcomes.json';
+const MAX_OUTCOMES = 100;
+
+export function recordOperationalOutcome(
+  input: {
+    domain: string;
+    category: string;
+    success: boolean;
+    verificationPassed: boolean;
+    summary: string;
+    toolName?: string;
+  },
+  customStorageDir?: string
+): OperationalOutcomeRecord {
+  const base = customStorageDir || DEFAULT_STORAGE_DIR;
+  if (!fs.existsSync(base)) {
+    fs.mkdirSync(base, { recursive: true });
+  }
+  const filePath = path.join(base, OUTCOMES_FILENAME);
+  let existing: OperationalOutcomeRecord[] = [];
+  if (fs.existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsed)) existing = parsed;
+    } catch {}
+  }
+
+  const record: OperationalOutcomeRecord = {
+    id: `out_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: new Date().toISOString(),
+    domain: input.domain,
+    category: input.category,
+    success: Boolean(input.success),
+    verificationPassed: Boolean(input.verificationPassed),
+    summary: String(input.summary || '').slice(0, 320),
+    ...(input.toolName ? { toolName: input.toolName } : {})
+  };
+
+  existing.unshift(record);
+  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmp, JSON.stringify(existing.slice(0, MAX_OUTCOMES), null, 2), 'utf8');
+  fs.renameSync(tmp, filePath);
+  return record;
+}
+

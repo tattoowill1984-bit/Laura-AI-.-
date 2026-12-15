@@ -2,7 +2,6 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import http from 'node:http';
 import os from 'node:os';
 
 process.env.NODE_ENV = 'test';
@@ -15,6 +14,7 @@ import {
   runConnectionHealthCheck,
   updateFallbackConfiguration,
   loadLlmConnectionState,
+  saveLlmConnectionState,
   sanitizeCredentialText
 } from '../llm_connection_manager.js';
 import {
@@ -26,11 +26,44 @@ import { executeSwappableReasoningTurn, getActiveReasoningEngineId } from '../sw
 
 describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connect, Health Monitor)', () => {
   let tmpBaseDir = '';
-  let mockServer: http.Server;
-  let mockBaseUrl = '';
-  let serverFailTools = false;
+  let prevGeminiKey: string | undefined;
+  let clientFailTools = false;
+  let clientDisconnect = false;
 
-  before(async () => {
+  const mockGeminiClient: any = {
+    models: {
+      list: async () => ({
+        page: [
+          { name: 'models/gemini-4-hydrogen' },
+          { name: 'models/gemini-3.5-flash-lite' }
+        ]
+      }),
+      get: async () => {
+        if (clientDisconnect) {
+          const err: any = new Error('ECONNREFUSED upstream unreachable');
+          err.code = 'ECONNREFUSED';
+          throw err;
+        }
+        return { name: 'models/gemini-3.5-flash-lite' };
+      },
+      generateContent: async (req: any) => {
+        if (Array.isArray(req?.config?.tools) && clientFailTools) {
+          throw new Error('Tool declaration unsupported in probe');
+        }
+        if (Array.isArray(req?.config?.tools)) {
+          return {
+            text: '',
+            functionCalls: [{ name: 'larua_ping_tool', args: { echo: 'ready' } }]
+          };
+        }
+        return { text: 'OK_VERIFIED from Gemini provider.' };
+      }
+    }
+  };
+
+  before(() => {
+    prevGeminiKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = 'AIzaSyFakeTestKeyForLlmLifecycleCheck123456';
     tmpBaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'larua-llm-conn-'));
     ensureSixTierOpenMemoryStore(tmpBaseDir);
     upsertSemanticKnowledgeNote(
@@ -42,101 +75,45 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
       },
       tmpBaseDir
     );
-
-    mockServer = http.createServer((req, res) => {
-      if (req.url === '/v1/models' && req.method === 'GET') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            object: 'list',
-            data: [{ id: 'test-local-qwen-7b', object: 'model' }]
-          })
-        );
-        return;
-      }
-
-      if (req.url === '/v1/chat/completions' && req.method === 'POST') {
-        let body = '';
-        req.on('data', (chunk) => {
-          body += chunk;
-        });
-        req.on('end', () => {
-          const parsed = JSON.parse(body || '{}');
-          if (Array.isArray(parsed.tools) && serverFailTools) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'tools parameter unsupported' }));
-            return;
-          }
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              id: 'chatcmpl-test',
-              choices: [
-                {
-                  index: 0,
-                  message: {
-                    role: 'assistant',
-                    content: Array.isArray(parsed.tools)
-                      ? 'Tool schema accepted cleanly.'
-                      : 'OK_VERIFIED from local Qwen server.'
-                  }
-                }
-              ]
-            })
-          );
-        });
-        return;
-      }
-
-      res.writeHead(404);
-      res.end();
-    });
-
-    await new Promise<void>((resolve) => {
-      mockServer.listen(0, '127.0.0.1', () => {
-        const addr = mockServer.address() as any;
-        mockBaseUrl = `http://127.0.0.1:${addr.port}/v1`;
-        resolve();
-      });
-    });
   });
 
-  after(async () => {
-    if (mockServer && mockServer.listening) {
-      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
-    }
+  after(() => {
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
     if (tmpBaseDir && fs.existsSync(tmpBaseDir)) {
       fs.rmSync(tmpBaseDir, { recursive: true, force: true });
     }
   });
 
-  it('1. Discover finds live local endpoint models and built-in engines without switching active engine', async () => {
+  it('1. Discover finds live Gemini models and built-in deterministic engine without switching active engine', async () => {
     const beforeEngine = getActiveReasoningEngineId(tmpBaseDir);
     const disc = await discoverAvailableModels({
       customBaseDir: tmpBaseDir,
-      probeLocalEndpoints: [mockBaseUrl],
-      skipDefaultLoopbackScan: true
+      geminiClient: mockGeminiClient
     });
 
     assert.ok(disc.candidates.length >= 2);
-    const localCand = disc.candidates.find((c) => c.modelName === 'test-local-qwen-7b');
-    assert.ok(localCand, 'Should discover live local model from /v1/models');
-    assert.equal(localCand.discoverySource, 'live_endpoint_scan');
-    assert.equal(localCand.costTier, 'zero_cost_local');
-    assert.equal(localCand.endpointDisplay, mockBaseUrl);
+    const flashLiteCand = disc.candidates.find((c) => c.modelName === 'gemini-3.5-flash-lite');
+    assert.ok(flashLiteCand, 'Should discover gemini-3.5-flash-lite');
+    assert.equal(flashLiteCand.discoverySource, 'live_api_list');
+    assert.equal(flashLiteCand.costTier, 'free_tier_cloud');
+
+    const detCand = disc.candidates.find((c) => c.engineId === 'deterministic-manifest-engine');
+    assert.ok(detCand, 'Should always include built-in deterministic core');
+    assert.equal(detCand.costTier, 'zero_cost_local');
 
     // Discovery must NEVER auto-switch active engine
     assert.equal(getActiveReasoningEngineId(tmpBaseDir), beforeEngine);
   });
 
   it('2. Evaluate checks compatibility, credentials, capabilities, and cost tier', () => {
-    const localEval = evaluateModelCandidate(`local:${mockBaseUrl}::test-local-qwen-7b`, {
+    const flashEval = evaluateModelCandidate('gemini:gemini-3.5-flash-lite', {
       customBaseDir: tmpBaseDir
     });
-    assert.equal(localEval.compatible, true);
-    assert.equal(localEval.available, true);
-    assert.equal(localEval.credentialsSatisfied, true);
-    assert.equal(localEval.costTier, 'zero_cost_local');
+    assert.equal(flashEval.compatible, true);
+    assert.equal(flashEval.available, true);
+    assert.equal(flashEval.credentialsSatisfied, true);
+    assert.equal(flashEval.costTier, 'free_tier_cloud');
   });
 
   it('3. Connect defaults to autonomous switching and enforces approval when requireApprovalBeforeSwitch=true', async () => {
@@ -146,9 +123,10 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
     updateFallbackConfiguration({ requireApprovalBeforeSwitch: true }, tmpBaseDir);
     const beforeEngine = getActiveReasoningEngineId(tmpBaseDir);
     const unapproved = await connectSelectedModel({
-      candidateIdOrEngineId: `local:${mockBaseUrl}::test-local-qwen-7b`,
+      candidateIdOrEngineId: 'gemini:gemini-3.5-flash-lite',
       approved: false,
-      customBaseDir: tmpBaseDir
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockGeminiClient
     });
 
     assert.equal(unapproved.connected, false);
@@ -159,9 +137,10 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
   });
 
   it('4. Verify checks connection, reasoning, and tool compatibility before allowing Connect', async () => {
-    serverFailTools = true;
-    const failedVerify = await verifyModelCandidate(`local:${mockBaseUrl}::test-local-qwen-7b`, {
-      customBaseDir: tmpBaseDir
+    clientFailTools = true;
+    const failedVerify = await verifyModelCandidate('gemini:gemini-3.5-flash-lite', {
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockGeminiClient
     });
     assert.equal(failedVerify.connectionOk, true);
     assert.equal(failedVerify.reasoningOk, true);
@@ -170,17 +149,19 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
 
     // Connect should refuse because tools compatibility failed
     const blockedConnect = await connectSelectedModel({
-      candidateIdOrEngineId: `local:${mockBaseUrl}::test-local-qwen-7b`,
+      candidateIdOrEngineId: 'gemini:gemini-3.5-flash-lite',
       approved: true,
-      customBaseDir: tmpBaseDir
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockGeminiClient
     });
     assert.equal(blockedConnect.connected, false);
     assert.ok(blockedConnect.error);
 
     // Fix tools support and verify again -> succeeds
-    serverFailTools = false;
-    const passedVerify = await verifyModelCandidate(`local:${mockBaseUrl}::test-local-qwen-7b`, {
-      customBaseDir: tmpBaseDir
+    clientFailTools = false;
+    const passedVerify = await verifyModelCandidate('gemini:gemini-3.5-flash-lite', {
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockGeminiClient
     });
     assert.equal(passedVerify.verified, true);
     assert.equal(passedVerify.connectionOk, true);
@@ -190,15 +171,16 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
 
   it('5. Approved Connect preserves machine invariants (manifest, memory, permissions, tools) across LLM swap', async () => {
     const result = await connectSelectedModel({
-      candidateIdOrEngineId: `local:${mockBaseUrl}::test-local-qwen-7b`,
+      candidateIdOrEngineId: 'gemini:gemini-3.5-flash-lite',
       approved: true,
-      reason: 'Approved verified switch to local Qwen endpoint',
-      customBaseDir: tmpBaseDir
+      reason: 'Approved verified switch to Gemini 3.5 Flash Lite',
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockGeminiClient
     });
 
     assert.equal(result.connected, true);
-    assert.equal(result.activeEngineId, 'local-openai-compatible');
-    assert.equal(result.activeModelName, 'test-local-qwen-7b');
+    assert.equal(result.activeEngineId, 'gemini-3.5-flash-lite');
+    assert.equal(result.activeModelName, 'gemini-3.5-flash-lite');
     assert.ok(result.machineInvariantCheck);
     assert.equal(result.machineInvariantCheck.preserved, true);
     assert.equal(
@@ -217,9 +199,10 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
     // Execute reasoning turn using newly connected model without changing memory machine
     const turn = await executeSwappableReasoningTurn({
       prompt: 'Check machine continuity anchor',
-      customBaseDir: tmpBaseDir
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockGeminiClient
     });
-    assert.equal(turn.engineId, 'local-openai-compatible');
+    assert.equal(turn.engineId, 'gemini-3.5-flash-lite');
     assert.ok(turn.responseText.includes('OK_VERIFIED'));
     assert.ok(turn.retrieval.semanticKnowledgeHits.some((k) => k.key === 'invariant-anchor'));
   });
@@ -227,37 +210,43 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
   it('6. Configurable fallback providers update fallback order cleanly', () => {
     const updated = updateFallbackConfiguration(
       {
-        fallbackOrder: ['local-openai-compatible', 'gemini-3.5-flash-lite', 'deterministic-manifest-engine'],
+        fallbackOrder: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'deterministic-manifest-engine'],
         autoFallbackEnabled: true,
         requireApprovalBeforeSwitch: true
       },
       tmpBaseDir
     );
     assert.deepEqual(updated.fallbackOrder, [
-      'local-openai-compatible',
+      'gemini-4-hydrogen',
       'gemini-3.5-flash-lite',
       'deterministic-manifest-engine'
     ]);
   });
 
-  it('7. Health monitor detects model disconnection transition when connected endpoint goes offline', async () => {
-    const healthy = await runConnectionHealthCheck({ customBaseDir: tmpBaseDir });
-    assert.equal(healthy.health['local-openai-compatible']?.status, 'connected');
+  it('7. Health monitor detects model disconnection transition when connected provider goes unreachable', async () => {
+    clientDisconnect = false;
+    const healthy = await runConnectionHealthCheck({
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockGeminiClient
+    });
+    assert.equal(healthy.health['gemini-3.5-flash-lite']?.status, 'connected');
     assert.equal(healthy.newlyDisconnected.length, 0);
 
     // Simulate sudden provider disconnection
-    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
-
-    const afterDrop = await runConnectionHealthCheck({ customBaseDir: tmpBaseDir });
-    assert.equal(afterDrop.health['local-openai-compatible']?.status, 'disconnected');
-    assert.equal(afterDrop.health['local-openai-compatible']?.disconnectionDetected, true);
-    assert.ok(afterDrop.newlyDisconnected.some((d) => d.engineId === 'local-openai-compatible'));
+    clientDisconnect = true;
+    const afterDrop = await runConnectionHealthCheck({
+      customBaseDir: tmpBaseDir,
+      geminiClient: mockGeminiClient
+    });
+    assert.equal(afterDrop.health['gemini-3.5-flash-lite']?.status, 'disconnected');
+    assert.equal(afterDrop.health['gemini-3.5-flash-lite']?.disconnectionDetected, true);
+    assert.ok(afterDrop.newlyDisconnected.some((d) => d.engineId === 'gemini-3.5-flash-lite'));
 
     const journal = listHistoricalJournal(20, tmpBaseDir);
     assert.ok(journal.some((j) => j.eventType === 'MODEL_DISCONNECTION_DETECTED'));
   });
 
-  it('8. Credential sanitizer masks secrets and never stores API keys in state', async () => {
+  it('8. Credential sanitizer masks secrets and never stores credential-like values in state', () => {
     const scrubbed = sanitizeCredentialText(
       'Failed with key AIzaSyFakeKeyValue1234567890abcd and sk-projFakeOpenAiKey99887766 and Bearer AQ.FakeToken12345678'
     );
@@ -265,20 +254,13 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
     assert.equal(scrubbed.includes('sk-proj'), false);
     assert.equal(scrubbed.includes('AQ.Fake'), false);
 
-    const prevLocalModel = process.env.LOCAL_LLM_MODEL;
-    process.env.LOCAL_LLM_MODEL = 'AQ.FakeLeakToken1234567890abcdef';
-    try {
-      await runConnectionHealthCheck({ customBaseDir: tmpBaseDir });
-      const stateAfter = loadLlmConnectionState(tmpBaseDir);
-      const serializedState = JSON.stringify(stateAfter);
-      assert.equal(/AIza|sk-proj|AQ\./.test(serializedState), false);
-      assert.notEqual(
-        stateAfter.health['local-openai-compatible']?.modelName,
-        'AQ.FakeLeakToken1234567890abcdef'
-      );
-    } finally {
-      if (prevLocalModel === undefined) delete process.env.LOCAL_LLM_MODEL;
-      else process.env.LOCAL_LLM_MODEL = prevLocalModel;
-    }
+    const state = loadLlmConnectionState(tmpBaseDir);
+    state.activeModelName = 'AQ.FakeLeakToken1234567890abcdef';
+    saveLlmConnectionState(state, tmpBaseDir);
+
+    const stateAfter = loadLlmConnectionState(tmpBaseDir);
+    const serializedState = JSON.stringify(stateAfter);
+    assert.equal(/AIza|sk-proj|AQ\./.test(serializedState), false);
+    assert.notEqual(stateAfter.activeModelName, 'AQ.FakeLeakToken1234567890abcdef');
   });
 });

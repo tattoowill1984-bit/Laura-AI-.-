@@ -1,6 +1,5 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,13 +19,16 @@ import {
 } from '../gemini_quota_guard.js';
 import {
   executeSwappableReasoningTurn,
-  callOpenAiCompatibleEngine,
   listReasoningEngines
 } from '../swappable_engine.js';
+import {
+  loadLlmConnectionState,
+  saveLlmConnectionState,
+  sanitizeCredentialText
+} from '../llm_connection_manager.js';
 import { sanitizeMemoryContent } from '../larua_memory_engine.js';
 import { scrubSensitiveData } from '../autonomous_web_engine.js';
 import { synthesizeSovereignIntelligenceResponse } from '../sovereign_intelligence_synthesizer.js';
-import { runFoundationalInference } from '../foundational_llm.js';
 
 describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
   let tempDir: string;
@@ -120,64 +122,28 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
     assert.equal(res.responseText, 'Verified fallback answer from Flash-Lite.');
   });
 
-  it('4. Swappable Engine cascades Tier 1 & Tier 2 failure -> Tier 3 local OpenAI-compatible HTTP endpoint', async () => {
-    let receivedMessages: any[] = [];
-    const server = http.createServer((req, res) => {
-      let body = '';
-      req.on('data', (chunk) => {
-        body += chunk;
-      });
-      req.on('end', () => {
-        const parsed = JSON.parse(body || '{}');
-        receivedMessages = parsed.messages || [];
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            choices: [{ message: { content: 'Synthesized from Tier 3 local OpenAI-compatible model.' } }]
-          })
-        );
-      });
+  it('4. Swappable Engine cascades Tier 1 & Tier 2 failure cleanly through fallbackChain to Deterministic Manifest Core', async () => {
+    const failingGemini: any = {
+      models: {
+        generateContent: async () => {
+          throw new Error('429 RESOURCE_EXHAUSTED');
+        }
+      }
+    };
+
+    const res = await executeSwappableReasoningTurn({
+      prompt: 'What is our continuity goal?',
+      engineId: 'gemini-4-hydrogen',
+      customBaseDir: tempDir,
+      geminiClient: failingGemini,
+      history: [{ role: 'user', content: 'We are testing seamless multi-tier Continuity.' }]
     });
 
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-    try {
-      const addr = server.address() as { port: number };
-      const localUrl = `http://127.0.0.1:${addr.port}/v1`;
-
-      const failingGemini: any = {
-        models: {
-          generateContent: async () => {
-            throw new Error('429 RESOURCE_EXHAUSTED');
-          }
-        }
-      };
-
-      const res = await executeSwappableReasoningTurn({
-        prompt: 'What is our continuity goal?',
-        engineId: 'gemini-4-hydrogen',
-        customBaseDir: tempDir,
-        geminiClient: failingGemini,
-        localEndpointOverride: localUrl,
-        localModelOverride: 'local-test-cpu',
-        history: [{ role: 'user', content: 'We are testing seamless multi-tier Continuity.' }]
-      });
-
-      assert.equal(res.engineId, 'local-openai-compatible');
-      assert.equal(res.usedFallback, true);
-      assert.ok(res.fallbackChain?.includes('local-openai-compatible'));
-      assert.equal(res.responseText, 'Synthesized from Tier 3 local OpenAI-compatible model.');
-      assert.ok(receivedMessages.some((m) => m.role === 'system'));
-      assert.ok(receivedMessages.some((m) => String(m.content).includes('Continuity')));
-
-      // Direct helper check too
-      const directOpenAi = await callOpenAiCompatibleEngine('Ping', 'System', {
-        localEndpointOverride: localUrl,
-        localModelOverride: 'local-test-cpu'
-      });
-      assert.equal(directOpenAi?.modelUsed, 'local-test-cpu');
-    } finally {
-      server.close();
-    }
+    assert.equal(res.usedFallback, true);
+    assert.ok(res.fallbackChain?.includes('gemini-3.5-flash-lite'));
+    assert.ok(res.fallbackChain?.includes('deterministic-manifest-engine'));
+    assert.equal(res.failureCategory, 'quota_exhausted');
+    assert.ok(res.responseText.length > 0);
   });
 
   it('5. Swappable Engine cascades cleanly to Tier 4 Deterministic Manifest Core when all external engines fail', async () => {
@@ -239,13 +205,6 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
     assert.ok(!binaryNotice.toLowerCase().includes('api key'));
     assert.ok(binaryNotice.includes('diagram.png'));
     assert.ok(binaryNotice.includes('Visual Limitation'));
-
-    const foundational = await runFoundationalInference('Verify logical consistency', {
-      mode: 'reasoning',
-      maxTokens: 8
-    });
-    assert.ok(foundational.generatedText.length > 0);
-    assert.ok(foundational.forwardSteps.length > 0);
   });
 
   it('7. Built-in Synthesizer answers identity, teaching, check-ins, updates, and memory recall naturally without internal directive leaks', async () => {
@@ -314,63 +273,32 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
     assert.ok(lowerOpen.includes('local memory and tool core') || lowerOpen.includes('generative language model'));
   });
 
-  it('9. Local API key (LOCAL_LLM_API_KEY) authenticates server-side Bearer header and stays strictly secret/redacted', async () => {
-    const prevBase = process.env.LOCAL_LLM_BASE_URL;
-    const prevLocalKey = process.env.LOCAL_LLM_API_KEY;
-    const secretLocalKey = 'local_sk_test_secret_9f8e7d6c5b4a';
+  it('9. Server API keys stay strictly secret/redacted across engine descriptors, memory, and web scrubbing', async () => {
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
+    const secretGeminiKey = 'AIzaSyFakeTestGeminiKeyValue1234567890abcd';
+    const secretSk = 'sk-proj-test_secret_9f8e7d6c5b4a';
 
-    let seenAuthHeader = '';
-    const server = http.createServer((req, res) => {
-      seenAuthHeader = String(req.headers.authorization || '');
-      let body = '';
-      req.on('data', (chunk) => {
-        body += chunk;
-      });
-      req.on('end', () => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            choices: [{ message: { content: 'Authenticated local inference succeeded.' } }]
-          })
-        );
-      });
-    });
-
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     try {
-      const addr = server.address() as { port: number };
-      process.env.LOCAL_LLM_BASE_URL = `http://testuser:superpass@127.0.0.1:${addr.port}/v1`;
-      process.env.LOCAL_LLM_API_KEY = secretLocalKey;
+      process.env.GEMINI_API_KEY = secretGeminiKey;
 
       const engines = listReasoningEngines();
-      const localDescriptor = engines.find((e) => e.id === 'local-openai-compatible');
-      assert.ok(localDescriptor);
-      assert.equal(localDescriptor.available, true);
-      assert.ok(!JSON.stringify(localDescriptor).includes(secretLocalKey));
-      assert.ok(!JSON.stringify(localDescriptor).includes('superpass'));
+      const primaryDescriptor = engines.find((e) => e.id === 'gemini-4-hydrogen');
+      assert.ok(primaryDescriptor);
+      assert.equal(primaryDescriptor.available, true);
+      assert.ok(!JSON.stringify(engines).includes(secretGeminiKey));
 
-      const cleanUrl = `http://127.0.0.1:${addr.port}/v1`;
-      const result = await callOpenAiCompatibleEngine('Hello local model', 'System prompt', {
-        localEndpointOverride: cleanUrl,
-        localModelOverride: 'local-secure-model'
-      });
-      assert.equal(result?.text, 'Authenticated local inference succeeded.');
-      assert.equal(seenAuthHeader, `Bearer ${secretLocalKey}`);
-
-      // Verify secret scrubbing in memory and web engines for both pattern and runtime local keys
-      const leakedSample = `Bearer ${secretLocalKey} larua_admin_0123456789abcdef0123456789abcdef LOCAL_LLM_API_KEY=${secretLocalKey}`;
+      const leakedSample = `Bearer ${secretSk} larua_admin_0123456789abcdef0123456789abcdef GEMINI_API_KEY=${secretGeminiKey}`;
       const scrubbedMem = sanitizeMemoryContent(leakedSample);
       const scrubbedWeb = scrubSensitiveData(leakedSample).scrubbedText;
-      assert.ok(!scrubbedMem.includes(secretLocalKey));
+      const scrubbedCred = sanitizeCredentialText(leakedSample);
+      assert.ok(!scrubbedMem.includes(secretSk));
       assert.ok(!scrubbedMem.includes('larua_admin_0123456789abcdef'));
-      assert.ok(!scrubbedWeb.includes(secretLocalKey));
+      assert.ok(!scrubbedWeb.includes(secretSk));
       assert.ok(!scrubbedWeb.includes('larua_admin_0123456789abcdef'));
+      assert.ok(!scrubbedCred.includes(secretGeminiKey));
     } finally {
-      server.close();
-      if (prevBase === undefined) delete process.env.LOCAL_LLM_BASE_URL;
-      else process.env.LOCAL_LLM_BASE_URL = prevBase;
-      if (prevLocalKey === undefined) delete process.env.LOCAL_LLM_API_KEY;
-      else process.env.LOCAL_LLM_API_KEY = prevLocalKey;
+      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGeminiKey;
     }
   });
 
@@ -390,47 +318,16 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
     assert.ok(binaryReply.includes('scan.pdf'));
   });
 
-  it('11. Credential-like LOCAL_LLM_MODEL is masked in listReasoningEngines and never sent upstream', async () => {
-    const prevModel = process.env.LOCAL_LLM_MODEL;
-    const prevBase = process.env.LOCAL_LLM_BASE_URL;
-    const prevOpenAi = process.env.OPENAI_API_KEY;
+  it('11. Credential-like model names are masked in LLM connection state and sanitized from engine descriptors', () => {
     const fakeToken = 'AQ.FakeTestTokenValueShouldNeverLeakInEngines123456';
+    const state = loadLlmConnectionState(tempDir);
+    state.activeEngineId = 'gemini-4-hydrogen';
+    state.activeModelName = fakeToken;
+    const saved = saveLlmConnectionState(state, tempDir);
+    assert.equal(saved.activeModelName, 'gemini-4-hydrogen');
+    assert.equal(JSON.stringify(loadLlmConnectionState(tempDir)).includes(fakeToken), false);
 
-    let sentModel = '';
-    const server = http.createServer((req, res) => {
-      let body = '';
-      req.on('data', (c) => (body += c));
-      req.on('end', () => {
-        sentModel = JSON.parse(body || '{}').model || '';
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }));
-      });
-    });
-
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-    try {
-      const addr = server.address() as { port: number };
-      process.env.LOCAL_LLM_MODEL = fakeToken;
-      process.env.LOCAL_LLM_BASE_URL = `http://127.0.0.1:${addr.port}/v1`;
-      process.env.OPENAI_API_KEY = '';
-
-      const engines = listReasoningEngines();
-      const serialized = JSON.stringify(engines);
-      assert.ok(!serialized.includes(fakeToken), 'listReasoningEngines must mask credential-like model names');
-      const localEngine = engines.find((e) => e.id === 'local-openai-compatible');
-      assert.equal(localEngine?.modelName, 'llama3.2');
-
-      const res = await callOpenAiCompatibleEngine('Ping', 'Sys');
-      assert.equal(res?.modelUsed, 'llama3.2');
-      assert.equal(sentModel, 'llama3.2');
-    } finally {
-      server.close();
-      if (prevModel === undefined) delete process.env.LOCAL_LLM_MODEL;
-      else process.env.LOCAL_LLM_MODEL = prevModel;
-      if (prevBase === undefined) delete process.env.LOCAL_LLM_BASE_URL;
-      else process.env.LOCAL_LLM_BASE_URL = prevBase;
-      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
-      else process.env.OPENAI_API_KEY = prevOpenAi;
-    }
+    const engines = listReasoningEngines();
+    assert.equal(JSON.stringify(engines).includes(fakeToken), false);
   });
 });

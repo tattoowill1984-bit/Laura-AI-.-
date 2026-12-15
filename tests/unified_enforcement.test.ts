@@ -319,19 +319,17 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
     assert.ok(Array.isArray(loadProactiveTasks()));
   });
 
-  it('5. App.tsx and ProactiveTaskEngineView contain zero fake static autonomy theater strings', () => {
+  it('5. App.tsx and proactive_engine contain zero fake static autonomy theater strings and removed ProactiveTaskEngineView stays absent', () => {
     const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
     assert.equal(appSource.includes('Zero Approval Gates'), false);
     assert.equal(appSource.includes('Background Heartbeat: 20s'), false);
     assert.equal(appSource.includes('Proactive Autonomous Runtime Active'), false);
+    assert.equal(fs.existsSync(path.resolve(process.cwd(), 'src/components/ProactiveTaskEngineView.tsx')), false);
 
-    const proactiveViewSource = fs.readFileSync(
-      path.resolve(process.cwd(), 'src/components/ProactiveTaskEngineView.tsx'),
-      'utf8'
-    );
-    assert.equal(proactiveViewSource.includes('Sovereign Executive: Full Autonomy'), false);
-    assert.equal(proactiveViewSource.includes('Autonomous Decision-Making Active'), false);
-    assert.ok(proactiveViewSource.includes('handleToggleAutonomous'));
+    const proactiveSource = fs.readFileSync(path.resolve(process.cwd(), 'proactive_engine.ts'), 'utf8');
+    assert.equal(proactiveSource.includes('Sovereign Executive: Full Autonomy'), false);
+    assert.equal(proactiveSource.includes('Autonomous Decision-Making Active'), false);
+    assert.ok(proactiveSource.includes('setAutonomousMode'));
   });
 
   it('6. Parses open-ended natural reminders without explicit times while staying honest on external bookings', async () => {

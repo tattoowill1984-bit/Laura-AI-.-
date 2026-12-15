@@ -1,5 +1,5 @@
-// capability_providers.ts - Interchangeable Multi-Provider Capability Registry for Larua AI
-// Supports pluggable server-side adapters across Text, Vision, Speech-to-Text (STT),
+// capability_providers.ts - Modular Server-Side Capability Registry for Larua AI
+// Provides a clean model-provider boundary across Text, Vision, Speech-to-Text (STT),
 // Neural Text-to-Speech (TTS), and Image Generation without exposing secrets to clients.
 
 import fs from 'node:fs';
@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { GoogleGenAI, Type } from '@google/genai';
 
 export type ProviderCapability = 'text' | 'vision' | 'stt' | 'tts' | 'image_generation';
-export type CapabilityProviderId = 'gemini' | 'local_llm' | 'anthropic' | 'elevenlabs' | 'deepgram';
+export type CapabilityProviderId = 'gemini';
 export type GeminiSpeechVoice = 'Kore' | 'Zephyr' | 'Puck' | 'Charon' | 'Fenrir';
 
 export const GEMINI_SPEECH_VOICES: readonly GeminiSpeechVoice[] = [
@@ -211,11 +211,7 @@ function safeWriteJson(filePath: string, data: unknown): void {
 }
 
 const VALID_PROVIDER_IDS: ReadonlySet<CapabilityProviderId> = new Set([
-  'gemini',
-  'local_llm',
-  'anthropic',
-  'elevenlabs',
-  'deepgram'
+  'gemini'
 ]);
 
 const VALID_CAPABILITIES: ReadonlySet<ProviderCapability> = new Set([
@@ -249,21 +245,6 @@ export function loadCapabilityPreferences(customBaseDir?: string): CapabilityPre
       if (VALID_CAPABILITIES.has(cap as ProviderCapability) && VALID_PROVIDER_IDS.has(pid as CapabilityProviderId)) {
         mergedProviders[cap as ProviderCapability] = pid as CapabilityProviderId;
       }
-    }
-  }
-
-  // Env-level routing overrides take explicit precedence if valid
-  const envMap: Array<[ProviderCapability, string | undefined]> = [
-    ['text', process.env.LARUA_TEXT_PROVIDER],
-    ['vision', process.env.LARUA_VISION_PROVIDER],
-    ['stt', process.env.LARUA_STT_PROVIDER],
-    ['tts', process.env.LARUA_TTS_PROVIDER],
-    ['image_generation', process.env.LARUA_IMAGE_GEN_PROVIDER]
-  ];
-  for (const [cap, rawEnv] of envMap) {
-    const val = (rawEnv || '').trim().toLowerCase() as CapabilityProviderId;
-    if (val && VALID_PROVIDER_IDS.has(val)) {
-      mergedProviders[cap] = val;
     }
   }
 
@@ -351,27 +332,11 @@ export function saveCapabilityPreferences(
   return saved;
 }
 
-function getLocalLlmBaseUrl(): string {
-  return (process.env.LOCAL_LLM_BASE_URL || '').trim().replace(/\/+$/, '');
-}
-
-function getLocalLlmAuthToken(): string {
-  return (process.env.LOCAL_LLM_API_KEY || '').trim();
-}
-
-function isLocalLlmConfigured(): boolean {
-  return Boolean(getLocalLlmBaseUrl());
-}
-
 /**
  * Returns non-secret provider metadata and readiness booleans for server/UI inspection.
  */
 export function listCapabilityProviders(): CapabilityProviderDescriptor[] {
   const hasGemini = Boolean((process.env.GEMINI_API_KEY || '').trim());
-  const hasLocalLlm = isLocalLlmConfigured();
-  const hasAnthropic = Boolean((process.env.ANTHROPIC_API_KEY || '').trim());
-  const hasElevenLabs = Boolean((process.env.ELEVENLABS_API_KEY || '').trim());
-  const hasDeepgram = Boolean((process.env.DEEPGRAM_API_KEY || '').trim());
 
   return [
     {
@@ -389,58 +354,6 @@ export function listCapabilityProviders(): CapabilityProviderDescriptor[] {
         image_generation: 'gemini-3-pro-image'
       },
       notes: 'Active primary multimodal suite (Gemini text/vision, 3.5-transcribe STT, 3.8 TTS via v1beta).'
-    },
-    {
-      id: 'local_llm',
-      displayName: 'Local OpenAI-Compatible Server (Ollama / vLLM / LM Studio)',
-      tier: 'standard',
-      capabilities: ['text', 'vision', 'stt', 'tts'],
-      envVarsRequired: ['LOCAL_LLM_BASE_URL'],
-      configured: hasLocalLlm,
-      defaultModels: {
-        text: (process.env.LOCAL_LLM_MODEL || 'llama3.2').trim(),
-        vision: (process.env.LOCAL_LLM_MODEL || 'llava').trim(),
-        stt: 'whisper-1',
-        tts: 'kokoro'
-      },
-      notes: 'Self-hosted OpenAI-compatible local server (zero paid API key required).'
-    },
-    {
-      id: 'anthropic',
-      displayName: 'Anthropic Claude API',
-      tier: 'paid_or_custom',
-      capabilities: ['text', 'vision'],
-      envVarsRequired: ['ANTHROPIC_API_KEY'],
-      configured: hasAnthropic,
-      defaultModels: {
-        text: (process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514').trim(),
-        vision: (process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514').trim()
-      },
-      notes: 'Ready when ANTHROPIC_API_KEY is configured in server environment.'
-    },
-    {
-      id: 'elevenlabs',
-      displayName: 'ElevenLabs Neural Voice API',
-      tier: 'paid_or_custom',
-      capabilities: ['tts'],
-      envVarsRequired: ['ELEVENLABS_API_KEY'],
-      configured: hasElevenLabs,
-      defaultModels: {
-        tts: (process.env.ELEVENLABS_MODEL_ID || 'eleven_multilingual_v2').trim()
-      },
-      notes: 'Ready when ELEVENLABS_API_KEY (and optional ELEVENLABS_VOICE_ID) is configured.'
-    },
-    {
-      id: 'deepgram',
-      displayName: 'Deepgram Nova Speech-to-Text API',
-      tier: 'paid_or_custom',
-      capabilities: ['stt'],
-      envVarsRequired: ['DEEPGRAM_API_KEY'],
-      configured: hasDeepgram,
-      defaultModels: {
-        stt: (process.env.DEEPGRAM_MODEL || 'nova-3').trim()
-      },
-      notes: 'Ready when DEEPGRAM_API_KEY is configured in server environment.'
     }
   ];
 }
@@ -531,7 +444,10 @@ export async function transcribeAudioWithProvider(
     throw new Error('Audio recording exceeds 12 MB transcription limit.');
   }
 
-  const fetchFn = input.fetchImpl || fetch;
+  if (input.providerOverride && !VALID_PROVIDER_IDS.has(input.providerOverride)) {
+    throw new Error(`Unsupported capability provider "${input.providerOverride}".`);
+  }
+
   const candidates = resolveCandidateProviders('stt', input.providerOverride, input.customBaseDir);
   if (candidates.length === 0) {
     candidates.push('gemini');
@@ -583,86 +499,6 @@ export async function transcribeAudioWithProvider(
           usedFallback: idx > 0
         };
       }
-
-      if (providerId === 'local_llm') {
-        const baseUrl = getLocalLlmBaseUrl();
-        if (!baseUrl) {
-          throw new Error('LOCAL_LLM_BASE_URL is not configured.');
-        }
-        const token = getLocalLlmAuthToken();
-        const model = (process.env.LOCAL_LLM_STT_MODEL || 'whisper-1').trim();
-        const ext =
-          cleanMime === 'audio/wav' || cleanMime === 'audio/x-wav' || cleanMime === 'audio/wave'
-            ? 'wav'
-            : cleanMime === 'audio/mpeg'
-            ? 'mp3'
-            : cleanMime === 'audio/ogg'
-            ? 'ogg'
-            : cleanMime === 'audio/mp4'
-            ? 'm4a'
-            : 'webm';
-        const form = new FormData();
-        const buf = Buffer.from(cleanBase64, 'base64');
-        form.append('file', new Blob([buf], { type: cleanMime }), `speech.${ext}`);
-        form.append('model', model);
-        if (input.languageHint) {
-          form.append('language', input.languageHint.split('-')[0]);
-        }
-
-        const headers: Record<string, string> = {};
-        if (token) headers.Authorization = `Bearer ${token}`;
-
-        const resp = await fetchFn(`${baseUrl}/audio/transcriptions`, {
-          method: 'POST',
-          headers,
-          body: form,
-          signal: AbortSignal.timeout(30000)
-        });
-        if (!resp.ok) {
-          throw new Error(`Local OpenAI-compatible STT endpoint returned HTTP ${resp.status}`);
-        }
-        const json: any = await resp.json();
-        return {
-          text: String(json?.text || '').trim(),
-          provider: 'local_llm',
-          modelUsed: model,
-          latencyMs: Date.now() - startedAt,
-          usedFallback: idx > 0
-        };
-      }
-
-      if (providerId === 'deepgram') {
-        const dgKey = (process.env.DEEPGRAM_API_KEY || '').trim();
-        if (!dgKey) {
-          throw new Error('DEEPGRAM_API_KEY is not configured.');
-        }
-        const model = (process.env.DEEPGRAM_MODEL || 'nova-3').trim();
-        const baseUrl = (process.env.DEEPGRAM_BASE_URL || 'https://api.deepgram.com').replace(/\/+$/, '');
-        const dgUrl = `${baseUrl}/v1/listen?model=${encodeURIComponent(model)}&smart_format=true`;
-        const resp = await fetchFn(dgUrl, {
-          method: 'POST',
-          headers: {
-            Authorization: `Token ${dgKey}`,
-            'Content-Type': cleanMime
-          },
-          body: Buffer.from(cleanBase64, 'base64'),
-          signal: AbortSignal.timeout(30000)
-        });
-        if (!resp.ok) {
-          throw new Error(`Deepgram STT endpoint returned HTTP ${resp.status}`);
-        }
-        const json: any = await resp.json();
-        const transcript = String(
-          json?.results?.channels?.[0]?.alternatives?.[0]?.transcript || ''
-        ).trim();
-        return {
-          text: transcript,
-          provider: 'deepgram',
-          modelUsed: model,
-          latencyMs: Date.now() - startedAt,
-          usedFallback: idx > 0
-        };
-      }
     } catch (err) {
       lastError = err;
     }
@@ -675,8 +511,6 @@ export async function transcribeAudioWithProvider(
 // 2. NEURAL TEXT-TO-SPEECH (SPEAKING) DISPATCH
 // ============================================================================
 
-const ELEVENLABS_VOICE_FALLBACK_ID = '21m00Tcm4TlvDq8ikWAM'; // Rachel
-
 export async function synthesizeSpeechWithProvider(
   input: SynthesizeSpeechInput
 ): Promise<SynthesizeSpeechResult> {
@@ -685,6 +519,9 @@ export async function synthesizeSpeechWithProvider(
   const spokenText = prepareTextForSpeech(input.text);
   if (!spokenText) {
     throw new Error('Text for speech synthesis is empty after formatting cleanup.');
+  }
+  if (input.providerOverride && !VALID_PROVIDER_IDS.has(input.providerOverride)) {
+    throw new Error(`Unsupported capability provider "${input.providerOverride}".`);
   }
 
   const requestedVoiceRaw = typeof input.voice === 'string' && input.voice.trim() ? input.voice.trim() : prefs.ttsVoice;
@@ -699,7 +536,6 @@ export async function synthesizeSpeechWithProvider(
       ? input.model
       : prefs.ttsModel;
 
-  const fetchFn = input.fetchImpl || fetch;
   const candidates = resolveCandidateProviders('tts', input.providerOverride, input.customBaseDir);
   if (candidates.length === 0) {
     candidates.push('gemini');
@@ -770,86 +606,6 @@ export async function synthesizeSpeechWithProvider(
         }
         throw modelErr instanceof Error ? modelErr : new Error('Gemini TTS synthesis failed');
       }
-
-      if (providerId === 'local_llm') {
-        const baseUrl = getLocalLlmBaseUrl();
-        if (!baseUrl) {
-          throw new Error('LOCAL_LLM_BASE_URL is not configured.');
-        }
-        const token = getLocalLlmAuthToken();
-        const model = (process.env.LOCAL_LLM_TTS_MODEL || 'kokoro').trim();
-        const localVoiceMap: Record<GeminiSpeechVoice, string> = {
-          Kore: 'nova',
-          Zephyr: 'alloy',
-          Puck: 'echo',
-          Charon: 'onyx',
-          Fenrir: 'fable'
-        };
-        const voice = localVoiceMap[resolvedGeminiVoice] || 'alloy';
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (token) headers.Authorization = `Bearer ${token}`;
-
-        const resp = await fetchFn(`${baseUrl}/audio/speech`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            model,
-            voice,
-            input: spokenText,
-            response_format: 'wav'
-          }),
-          signal: AbortSignal.timeout(30000)
-        });
-        if (!resp.ok) {
-          throw new Error(`Local OpenAI-compatible TTS endpoint returned HTTP ${resp.status}`);
-        }
-        const arrBuf = await resp.arrayBuffer();
-        return {
-          audioBase64: Buffer.from(arrBuf).toString('base64'),
-          mimeType: 'audio/wav',
-          provider: 'local_llm',
-          modelUsed: model,
-          voice,
-          latencyMs: Date.now() - startedAt,
-          usedFallback: idx > 0
-        };
-      }
-
-      if (providerId === 'elevenlabs') {
-        const elKey = (process.env.ELEVENLABS_API_KEY || '').trim();
-        if (!elKey) {
-          throw new Error('ELEVENLABS_API_KEY is not configured.');
-        }
-        const voiceId = (process.env.ELEVENLABS_VOICE_ID || ELEVENLABS_VOICE_FALLBACK_ID).trim();
-        const modelId = (process.env.ELEVENLABS_MODEL_ID || 'eleven_multilingual_v2').trim();
-        const baseUrl = (process.env.ELEVENLABS_BASE_URL || 'https://api.elevenlabs.io').replace(/\/+$/, '');
-        const resp = await fetchFn(`${baseUrl}/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
-          method: 'POST',
-          headers: {
-            'xi-api-key': elKey,
-            'Content-Type': 'application/json',
-            Accept: 'audio/mpeg'
-          },
-          body: JSON.stringify({
-            text: spokenText,
-            model_id: modelId
-          }),
-          signal: AbortSignal.timeout(30000)
-        });
-        if (!resp.ok) {
-          throw new Error(`ElevenLabs TTS endpoint returned HTTP ${resp.status}`);
-        }
-        const arrBuf = await resp.arrayBuffer();
-        return {
-          audioBase64: Buffer.from(arrBuf).toString('base64'),
-          mimeType: 'audio/mpeg',
-          provider: 'elevenlabs',
-          modelUsed: modelId,
-          voice: voiceId,
-          latencyMs: Date.now() - startedAt,
-          usedFallback: idx > 0
-        };
-      }
     } catch (err) {
       lastError = err;
     }
@@ -859,18 +615,8 @@ export async function synthesizeSpeechWithProvider(
 }
 
 // ============================================================================
-// 3. INTERCHANGEABLE VISION BUFFER ANALYSIS (FOR SNAPSHOTS & IMAGE UPLOADS)
+// 3. VISION BUFFER ANALYSIS (FOR SNAPSHOTS & IMAGE UPLOADS)
 // ============================================================================
-
-const VISION_JSON_INSTRUCTION = `Return strictly valid JSON with keys:
-{
-  "summary": string,
-  "ocrText": string[],
-  "detectedObjects": [{"label": string, "confidence": number, "locationDescription": string}],
-  "diagramAnalysis": {"isDiagramOrChart": boolean, "chartType": string, "keyDataPoints": string[], "structuralRelationships": string[]},
-  "aestheticAndTechnical": {"visualType": "photograph"|"diagram"|"chart"|"screenshot"|"artwork"|"ui"|"unknown", "dominantColors": string[], "compositionNotes": string},
-  "confidenceScore": number
-}`;
 
 export async function analyzeImageBufferWithProvider(
   input: VisionAnalyzeBufferInput
@@ -884,12 +630,14 @@ export async function analyzeImageBufferWithProvider(
   if (!isSvg && !SAFE_VISION_RASTER_MIMES.has(normalizedMime)) {
     throw new Error(`Unsupported image MIME type "${normalizedMime}".`);
   }
+  if (input.providerOverride && !VALID_PROVIDER_IDS.has(input.providerOverride)) {
+    throw new Error(`Unsupported capability provider "${input.providerOverride}".`);
+  }
 
   const promptText = input.customPrompt
     ? `Analyze this image ("${input.sourceLabel}") focusing on: "${input.customPrompt}". Identify objects, extract visible text (OCR), analyze diagrams/charts, and summarize accurately.`
     : `Perform thorough visual inspection of "${input.sourceLabel}". Identify objects, extract all readable OCR text, analyze diagrams/charts or UI screens, note composition/colors, and summarize accurately.`;
 
-  const fetchFn = input.fetchImpl || fetch;
   const candidates = resolveCandidateProviders('vision', input.providerOverride, input.customBaseDir);
   if (candidates.length === 0) {
     candidates.push('gemini');
@@ -997,132 +745,6 @@ export async function analyzeImageBufferWithProvider(
           }
         }
         throw gemErr instanceof Error ? gemErr : new Error('Gemini vision analysis failed');
-      }
-
-      if (providerId === 'local_llm') {
-        const baseUrl = getLocalLlmBaseUrl();
-        if (!baseUrl) {
-          throw new Error('LOCAL_LLM_BASE_URL is not configured.');
-        }
-        const token = getLocalLlmAuthToken();
-        const model = (process.env.LOCAL_LLM_MODEL || 'llava').trim();
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (token) headers.Authorization = `Bearer ${token}`;
-
-        const userContent: any[] = isSvg
-          ? [
-              {
-                type: 'text',
-                text: `${promptText}\n\n${VISION_JSON_INSTRUCTION}\n\nSVG Source:\n${Buffer.from(
-                  cleanBase64,
-                  'base64'
-                )
-                  .toString('utf8')
-                  .slice(0, 60_000)}`
-              }
-            ]
-          : [
-              { type: 'text', text: `${promptText}\n\n${VISION_JSON_INSTRUCTION}` },
-              {
-                type: 'image_url',
-                image_url: { url: `data:${normalizedMime};base64,${cleanBase64}` }
-              }
-            ];
-
-        const resp = await fetchFn(`${baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            model,
-            temperature: 0.1,
-            max_tokens: 1500,
-            messages: [{ role: 'user', content: userContent }]
-          }),
-          signal: AbortSignal.timeout(30000)
-        });
-        if (!resp.ok) {
-          throw new Error(`Local OpenAI-compatible vision endpoint returned HTTP ${resp.status}`);
-        }
-        const json: any = await resp.json();
-        const rawText = String(json?.choices?.[0]?.message?.content || '').trim();
-        const cleanedJson = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-        let parsed: any = {};
-        try {
-          parsed = JSON.parse(cleanedJson);
-        } catch {
-          parsed = { summary: rawText || 'Visual analysis completed.' };
-        }
-        return {
-          parsed,
-          provider: 'local_llm',
-          modelUsed: model,
-          latencyMs: Date.now() - startedAt
-        };
-      }
-
-      if (providerId === 'anthropic') {
-        const key = (process.env.ANTHROPIC_API_KEY || '').trim();
-        if (!key) throw new Error('ANTHROPIC_API_KEY is not configured.');
-        const model = (process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514').trim();
-        const baseUrl = (process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
-        const mediaType = normalizedMime === 'image/bmp' ? 'image/png' : normalizedMime;
-
-        const contentBlocks: any[] = isSvg
-          ? [
-              {
-                type: 'text',
-                text: `${promptText}\n\n${VISION_JSON_INSTRUCTION}\n\nSVG Source:\n${Buffer.from(
-                  cleanBase64,
-                  'base64'
-                )
-                  .toString('utf8')
-                  .slice(0, 60_000)}`
-              }
-            ]
-          : [
-              {
-                type: 'image',
-                source: {
-                  type: 'base64',
-                  media_type: mediaType,
-                  data: cleanBase64
-                }
-              },
-              { type: 'text', text: `${promptText}\n\n${VISION_JSON_INSTRUCTION}` }
-            ];
-
-        const resp = await fetchFn(`${baseUrl}/v1/messages`, {
-          method: 'POST',
-          headers: {
-            'x-api-key': key,
-            'anthropic-version': '2023-06-01',
-            'content-type': 'application/json'
-          },
-          body: JSON.stringify({
-            model,
-            max_tokens: 1500,
-            messages: [{ role: 'user', content: contentBlocks }]
-          }),
-          signal: AbortSignal.timeout(30000)
-        });
-        if (!resp.ok) {
-          throw new Error(`Anthropic vision endpoint returned HTTP ${resp.status}`);
-        }
-        const json: any = await resp.json();
-        const rawText = String(json?.content?.[0]?.text || '').trim();
-        const cleanedJson = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-        let parsed: any = {};
-        try {
-          parsed = JSON.parse(cleanedJson);
-        } catch {
-          parsed = { summary: rawText || 'Visual analysis completed.' };
-        }
-        return {
-          parsed,
-          provider: 'anthropic',
-          modelUsed: model,
-          latencyMs: Date.now() - startedAt
-        };
       }
     } catch (err) {
       lastError = err;

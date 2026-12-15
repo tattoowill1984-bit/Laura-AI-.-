@@ -13,7 +13,7 @@ import { recordActionReceipt } from './action_receipts.js';
 import { dispatchCompanionChatTool, ALLOWED_CHAT_AUTONOMY_TOOLS } from './larua_control_bridge.js';
 import { autonomousSearch } from './autonomous_web_engine.js';
 import { updateWorkingMemory } from './persistent_knowledge_base.js';
-import { recordEmpiricalLearningOutcome } from './self_awareness_module.js';
+import { recordOperationalOutcome } from './reflection_engine.js';
 import { emitRuntimeEvent, enqueueRuntimeWork } from './assistant_runtime_bus.js';
 import {
   classifyToolTier,
@@ -1588,7 +1588,7 @@ export async function executeNextBoundedTaskStep(
               : `Step ${nextStep.index} [${nextStep.toolName}] ${stepRecoverable ? 'paused' : 'failed'}: ${stepError || 'error'}`
           ]
         });
-        recordEmpiricalLearningOutcome({
+        recordOperationalOutcome({
           domain: 'bounded_task_execution',
           category: 'systems_concurrency',
           success: stepSuccess,

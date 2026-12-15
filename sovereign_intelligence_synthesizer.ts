@@ -78,7 +78,6 @@ export interface SovereignSynthesisContext {
     requestedEngine?: string;
     activeModelName?: string;
     failures?: ClassifiedProviderError[];
-    openAiConfigured?: boolean;
     autoFallbackEnabled?: boolean;
     customBaseDir?: string;
   };
@@ -983,8 +982,6 @@ export async function synthesizeSovereignIntelligenceResponse(
     const activeProvider =
       activeEngineId === 'gemini-4-hydrogen' || activeEngineId === 'gemini-3.5-flash-lite'
         ? 'Google Gemini'
-        : activeEngineId === 'local-openai-compatible'
-        ? 'Local / OpenAI-Compatible'
         : 'Larua Local Core';
 
     const engineLines = engines

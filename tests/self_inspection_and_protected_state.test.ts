@@ -13,14 +13,14 @@ import {
   safelyInspectWorkspaceFile,
   safelyListWorkspaceDirectory,
   getDatabaseDiagnostics,
-  inspectDatabaseStructurally
+  inspectDatabaseStructurally,
+  getRuntimeDiagnosticsPromptContext
 } from '../workspace_inspection_policy.js';
 import {
   dispatchCompanionChatTool,
   dispatchChatAutonomyTool
 } from '../larua_control_bridge.js';
 import { evaluateGovernanceGate } from '../sovereign_spine.js';
-import { getSelfAwarenessPromptContext } from '../self_awareness_module.js';
 
 describe('LARUA Self-Inspection and Protected-State Architecture', () => {
   const workspaceRoot = process.cwd();
@@ -359,9 +359,9 @@ describe('LARUA Self-Inspection and Protected-State Architecture', () => {
     }
   });
 
-  // 16. getSelfAwarenessPromptContext provides truthful architectural & encryption diagnostics
-  it('16. getSelfAwarenessPromptContext reports truthful self-inspection policy and encryption status', () => {
-    const ctx = getSelfAwarenessPromptContext();
+  // 16. getRuntimeDiagnosticsPromptContext provides truthful architectural & encryption diagnostics
+  it('16. getRuntimeDiagnosticsPromptContext reports truthful self-inspection policy and encryption status', () => {
+    const ctx = getRuntimeDiagnosticsPromptContext();
     assert.ok(ctx.includes('Content-Aware Self-Inspection Policy'));
     assert.ok(ctx.includes('Protected-State & Encryption Status'));
     assert.ok(ctx.includes('AES-256-GCM'));

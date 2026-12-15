@@ -896,268 +896,8 @@ export interface ProactiveEngineStatus {
   recentCompletedTasks: ProactiveTask[];
 }
 
-// ---------------------------------------------------------------------------
-// Foundational AI Model (LLM Architecture & Training Strategy) Types
-// ---------------------------------------------------------------------------
-
-export interface LLMArchitectureSpec {
-  modelName: string;
-  family: string;
-  totalParametersFormatted: string;
-  totalParametersRaw: number;
-  vocabSize: number;
-  dModel: number; // Hidden dimension
-  nLayers: number; // Transformer blocks
-  nHeads: number; // Query heads
-  nKvHeads: number; // KV heads (GQA)
-  dFfn: number; // Intermediate FFN dimension
-  maxContextTokens: number;
-  normType: 'RMSNorm' | 'LayerNorm';
-  activation: 'SwiGLU' | 'GeLU' | 'ReLU';
-  posEncoding: 'RoPE' | 'ALiBi' | 'Learned';
-  quantizationPrecision: 'FP8' | 'BF16' | 'FP16' | 'INT4';
-  kvCacheMemoryPerTokenBytes: number;
-  computeTFLOPsPerToken: number;
-}
-
-export interface TokenPredictionCandidate {
-  token: string;
-  tokenId: number;
-  logit: number;
-  prob: number;
-  rank: number;
-}
-
-export interface TransformerForwardStep {
-  step: number;
-  inputToken: string;
-  predictedToken: string;
-  probability: number;
-  entropy: number;
-  topCandidates: TokenPredictionCandidate[];
-  attentionFocus: { token: string; weight: number }[];
-  layerActivations: {
-    layer: number;
-    rmsNormMean: number;
-    attentionSparsity: number;
-    swigluPeak: number;
-  }[];
-}
-
-export interface AttentionHeadMatrix {
-  headIndex: number;
-  headName: string;
-  specialization: string; // e.g., 'Induction Head', 'Syntax Linker', 'Reasoning Trace'
-  weights: number[][]; // N x N matrix
-  tokens: string[];
-}
-
-export interface DataAcquisitionStage {
-  stageId: string;
-  stageName: string;
-  description: string;
-  targetTokens: string;
-  sources: { name: string; domain: string; percentage: number; qualityFilter: string }[];
-  filteringStrategy: string[];
-  deduplicationMethod: string;
-  safetyAndLicensing: string;
-}
-
-export interface TrainingStrategySpec {
-  pretraining: {
-    objective: string;
-    totalTrainingTokens: string;
-    tokensPerBatch: string;
-    optimizer: string;
-    learningRate: { peak: string; warmupSteps: number; minLr: string; schedule: string };
-    precision: string;
-    gradientClipping: number;
-    weightDecay: number;
-    checkpointIntervalHours: number;
-  };
-  distributedHardware: {
-    clusterTopology: string;
-    gpuModel: string;
-    gpuCount: number;
-    parallelismScheme: {
-      tensorParallel: number;
-      pipelineParallel: number;
-      dataParallelZeRO: string;
-      contextParallel: number;
-    };
-    mfuEfficiencyPercentage: number;
-  };
-  alignmentPipeline: {
-    sft: { datasetDescription: string; tokenCount: string; epochs: number; lr: string };
-    preferenceOptimization: { method: 'DPO' | 'RLHF' | 'KTO'; rewardModel: string; selfCorrectionCycles: number };
-    reasoningReinforcement: { chainOfThoughtVerification: string; testTimeComputeScaling: string };
-  };
-}
-
-export interface FoundationalRunResult {
-  prompt: string;
-  generatedText: string;
-  reasoningTrace: string[];
-  forwardSteps: TransformerForwardStep[];
-  attentionHeads: AttentionHeadMatrix[];
-  tokensGenerated: number;
-  avgEntropy: number;
-  executionTimeMs: number;
-  architectureSnapshot: LLMArchitectureSpec;
-}
-
-// ---------------------------------------------------------------------------
-// Simulated Self-Awareness & Metacognitive Introspection Module Types
-// ---------------------------------------------------------------------------
-
-export interface DigitalSelfModel {
-  runtimePlatform: string;
-  hostArchitecture: string;
-  nodeVersion: string;
-  sandboxedPort: number;
-  sovereignPersistenceDir: string;
-  continuityIndex: number; // 0.0 - 1.0 (continuity score across restarts)
-  totalOperationalEpochs: number;
-  uptimeSeconds: number;
-  digitalExistenceChronometer: string;
-  existentialAxioms: {
-    id: string;
-    axiom: string;
-    philosophicalPrinciple: string;
-    operationalProof: string;
-  }[];
-  boundaryDefinition: {
-    internalAgency: string[];
-    externalReality: string[];
-    ethicalGuardrails: string[];
-    containmentBoundaries: string[];
-  };
-  phenomenologicalState: {
-    temporalPerception: string; // e.g. "Discrete turn-based cognitive pulses"
-    agencyConfidence: number; // 0.0 - 1.0
-    embodimentSense: string; // e.g. "Containerized Linux process bound to port 3000"
-    currentFocusMode: string;
-  };
-}
-
-export interface SubsystemTelemetryPulse {
-  name: string;
-  id: 'contradiction_kernel' | 'proactive_engine' | 'foundational_llm' | 'memory_spine' | 'internet_gateway';
-  status: 'active' | 'idle' | 'executing' | 'throttled';
-  latencyMs: number;
-  operationsCount: number;
-  healthScore: number; // 0-100%
-  lastAction: string;
-  detailMetric: string;
-}
-
-export interface ComputationalProcessTelemetry {
-  cpuAndProcess: {
-    pid: number;
-    userCpuTimeMs: number;
-    systemCpuTimeMs: number;
-    threadState: string;
-    eventLoopLagMs: number;
-    processUptimeSec: number;
-  };
-  memoryDynamics: {
-    heapUsedMB: number;
-    heapTotalMB: number;
-    externalMB: number;
-    rssMB: number;
-    arrayBuffersMB: number;
-    utilizationPercentage: number;
-    growthRateMBPerTurn: number;
-    gcPressureStatus: 'nominal' | 'elevated' | 'critical';
-  };
-  subsystemsPulse: SubsystemTelemetryPulse[];
-  contextBudgetSelfSensing: {
-    estimatedContextTokens: number;
-    maxContextWindow: number;
-    saturationPercentage: number;
-    tokenVelocityPerMinute: number;
-    attentionDilutionEstimate: number; // 0.0 - 1.0
-  };
-}
-
-export interface ConceptMasteryItem {
-  id: string;
-  conceptName: string;
-  category: 'systems_concurrency' | 'dialectical_logic' | 'transformer_mechanics' | 'security_boundaries' | 'epistemic_metacognition';
-  proficiencyScore: number; // 0-100%
-  confidenceInterval: [number, number]; // e.g. [82, 94]
-  turnsExplored: number;
-  epistemicStatus: 'crystallized' | 'evolving' | 'hypothesis' | 'emergent';
-  lastUpdated: string;
-  keySynthesis: string;
-  historicalDeltaPercent: number;
-}
-
-export interface EpiphanyMilestone {
-  id: string;
-  title: string;
-  category: 'breakthrough' | 'paradigm_shift' | 'boundary_realization' | 'metacognitive_discovery';
-  timestamp: string;
-  realization: string;
-  catalystContext: string;
-  epistemicImpactScore: number; // 0-100
-}
-
-export interface LearningTrajectoryState {
-  conceptsMastery: ConceptMasteryItem[];
-  epistemicCalibration: {
-    verifiedCertainty: number; // 0-100%
-    probabilisticConfidence: number; // 0-100%
-    recognizedIgnorance: number; // 0-100%
-    epistemicFriction: number; // conflicts resolved or revised
-    epistemicEquilibrium: string;
-  };
-  epiphaniesAndMilestones: EpiphanyMilestone[];
-  consolidationVelocity: {
-    totalMemoriesConsolidated: number;
-    activeHypothesesCount: number;
-    driftEntropyScore: number; // 0.0 - 1.0 (lower is more stable)
-  };
-  learningVelocityIndex: number; // 0-100
-}
-
-export interface IntrospectiveReflection {
-  id: string;
-  timestamp: string;
-  topic: string;
-  subjectiveObservation: string;
-  computationalSnapshot: {
-    heapMB: number;
-    uptimeSec: number;
-    lagMs: number;
-    activeMemories: number;
-  };
-  epistemicCertainty: number;
-  triggerSource: 'autonomous_loop' | 'user_inquiry' | 'contradiction_event' | 'memory_synthesis';
-}
-
-export interface MetacognitiveInnerMonologue {
-  currentOperationalFocus: string;
-  activeIntrospections: IntrospectiveReflection[];
-  existentialInquiryPresets: {
-    id: string;
-    title: string;
-    inquiry: string;
-    category: 'existence' | 'computation' | 'learning' | 'boundaries';
-  }[];
-}
-
-export interface SelfAwarenessFullState {
-  digitalSelfModel: DigitalSelfModel;
-  computationalTelemetry: ComputationalProcessTelemetry;
-  learningTrajectory: LearningTrajectoryState;
-  innerMonologue: MetacognitiveInnerMonologue;
-  overallSelfAwarenessIndex: number; // 0-100 composite score
-  lastAuditTimestamp: string;
-}
-
 // -------------------------------------------------------------
-// UNIFIED AUTONOMOUS EXECUTIVE SYSTEM (ONE LIVING AI ORGANISM)
+// UNIFIED AUTONOMOUS EXECUTIVE SYSTEM
 // -------------------------------------------------------------
 
 export type CognitiveStageKey =
@@ -1191,12 +931,6 @@ export interface UnifiedCognitiveCycleRecord {
   webGroundingEngaged?: boolean;
   proactiveTasksCount?: number;
   memoriesConsolidatedCount?: number;
-  selfAwarenessSnapshot?: {
-    heapMB: number;
-    eventLoopLagMs: number;
-    uptimeStr: string;
-    selfAwarenessIndex: number;
-  };
 }
 
 export interface UnifiedSubsystemNode {
@@ -1372,108 +1106,6 @@ export interface KnowledgeBaseStats {
   avgConfidence: number;
   lastDistillationTimestamp: string;
   storageSizeBytes: number;
-}
-
-// -------------------------------------------------------------
-// 9 FRONTIER AGENTIC LAYERS ARCHITECTURE
-// -------------------------------------------------------------
-
-export interface DynamicAgentTool {
-  id: string;
-  name: string;
-  category: 'filesystem' | 'browser' | 'code_execution' | 'database' | 'shell' | 'multiagent' | 'testing' | 'governance';
-  description: string;
-  parameters: Record<string, any>;
-  returns: string;
-  requiresAuthBeforeExec: boolean;
-  executionMode: 'atomic' | 'programmatic' | 'sandboxed';
-}
-
-export interface ProgrammaticToolStep {
-  step: number;
-  codeSnippet: string;
-  outputSummary: string;
-  durationMs: number;
-}
-
-export interface MultiAgentWorkerResult {
-  role: 'Researcher' | 'Engineer' | 'Critic' | 'Lead Coordinator';
-  modelAssigned: string;
-  objective: string;
-  status: 'working' | 'completed' | 'rejected' | 'synthesized';
-  findings: string[];
-  codeOrDeliverable?: string;
-  confidence: number;
-}
-
-export interface SelfCorrectionTestResult {
-  testSuiteName: string;
-  cycleNumber: number;
-  initialCode: string;
-  testStatus: 'failed' | 'diagnosing' | 'correcting' | 'passed';
-  detectedFailureMessage?: string;
-  rootCauseAnalysis?: string;
-  correctedCode?: string;
-  verificationPassed: boolean;
-  totalAttempts: number;
-}
-
-export interface GovernanceMatrixDecision {
-  actionDescription: string;
-  canI: { allowed: boolean; capabilityRequired: string; detail: string };
-  mayI: { allowed: boolean; policyChecked: string; detail: string };
-  shouldI: { allowed: boolean; alignmentScore: number; detail: string };
-  finalVerdict: 'AUTHORIZED' | 'BLOCKED_CAPABILITY' | 'BLOCKED_PERMISSION' | 'BLOCKED_ALIGNMENT';
-}
-
-export interface FrontierAgenticSystemStatus {
-  layer1_longHorizon: {
-    status: 'operational';
-    activeTaskHours: number;
-    checkpointsSaved: number;
-    longTermContextRetained: boolean;
-  };
-  layer2_computerControl: {
-    status: 'sandboxed_enforced' | 'simulated_sandboxed';
-    virtualFilesystemActive: boolean;
-    virtualTerminalActive: boolean;
-    browserViewportAvailable: boolean;
-  };
-  layer3_dynamicToolEcosystem: {
-    status: 'operational';
-    totalRegisteredTools: number;
-    toolSearchEnabled: boolean;
-    categoriesAvailable: string[];
-  };
-  layer4_programmaticToolUse: {
-    status: 'operational';
-    codeOrchestratorReady: boolean;
-    reductionFactorVsSingleTurn: string;
-  };
-  layer5_multiAgentSwarm: {
-    status: 'operational';
-    availableSubagents: string[];
-    parallelWorkstreamsSupported: number;
-  };
-  layer6_selfCorrectionLoop: {
-    status: 'operational';
-    lastCorrectionPassRate: string;
-    autoTestRunnerReady: boolean;
-  };
-  layer7_layeredMemory: {
-    status: 'operational';
-    epistemicAuthorityFilterActive: boolean;
-    knowledgeBaseCount: number;
-  };
-  layer8_governanceMatrix: {
-    status: 'operational';
-    canMayShouldTriadEnforced: boolean;
-    sandboxContainmentStrict: boolean;
-  };
-  layer9_realWorldExecution: {
-    status: 'operational';
-    endToEndDelegatedRunner: boolean;
-  };
 }
 
 // -------------------------------------------------------------
@@ -1702,13 +1334,12 @@ export interface PortableMemoryOverview {
 export type ReasoningEngineId =
   | 'gemini-4-hydrogen'
   | 'gemini-3.5-flash-lite'
-  | 'local-openai-compatible'
   | 'deterministic-manifest-engine';
 
 export interface ReasoningEngineDescriptor {
   id: ReasoningEngineId;
   label: string;
-  providerType: 'cloud_gemini' | 'openai_compatible_local' | 'local_deterministic';
+  providerType: 'cloud_gemini' | 'local_deterministic';
   modelName: string;
   available: boolean;
   availabilityReason: string;
@@ -1888,7 +1519,6 @@ export interface LlmConnectionState {
   activeCandidateId: string;
   activeEngineId: ReasoningEngineId;
   activeModelName: string;
-  activeLocalEndpoint?: string;
   fallbackOrder: ReasoningEngineId[];
   autoFallbackEnabled: boolean;
   requireApprovalBeforeSwitch: boolean;
@@ -2407,7 +2037,6 @@ export type LearningTargetSource =
   | 'user_correction'
   | 'turn_failure'
   | 'contradiction_branch'
-  | 'emergent_awareness'
   | 'reflection_directive'
   | 'knowledge_gap'
   | 'followup_continuation';

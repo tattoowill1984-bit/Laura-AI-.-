@@ -1,6 +1,6 @@
-// autonomous_executive.ts - Unified Cognitive Executive System for Larua AI
-// Bridges all subsystems (Self-Awareness, Contradiction Kernel, Autonomous Web,
-// Foundational LLM, Proactive Engine, and Sovereign Spine) into ONE continuous, autonomous AI mind.
+// autonomous_executive.ts - Unified Executive Coordinator for Larua AI
+// Coordinates Contradiction Kernel, Autonomous Web, Proactive Engine,
+// Swappable Reasoning, and Sovereign Spine across background cycles.
 
 import fs from 'fs';
 import path from 'path';
@@ -17,16 +17,12 @@ import {
 } from './src/types.js';
 
 // Subsystem imports
-import {
-  getLiveSelfAwarenessState,
-  conductIntrospectiveAudit
-} from './self_awareness_module.js';
+import { getRuntimeTelemetrySnapshot } from './workspace_inspection_policy.js';
 import {
   arbitrateOpenContradictionsAutonomously,
   getContradictionKernelStatus
 } from './contradiction_kernel.js';
 import {
-  autonomousSearch,
   getInternetGatewayStatus,
   getWebAuditLogs
 } from './autonomous_web_engine.js';
@@ -37,13 +33,10 @@ import {
   getProactiveEngineStatus
 } from './proactive_engine.js';
 import {
-  FOUNDATIONAL_ARCHITECTURE
-} from './foundational_llm.js';
-import {
   getLongTermMemory,
   addThought,
   getSelfState,
-  getStreamOfConsciousness,
+  getRecentOperationalNotes,
   selfHealCycle
 } from './sovereign_spine.js';
 import { verifyIdentityManifestChain } from './identity_manifest.js';
@@ -53,7 +46,6 @@ import { getDefenseState } from './ransomware_defense_engine.js';
 import { runReminderMonitorTick } from './reminders_engine.js';
 import { listReasoningEngines } from './swappable_engine.js';
 import {
-  distillExplorationFinding,
   executeFollowThroughCycle,
   loadFollowUpStore,
   publishAssistantNotice,
@@ -191,12 +183,11 @@ function savePersistedExecutiveData(data: ExecutivePersistedData, customBaseDir?
  */
 export function getUnifiedExecutiveState(customBaseDir?: string): UnifiedExecutiveState {
   const data = loadPersistedExecutiveData(customBaseDir);
-  const awareness = getLiveSelfAwarenessState();
+  const telemetry = getRuntimeTelemetrySnapshot();
   const contradiction = getContradictionKernelStatus();
   const proactive = getProactiveEngineStatus(customBaseDir);
   const web = getInternetGatewayStatus();
   const webLogs = getWebAuditLogs(15);
-  const foundational = FOUNDATIONAL_ARCHITECTURE;
   const sovereignMemories = getLongTermMemory(customBaseDir);
   const llmState = loadLlmConnectionState(customBaseDir);
   const activeHealthRec =
@@ -204,8 +195,7 @@ export function getUnifiedExecutiveState(customBaseDir?: string): UnifiedExecuti
   const activeHealthStatus = activeHealthRec?.status || 'connected';
 
   // Calculate composite health score across all 6 subsystems from live empirical state
-  const heap = awareness.computationalTelemetry.memoryDynamics;
-  const heapHealth = heap.gcPressureStatus === 'nominal' ? 100 : heap.gcPressureStatus === 'elevated' ? 85 : 60;
+  const heapHealth = telemetry.gcPressureStatus === 'nominal' ? 100 : telemetry.gcPressureStatus === 'elevated' ? 85 : 60;
   const contradictionHealth = contradiction.enabled
     ? Math.max(0, 100 - contradiction.metrics.activeBranchesCount * 4)
     : 0;
@@ -250,15 +240,15 @@ export function getUnifiedExecutiveState(customBaseDir?: string): UnifiedExecuti
 
   const activeSubsystems: UnifiedSubsystemNode[] = [
     {
-      id: 'metacognitive_self',
-      name: 'Metacognitive Self-Model & Process Telemetry',
-      shortName: 'Self-Model',
-      role: 'Internal computational telemetry, resource boundaries, and learning trajectory',
-      status: heap.gcPressureStatus === 'critical' ? 'degraded' : 'nominal',
+      id: 'runtime_telemetry',
+      name: 'Process & Runtime Telemetry',
+      shortName: 'Runtime',
+      role: 'Node.js process memory, event-loop latency, uptime, and sandboxed containment boundaries',
+      status: telemetry.gcPressureStatus === 'critical' ? 'degraded' : 'nominal',
       healthPercent: heapHealth,
-      metricsSummary: `${heap.heapUsedMB}MB / ${heap.heapTotalMB}MB (${heap.utilizationPercentage}%) • Lag: ${awareness.computationalTelemetry.cpuAndProcess.eventLoopLagMs}ms • Index: ${awareness.overallSelfAwarenessIndex}%`,
-      lastActive: awareness.lastAuditTimestamp,
-      actionsExecuted: awareness.innerMonologue.activeIntrospections.length
+      metricsSummary: `${telemetry.heapUsedMB}MB / ${telemetry.heapTotalMB}MB (${telemetry.utilizationPercentage}%) • Lag: ${telemetry.eventLoopLagMs}ms • Uptime: ${telemetry.uptimeLabel}`,
+      lastActive: telemetry.capturedAt,
+      actionsExecuted: data.totalAutonomousCycles
     },
     {
       id: 'contradiction_kernel',
@@ -283,7 +273,7 @@ export function getUnifiedExecutiveState(customBaseDir?: string): UnifiedExecuti
       actionsExecuted: web.efficiencyEngine.totalRequests
     },
     {
-      id: 'foundational_llm',
+      id: 'reasoning_router',
       name: 'Swappable Reasoning & Engine Router',
       shortName: 'Reasoning Router',
       role: 'Gemini primary inference, fallback engine health tracking, and provider routing',
@@ -292,7 +282,7 @@ export function getUnifiedExecutiveState(customBaseDir?: string): UnifiedExecuti
           ? 'degraded'
           : 'nominal',
       healthPercent: foundationalHealth,
-      metricsSummary: `${llmState.activeEngineId}:${llmState.activeModelName || foundational.modelName} (${activeHealthStatus}) • ${enginesAvailable} available engine(s)`,
+      metricsSummary: `${llmState.activeEngineId}:${llmState.activeModelName || 'gemini-4-hydrogen'} (${activeHealthStatus}) • ${enginesAvailable} available engine(s)`,
       lastActive: activeHealthRec?.lastCheckedAt || llmState.lastHealthCheckAt || new Date().toISOString(),
       actionsExecuted: data.totalAutonomousCycles
     },
@@ -311,12 +301,12 @@ export function getUnifiedExecutiveState(customBaseDir?: string): UnifiedExecuti
       id: 'sovereign_spine',
       name: 'Sovereign Memory & Epistemic Spine',
       shortName: 'Sovereign Memory',
-      role: 'Continuous cross-session memory vault, subjective stream of consciousness, and core identity',
+      role: 'Continuous cross-session memory vault, operational activity log, and core assistant configuration',
       status: manifestValid && journalValid && defenseActive ? 'nominal' : 'degraded',
       healthPercent: sovereignHealth,
-      metricsSummary: `${sovereignMemories.length} consolidated memories • Mind State: ${getSelfState().posture}`,
+      metricsSummary: `${sovereignMemories.length} consolidated memories • Posture: ${getSelfState().posture}`,
       lastActive: new Date().toISOString(),
-      actionsExecuted: sovereignMemories.length + getStreamOfConsciousness(50).length
+      actionsExecuted: sovereignMemories.length + getRecentOperationalNotes(50).length
     }
   ];
 
@@ -511,16 +501,15 @@ export async function executeAutonomousBackgroundPulse(
     const cycleNumber = data.totalAutonomousCycles;
 
     // -------------------------------------------------------------
-    // STAGE 1: METACOGNITIVE INWARD SCAN
+    // STAGE 1: RUNTIME HEALTH & MEMORY CHECK
     // -------------------------------------------------------------
     const s1Start = Date.now();
-    const liveAwareness = getLiveSelfAwarenessState();
-    const heapMB = liveAwareness.computationalTelemetry.memoryDynamics.heapUsedMB;
-    const lagMs = liveAwareness.computationalTelemetry.cpuAndProcess.eventLoopLagMs;
-    const uptimeStr = liveAwareness.digitalSelfModel.digitalExistenceChronometer;
-    const selfAwarenessIndex = liveAwareness.overallSelfAwarenessIndex;
+    const telemetry = getRuntimeTelemetrySnapshot();
+    const heapMB = telemetry.heapUsedMB;
+    const lagMs = telemetry.eventLoopLagMs;
+    const uptimeStr = telemetry.uptimeLabel;
 
-    if (liveAwareness.computationalTelemetry.memoryDynamics.gcPressureStatus !== 'nominal') {
+    if (telemetry.gcPressureStatus !== 'nominal') {
       if (global.gc) {
         try { global.gc(); } catch {}
       }
@@ -528,14 +517,14 @@ export async function executeAutonomousBackgroundPulse(
 
     stages.push({
       stageKey: 'metacognitive_scan',
-      label: 'Metacognitive Inward Telemetry Scan',
-      subsystem: 'Metacognitive Self-Model',
+      label: 'Runtime Telemetry Check',
+      subsystem: 'Process & Runtime Telemetry',
       status: 'completed',
       latencyMs: Date.now() - s1Start,
-      details: `V8 Heap: ${heapMB}MB, Lag: ${lagMs}ms, Awareness Index: ${selfAwarenessIndex}%, Continuous Uptime: ${uptimeStr}`,
-      data: { heapMB, lagMs, selfAwarenessIndex }
+      details: `V8 Heap: ${heapMB}MB, Lag: ${lagMs}ms, Continuous Uptime: ${uptimeStr}`,
+      data: { heapMB, lagMs, uptimeSec: telemetry.uptimeSec }
     });
-    actionsTaken.push(`Sampled internal compute dynamics (Heap ${heapMB}MB, ${lagMs}ms lag)`);
+    actionsTaken.push(`Sampled runtime process metrics (Heap ${heapMB}MB, ${lagMs}ms lag)`);
 
     // -------------------------------------------------------------
     // STAGE 2: AUTONOMOUS DIALECTICAL ARBITRATION
@@ -577,15 +566,11 @@ export async function executeAutonomousBackgroundPulse(
     });
 
     // -------------------------------------------------------------
-    // STAGE 3: AUTONOMOUS EPISTEMIC GROUNDING & WEB AUDIT
+    // STAGE 3: AUTONOMOUS LEARNING & WEB GROUNDING
     // -------------------------------------------------------------
     const s3Start = Date.now();
     const webStatus = getInternetGatewayStatus();
     let webEngaged = false;
-
-    const emergentConcepts = liveAwareness.learningTrajectory.conceptsMastery.filter(
-      c => c.epistemicStatus === 'emergent' && c.proficiencyScore < 65
-    );
 
     let explorationStoredKey: string | undefined;
     let learningCycleSummary: string | undefined;
@@ -632,38 +617,6 @@ export async function executeAutonomousBackgroundPulse(
         }
       } catch {
         // Handled cleanly; keep executive cycle resilient
-      }
-    } else if (
-      !isTestEnv &&
-      !options.customBaseDir &&
-      data.isAutonomousRunning &&
-      emergentConcepts.length > 0 &&
-      cycleNumber % 5 === 0
-    ) {
-      const targetConcept = emergentConcepts[0];
-      try {
-        const searchRes = await autonomousSearch(targetConcept.conceptName, 2, aiClient || null);
-        webEngaged = true;
-        if (searchRes.success && Array.isArray(searchRes.results) && searchRes.results.length > 0) {
-          const distilled = distillExplorationFinding({
-            conceptName: targetConcept.conceptName,
-            category: targetConcept.category,
-            searchResults: searchRes.results
-          });
-          if (distilled) {
-            explorationStoredKey = distilled.storedKey;
-            executiveEvents.emit('assistant_notice', [distilled.notice]);
-            actionsTaken.push(
-              `Explored "${targetConcept.conceptName}" and learned into semantic note "${distilled.storedKey}"`
-            );
-          } else {
-            actionsTaken.push(`Scheduled epistemic search conducted on: "${targetConcept.conceptName}"`);
-          }
-        } else {
-          actionsTaken.push(`Scheduled epistemic search conducted on: "${targetConcept.conceptName}"`);
-        }
-      } catch {
-        // Handled cleanly
       }
     } else {
       actionsTaken.push(`Internet gateway verified: SSRF containment and robots.txt filter nominal`);
@@ -1068,19 +1021,9 @@ export async function executeAutonomousBackgroundPulse(
     });
 
     // -------------------------------------------------------------
-    // STAGE 6: EPISTEMIC CONSOLIDATION & REMINDER FOLLOW-THROUGH
+    // STAGE 6: REMINDER FOLLOW-THROUGH & MEMORY CONSOLIDATION
     // -------------------------------------------------------------
     const s6Start = Date.now();
-    if (!options.customBaseDir) {
-      try {
-        await conductIntrospectiveAudit(
-          trigger === 'autonomous_background_pulse' ? 'autonomous_loop' : 'user_inquiry',
-          `Unified Autonomous Executive Cycle #${cycleNumber}`
-        );
-      } catch (auditErr) {
-        console.warn('[AutonomousExecutive] Introspective audit warning:', auditErr);
-      }
-    }
 
     try {
       const remTick = runReminderMonitorTick(nowMs, options.customBaseDir);
@@ -1138,17 +1081,17 @@ export async function executeAutonomousBackgroundPulse(
 
     stages.push({
       stageKey: 'epistemic_consolidation',
-      label: 'Sovereign Epistemic Consolidation',
+      label: 'State Verification & Reminder Tick',
       subsystem: 'Sovereign Memory Spine',
       status: anomalyNotes.length > 0 ? 'alert' : 'completed',
       latencyMs: Date.now() - s6Start,
       details:
         anomalyNotes.length > 0
-          ? `Consolidated telemetry with notices: ${anomalyNotes.join(', ')}`
-          : `Committed introspective audit and checked due reminders cleanly`,
+          ? `Verified state with notices: ${anomalyNotes.join(', ')}`
+          : `Verified integrity chains and checked due reminders cleanly`,
       data: { cycleNumber, anomalyCount: anomalyNotes.length }
     });
-    actionsTaken.push(`Consolidated introspective telemetry into Sovereign Spine`);
+    actionsTaken.push(`Verified integrity chains and due reminders`);
 
     const liveIntegrityScore = Math.max(
       0,
@@ -1175,13 +1118,7 @@ export async function executeAutonomousBackgroundPulse(
       dialecticalProtocolApplied: protocolApplied,
       webGroundingEngaged: webEngaged,
       proactiveTasksCount: executedTaskCount,
-      memoriesConsolidatedCount: 1,
-      selfAwarenessSnapshot: {
-        heapMB,
-        eventLoopLagMs: lagMs,
-        uptimeStr,
-        selfAwarenessIndex
-      }
+      memoriesConsolidatedCount: 1
     };
 
     data.lastPulseTimestamp = new Date().toISOString();

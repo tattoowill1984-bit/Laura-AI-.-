@@ -18,7 +18,7 @@ import { recordUnifiedMemory, searchMemories } from '../larua_memory_engine.js';
 import { UnifiedMemoryService } from '../unified_memory_service.js';
 import { evaluateSystemMetrics, getNASFitnessScores } from '../sovereign_spine.js';
 import { getUnifiedExecutiveState } from '../autonomous_executive.js';
-import { getLiveSelfAwarenessState } from '../self_awareness_module.js';
+import { getRuntimeTelemetrySnapshot } from '../workspace_inspection_policy.js';
 import { loadLlmConnectionState } from '../llm_connection_manager.js';
 
 function makeTempDir(prefix: string): string {
@@ -256,9 +256,9 @@ test('telemetry and autonomy defaults have no synthetic baseline scores or switc
     const execState = getUnifiedExecutiveState(tmpDir);
     assert.ok(execState.unifiedSystemHealth >= 0 && execState.unifiedSystemHealth <= 100);
 
-    const awareness = getLiveSelfAwarenessState();
-    assert.ok(Array.isArray(awareness.learningTrajectory.conceptsMastery));
-    assert.ok(awareness.overallSelfAwarenessIndex >= 0 && awareness.overallSelfAwarenessIndex <= 100);
+    const telemetry = getRuntimeTelemetrySnapshot();
+    assert.ok(telemetry.heapUsedMB > 0);
+    assert.ok(telemetry.utilizationPercentage >= 0 && telemetry.utilizationPercentage <= 100);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -1,9 +1,13 @@
-import type { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import type { ActionReceipt, SecondOpinionResult } from './src/types.js';
 import { sanitizeMemoryContent } from './larua_memory_engine.js';
 import { recordActionReceipt } from './action_receipts.js';
-import { isGeminiQuotaExhausted, isQuotaError, recordGeminiQuotaError } from './gemini_quota_guard.js';
-import { callOpenAiCompatibleEngine, hasValidOpenAiCompatibleProvider } from './swappable_engine.js';
+import {
+  isGeminiQuotaExhausted,
+  isQuotaError,
+  recordGeminiQuotaError,
+  resolveGeminiApiKey
+} from './gemini_quota_guard.js';
 
 export interface SecondOpinionRequest {
   question: string;
@@ -30,9 +34,9 @@ export function buildRedactedSecondOpinionPayload(question: string, contextExcer
 }
 
 /**
- * Requests a bounded, non-authoritative second opinion (using a free local
- * OpenAI-compatible server via LOCAL_LLM_BASE_URL, or an independent adversarial
- * critic model tier via Gemini) and applies Larua's independent epistemic assessment.
+ * Requests a bounded, non-authoritative second opinion using an independent
+ * Gemini adversarial critic pass. Fails honestly when no live reasoning
+ * provider is available instead of fabricating an offline checklist.
  */
 export async function requestScopedSecondOpinion(
   req: SecondOpinionRequest
@@ -44,60 +48,52 @@ export async function requestScopedSecondOpinion(
     throw new Error('A question is required to request a second opinion');
   }
 
-  let providerLabel = 'Offline Epistemic Self-Check (External Providers Unavailable)';
-  let externalResponse = '';
-
-  // Try local OpenAI-compatible provider if configured
-  if (hasValidOpenAiCompatibleProvider()) {
-    try {
-      const localRes = await callOpenAiCompatibleEngine(
-        redactedContext
-          ? `Question: ${redactedQuestion}\n\nSelected Context Excerpt:\n${redactedContext}`
-          : redactedQuestion,
-        'Provide a concise, adversarial second-opinion review highlighting assumptions, risks, and open verification checks.'
-      );
-      if (localRes?.text) {
-        externalResponse = localRes.text.trim();
-        providerLabel = `Local OpenAI-Compatible (${localRes.modelUsed})`;
-      }
-    } catch {
-      // Fall through cleanly to Gemini critic
+  let client: GoogleGenAI | null = req.geminiClient ?? null;
+  if (req.geminiClient === undefined && !client) {
+    const apiKey = resolveGeminiApiKey();
+    if (apiKey) {
+      client = new GoogleGenAI({ apiKey });
     }
   }
 
-  // Fallback to independent Gemini critic pass if Local did not respond
-  if (!externalResponse && req.geminiClient && !isGeminiQuotaExhausted()) {
-    try {
-      const prompt = `Provide an independent, adversarial second-opinion critique on the following question and context. Highlight hidden assumptions, counter-arguments, and uncertainty.\n\nQuestion: ${redactedQuestion}${
-        redactedContext ? `\n\nContext Excerpt:\n${redactedContext}` : ''
-      }`;
-      const resp = await req.geminiClient.models.generateContent({
-        model: 'gemini-3.5-flash-lite',
-        contents: prompt,
-        config: { temperature: 0.3, abortSignal: AbortSignal.timeout(15000) }
-      });
-      const geminiText = resp.text?.trim() || '';
-      if (geminiText) {
-        externalResponse = geminiText;
-        providerLabel = 'Gemini Independent Adversarial Critic (gemini-3.5-flash-lite)';
-      }
-    } catch (err) {
-      if (isQuotaError(err)) {
-        recordGeminiQuotaError(err);
-      }
+  if (!client) {
+    throw new Error(
+      'Second-opinion review is unavailable because no active Gemini client or GEMINI_API_KEY is configured.'
+    );
+  }
+
+  if (isGeminiQuotaExhausted()) {
+    throw new Error(
+      'Second-opinion review is temporarily unavailable because Gemini quota is exhausted.'
+    );
+  }
+
+  let externalResponse = '';
+  const providerLabel = 'Gemini Independent Adversarial Critic (gemini-3.5-flash-lite)';
+
+  try {
+    const prompt = `Provide an independent, adversarial second-opinion critique on the following question and context. Highlight hidden assumptions, counter-arguments, and uncertainty.\n\nQuestion: ${redactedQuestion}${
+      redactedContext ? `\n\nContext Excerpt:\n${redactedContext}` : ''
+    }`;
+    const resp = await client.models.generateContent({
+      model: 'gemini-3.5-flash-lite',
+      contents: prompt,
+      config: { temperature: 0.3, abortSignal: AbortSignal.timeout(15000) }
+    });
+    externalResponse = resp.text?.trim() || '';
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      recordGeminiQuotaError(err);
     }
+    throw new Error(
+      `Second-opinion review failed during Gemini critique pass: ${err?.message || 'Unknown provider error'}`
+    );
   }
 
   if (!externalResponse) {
-    providerLabel = 'Offline Epistemic Self-Check (External Providers Unavailable)';
-    externalResponse =
-      `External second-opinion providers did not respond or are unavailable for "${redactedQuestion}". Offline verification checklist:\n` +
-      `1. External model review could not be completed in this call — treat any prior draft strictly as unverified.\n` +
-      `2. Verify primary assumptions directly against observed workspace files or executed test suites.\n` +
-      `3. Check boundary risks (timeouts, SSRF/path containment, error paths, and authorization checks) before proceeding.`;
+    throw new Error('Second-opinion review failed because Gemini returned an empty critique response.');
   }
 
-  // Larua's independent epistemic assessment of the second opinion
   const lines = externalResponse
     .split('\n')
     .map((l) => l.trim())
@@ -110,8 +106,8 @@ export async function requestScopedSecondOpinion(
     potentialContradictions: /however|risk|warning|caveat|unless|contradict|fail/i.test(externalResponse)
       ? ['Second opinion highlights trade-offs or failure risks that warrant verification']
       : [],
-    unresolvedQuestions: ['Requires local empirical verification or test execution before treating as verified fact'],
-    confidence: 0.72,
+    unresolvedQuestions: ['Verify flagged claims against observed workspace files or executed tests before relying on them.'],
+    confidence: 0.5,
     usefulnessNote: hadSecretsRedacted
       ? 'Secret patterns were redacted before external transmission; treat external response strictly as non-authoritative evidence.'
       : 'Payload scoped strictly to selected question/excerpt; treat external response strictly as non-authoritative evidence.'
@@ -134,7 +130,7 @@ export async function requestScopedSecondOpinion(
     riskLevel: 'low',
     reversible: true,
     rawInput: { question: redactedQuestion, contextLength: redactedContext.length, provider: providerLabel },
-    summary: `Requested scoped second opinion via ${providerLabel} (non-authoritative collaboration evidence)`,
+    summary: `Requested scoped second opinion via ${providerLabel} (non-authoritative critique)`,
     outcome: 'executed',
     provenance: 'User-approved scoped review'
   });

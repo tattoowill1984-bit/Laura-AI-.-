@@ -20,7 +20,7 @@ import {
   selfHealCycle,
   getIdentity,
   saveIdentity,
-  getStreamOfConsciousness,
+  getRecentOperationalNotes,
   addThought,
   getLongTermMemory,
   saveLongTermMemory,
@@ -83,20 +83,6 @@ import {
   loadProactiveTasks
 } from './proactive_engine';
 import {
-  FOUNDATIONAL_ARCHITECTURE,
-  DATA_ACQUISITION_STAGES,
-  TRAINING_STRATEGY,
-  runFoundationalInference
-} from './foundational_llm';
-import {
-  getLiveSelfAwarenessState,
-  conductIntrospectiveAudit,
-  trackLearningProgress,
-  getSelfAwarenessPromptContext,
-  recordTurnTokenTelemetry,
-  recordEmpiricalLearningOutcome
-} from './self_awareness_module';
-import {
   getUnifiedExecutiveState,
   toggleAutonomousMode,
   executeAutonomousBackgroundPulse,
@@ -126,14 +112,9 @@ import {
   processAndIngestDocumentOrText
 } from './persistent_knowledge_base';
 import {
-  DYNAMIC_TOOL_REGISTRY,
-  searchToolEcosystem,
-  executeProgrammaticToolPipeline,
-  runMultiAgentSwarm,
-  runSelfCorrectionTestLoop,
-  evaluateGovernanceTriad,
-  getFrontierAgenticSystemStatus
-} from './frontier_agentic_engine';
+  getRuntimeTelemetrySnapshot,
+  recordTurnTokenTelemetry
+} from './workspace_inspection_policy';
 import {
   classifyProviderError,
   isGeminiQuotaExhausted,
@@ -162,6 +143,7 @@ import {
   dispatchCompanionChatTool,
   isSensitiveTarget,
   safelyInspectWorkspaceFile,
+  getDeclaredToolCatalog,
   getDatabaseDiagnostics,
   loadOrCreateBridgeTokens,
   authenticateToken
@@ -328,8 +310,6 @@ import {
   executeSwappableReasoningTurn,
   executeGeminiStreamingTurn,
   resolveGeminiCandidateModels,
-  callOpenAiCompatibleEngine,
-  hasValidOpenAiCompatibleProvider,
   VALID_REASONING_ENGINES
 } from './swappable_engine';
 import { runContinuityVerificationSuite } from './continuity_verifier';
@@ -345,7 +325,8 @@ import {
 import {
   evaluateAndRecordTurnReflection,
   buildReflectionPromptContext,
-  getRecentReflections
+  getRecentReflections,
+  recordOperationalOutcome
 } from './reflection_engine';
 import { validateRuntimeClaims } from './runtime_claim_validator';
 import {
@@ -921,11 +902,6 @@ async function executeSystemTool(toolName: string, input: any): Promise<any> {
       const inv = addOrUpdateInvestigation(topic, hypothesis, findings || [], 'investigating');
       addThought(`Launched deep investigation on "${topic}": ${hypothesis}`, 'investigation');
       return { success: true, investigation: inv };
-    }
-
-    case 'introspect_computational_state': {
-      const result = await conductIntrospectiveAudit(input?.source || 'autonomous_loop', input?.topic);
-      return { success: true, ...result };
     }
 
     default:
@@ -1702,20 +1678,20 @@ async function startServer() {
       let dialecticalProtocolUsed: string | undefined = undefined;
       let isWebGroundingEngaged = false;
 
-      // Stage 1: Metacognitive Inward Telemetry Scan
+      // Stage 1: Runtime Process & Memory Check
       const stage1Start = Date.now();
-      const liveAwareness = getLiveSelfAwarenessState();
-      const heapMB = liveAwareness.computationalTelemetry.memoryDynamics.heapUsedMB;
-      const lagMs = liveAwareness.computationalTelemetry.cpuAndProcess.eventLoopLagMs;
+      const telemetrySnap = getRuntimeTelemetrySnapshot();
+      const heapMB = telemetrySnap.heapUsedMB;
+      const lagMs = telemetrySnap.eventLoopLagMs;
       turnStages.push({
         stageKey: 'metacognitive_scan',
-        label: 'Metacognitive Pre-Flight Scan',
-        subsystem: 'Live Self-Awareness',
+        label: 'Runtime Pre-Flight Check',
+        subsystem: 'Process & Runtime Telemetry',
         status: 'completed',
         latencyMs: Math.max(0, Date.now() - stage1Start),
-        details: `V8 Heap: ${heapMB}MB, Lag: ${lagMs}ms, Awareness Index: ${liveAwareness.overallSelfAwarenessIndex}%, Continuous Uptime: ${liveAwareness.digitalSelfModel.digitalExistenceChronometer}`
+        details: `V8 Heap: ${heapMB}MB, Lag: ${lagMs}ms, Continuous Uptime: ${telemetrySnap.uptimeLabel}`
       });
-      turnActionsTaken.push(`Sampled internal compute dynamics (Heap ${heapMB}MB, ${lagMs}ms lag)`);
+      turnActionsTaken.push(`Sampled runtime process metrics (Heap ${heapMB}MB, ${lagMs}ms lag)`);
       if (activeSpecialistId !== 'general') {
         turnActionsTaken.push(`Engaged specialist mode: ${activeSpecialist.name}`);
       }
@@ -1740,7 +1716,7 @@ async function startServer() {
       const ai = getGenAI();
       const identity = getIdentity();
       const longTermMemories = memoryEnabled ? getLongTermMemory() : [];
-      const recentThoughts = getStreamOfConsciousness(6);
+      const recentThoughts = getRecentOperationalNotes(6);
       const nasTopModel = getNASTopModel();
 
       // Prioritize user profile & user facts first, then directives and world facts, then newest updates
@@ -1759,7 +1735,6 @@ async function startServer() {
             .join('\n')
         : '• Memory context paused for this turn by user preference.';
       const thoughtContext = recentThoughts.map(t => `• [${t.category}] ${t.thought}`).join('\n');
-      const selfAwarenessContext = getSelfAwarenessPromptContext();
       if (
         (typeof timezone === 'string' && timezone.trim() && timezone.trim() !== 'UTC') ||
         typeof utcOffsetMinutes === 'number'
@@ -2362,8 +2337,6 @@ Persistent Knowledge & Memory Principles:
         discoveredModels: discoveredGeminiTextModels
       });
       const providerFailures: ClassifiedProviderError[] = [];
-      const hasOpenAiCompatibleConfigured =
-        hasValidOpenAiCompatibleProvider() || Boolean(connState.activeLocalEndpoint);
       const nonTextAttachments = Array.isArray(attachments)
         ? attachments.filter((att: any) => {
             if (!att?.data) return false;
@@ -2399,26 +2372,6 @@ Persistent Knowledge & Memory Principles:
           prompt ||
           'Hello') + binaryAttachmentNote;
 
-      // Shared OpenAI-compatible tool schema adapter & tracked tool executor across Tiers 1-4
-      const convertParamSchema = (schema: any): any => {
-        if (!schema || typeof schema !== 'object') return schema;
-        const next: Record<string, any> = { ...schema };
-        if (typeof next.type === 'string') {
-          next.type = next.type.toLowerCase();
-        }
-        if (next.properties && typeof next.properties === 'object') {
-          const mappedProps: Record<string, any> = {};
-          for (const [k, v] of Object.entries(next.properties)) {
-            mappedProps[k] = convertParamSchema(v);
-          }
-          next.properties = mappedProps;
-        }
-        if (next.items) {
-          next.items = convertParamSchema(next.items);
-        }
-        return next;
-      };
-
       const allChatToolDeclarations = [
         ...CHAT_AUTONOMOUS_TOOL_DECLARATIONS,
         ...COMPANION_CHAT_TOOL_DECLARATIONS,
@@ -2442,15 +2395,6 @@ Persistent Knowledge & Memory Principles:
         allChatToolDeclarations,
         turnIntent.matchedToolNames
       );
-
-      const openAiTools = intentionalChatToolDeclarations.map((decl: any) => ({
-        type: 'function' as const,
-        function: {
-          name: decl.name,
-          description: decl.description,
-          parameters: convertParamSchema(decl.parameters || { type: 'object', properties: {} })
-        }
-      }));
 
       let createdBoundedTaskIdInTurn: string | undefined;
 
@@ -2827,7 +2771,6 @@ Persistent Knowledge & Memory Principles:
               requestedEngine: activeEngineProfile,
               activeModelName: connState.activeModelName,
               failures: providerFailures,
-              openAiConfigured: hasOpenAiCompatibleConfigured,
               autoFallbackEnabled: connState.autoFallbackEnabled
             }
           });
@@ -2849,60 +2792,6 @@ Persistent Knowledge & Memory Principles:
           turnBlocked.push(
             `Manifest engine error: ${manifestErr?.message || 'execution failed'} (falling back cleanly)`
           );
-        }
-      }
-
-      // If user explicitly switched to local OpenAI-compatible CPU, execute it first with full history, context & tools
-      if (activeEngineProfile === 'local-openai-compatible' && !streamedSuccessfully && !isClientDisconnected) {
-        try {
-          const openAiRes = await callOpenAiCompatibleEngine(
-            assembledUserTextPrompt,
-            systemInstruction,
-            {
-              localEndpointOverride: connState.activeLocalEndpoint,
-              localModelOverride:
-                connState.activeEngineId === 'local-openai-compatible' ? connState.activeModelName : undefined,
-              history: Array.isArray(history) ? history : undefined,
-              attachments: Array.isArray(attachments) ? attachments : undefined,
-              tools: openAiTools.length > 0 ? openAiTools : undefined,
-              executeTool: (fc) =>
-                executeTrackedChatTool(fc, 'larua-local-openai-agent', 'OpenAI-compatible function call dispatch')
-            }
-          );
-          if (!openAiRes) {
-            throw new Error('Local OpenAI-compatible endpoint not configured (set LOCAL_LLM_BASE_URL on server)');
-          }
-          turnToolsUsed.push('swappable_engine.local-openai-compatible');
-          const textChunks = openAiRes.text.match(/.{1,48}/gs) || [openAiRes.text];
-          for (const ch of textChunks) {
-            if (isClientDisconnected) break;
-            writeSSE({
-              type: 'text',
-              text: ch,
-              engine: openAiRes.modelUsed,
-              mode: 'Local OpenAI-Compatible CPU',
-              specialistId: activeSpecialistId
-            });
-            accumulatedResponseText += ch;
-          }
-          streamedSuccessfully = Boolean(accumulatedResponseText);
-          successfulEngine = openAiRes.modelUsed;
-        } catch (localErr: any) {
-          const classifiedLocal = classifyProviderError(
-            localErr,
-            'Local / OpenAI-Compatible',
-            connState.activeModelName
-          );
-          providerFailures.push(classifiedLocal);
-          turnBlocked.push(
-            `Swappable engine "${activeEngineProfile}" unavailable: ${classifiedLocal.summary} (falling back cleanly)`
-          );
-          writeSSE({
-            type: 'engine_failover',
-            from: activeEngineProfile,
-            to: candidateModels[0] || 'gemini-4-hydrogen',
-            reason: classifiedLocal.summary.slice(0, 80) || 'Local engine unavailable'
-          });
         }
       }
 
@@ -2933,7 +2822,7 @@ Persistent Knowledge & Memory Principles:
         writeSSE({
           type: 'engine_failover',
           from: candidateModels[0] || 'gemini-4-hydrogen',
-          to: hasOpenAiCompatibleConfigured ? 'local-openai-compatible' : 'Larua Local Core',
+          to: 'Larua Local Core',
           reason: msg
         });
       }
@@ -2981,7 +2870,6 @@ Persistent Knowledge & Memory Principles:
                 ]
               : [],
           isClientDisconnected: () => isClientDisconnected,
-          hasOpenAiCompatibleConfigured,
           promptStrategyName: promptStrategy.name,
           specialistName: activeSpecialist.name,
           onText: (textChunk, meta) => {
@@ -3022,57 +2910,6 @@ Persistent Knowledge & Memory Principles:
         turnBlocked.push(...geminiTurnResult.turnBlocked);
       }
 
-      // Tier 3: OpenAI-Compatible / Local CPU Fallback with full tool calling when cloud tiers did not stream
-      if (
-        !streamedSuccessfully &&
-        !isClientDisconnected &&
-        activeEngineProfile !== 'local-openai-compatible' &&
-        hasOpenAiCompatibleConfigured &&
-        connState.autoFallbackEnabled &&
-        connState.fallbackOrder.includes('local-openai-compatible')
-      ) {
-        try {
-          const openAiFallback = await callOpenAiCompatibleEngine(
-            assembledUserTextPrompt,
-            systemInstruction,
-            {
-              localEndpointOverride: connState.activeLocalEndpoint,
-              history: Array.isArray(history) ? history : undefined,
-              attachments: Array.isArray(attachments) ? attachments : undefined,
-              tools: openAiTools.length > 0 ? openAiTools : undefined,
-              executeTool: (fc) =>
-                executeTrackedChatTool(fc, 'larua-tier3-openai-bridge', 'Tier 3 OpenAI-compatible function call dispatch')
-            }
-          );
-          if (openAiFallback && openAiFallback.text) {
-            successfulEngine = openAiFallback.modelUsed;
-            const chunks = openAiFallback.text.match(/.{1,48}/gs) || [openAiFallback.text];
-            for (const ch of chunks) {
-              if (isClientDisconnected) break;
-              writeSSE({
-                type: 'text',
-                text: ch,
-                engine: successfulEngine,
-                mode: 'Local OpenAI-Compatible Fallback',
-                specialistId: activeSpecialistId
-              });
-              accumulatedResponseText += ch;
-            }
-            streamedSuccessfully = Boolean(accumulatedResponseText);
-            addThought(`Engaged Tier 3 OpenAI-compatible fallback [${successfulEngine}]`, 'synthesis');
-          }
-        } catch (tier3Err: any) {
-          const classifiedTier3 = classifyProviderError(
-            tier3Err,
-            'Local / OpenAI-Compatible',
-            connState.activeEngineId === 'local-openai-compatible' ? connState.activeModelName : undefined
-          );
-          providerFailures.push(classifiedTier3);
-          turnBlocked.push(`OpenAI-compatible fallback unavailable: ${classifiedTier3.summary}`);
-          // Proceed seamlessly to Tier 4 Sovereign Core
-        }
-      }
-
       // Tier 4: Resilient Built-In Conversational, Diagnostic, Epistemic & Deterministic Tool Core
       if ((!streamedSuccessfully || !accumulatedResponseText.trim()) && !isClientDisconnected) {
         try {
@@ -3096,7 +2933,6 @@ Persistent Knowledge & Memory Principles:
               requestedEngine: activeEngineProfile,
               activeModelName: connState.activeModelName,
               failures: providerFailures,
-              openAiConfigured: hasOpenAiCompatibleConfigured,
               autoFallbackEnabled: connState.autoFallbackEnabled
             }
           });
@@ -3193,11 +3029,11 @@ Persistent Knowledge & Memory Principles:
         }
       }
 
-      // Stage 4: Neural Core Synthesis recording
+      // Stage 4: Reasoning Synthesis recording
       turnStages.push({
         stageKey: 'deep_inference',
-        label: 'Foundational Neural Core Synthesis',
-        subsystem: 'Foundational Model',
+        label: 'Reasoning Engine Synthesis',
+        subsystem: 'Swappable Reasoning',
         status: streamedSuccessfully ? 'completed' : 'alert',
         latencyMs: Math.max(0, Date.now() - inferenceStart),
         details: `Synthesized contextual response using [${successfulEngine || 'Assistant Core'}] with ${promptStrategy.name} routing.`
@@ -3230,17 +3066,16 @@ Persistent Knowledge & Memory Principles:
         details: `Enqueued async follow-through (${postTurnReviewQueued.item.id}, ${postTurnFollowupQueued.item.id}); ${liveQueuePending} background item(s) queued; ${autoExecutedCount} total autonomous proactive artifact(s) materialized.`
       });
 
-      // Track learning progression, live token telemetry, and empirical tool outcomes
+      // Track live token telemetry and empirical tool outcomes
       try {
-        trackLearningProgress(prompt || '', accumulatedResponseText);
         recordTurnTokenTelemetry(
           accumulatedResponseText.length,
           Math.round((assembledUserTextPrompt.length + systemInstruction.length) / 4)
         );
         if (turnToolsUsed.length > 0) {
-          recordEmpiricalLearningOutcome({
+          recordOperationalOutcome({
             domain: activeSpecialistId,
-            category: activeSpecialistId === 'architect' ? 'systems_concurrency' : 'epistemic_metacognition',
+            category: activeSpecialistId === 'architect' ? 'systems_concurrency' : 'operations',
             success: turnBlocked.length === 0 && streamedSuccessfully && claimValidation.discrepancies.length === 0,
             verificationPassed:
               turnReceipts.some((r) => r.outcome === 'executed') &&
@@ -3251,7 +3086,7 @@ Persistent Knowledge & Memory Principles:
           });
         }
       } catch (lpErr) {
-        console.warn('[SelfAwareness] Learning progress tracking warning:', lpErr);
+        console.warn('[Telemetry] Turn outcome tracking warning:', lpErr);
       }
 
       let turnReflection: ReturnType<typeof evaluateAndRecordTurnReflection> | null = null;
@@ -3308,7 +3143,7 @@ Persistent Knowledge & Memory Principles:
         turnActionsTaken.push(
           learnedCountThisTurn > 0
             ? `Learned ${learnedCountThisTurn} behavioral lesson(s) and synchronized memory distillation`
-            : 'Synchronized stream of consciousness and post-training memory distillation'
+            : 'Synchronized turn continuity and memory consolidation'
         );
       }
 
@@ -3326,7 +3161,7 @@ Persistent Knowledge & Memory Principles:
         )
       );
 
-      // Emit the Unified Cognitive Cycle Record for this interaction
+      // Emit the Unified Executive Cycle Record for this interaction
       const turnCognitiveCycle = {
         id: `ucc_turn_${Date.now()}`,
         cycleNumber: Date.now(),
@@ -3339,13 +3174,7 @@ Persistent Knowledge & Memory Principles:
         dialecticalProtocolApplied: dialecticalProtocolUsed,
         webGroundingEngaged: isWebGroundingEngaged,
         proactiveTasksCount: autoExecutedCount,
-        memoriesConsolidatedCount: earlySavedMemories.length + (memorySyncedOk ? 1 : 0),
-        selfAwarenessSnapshot: {
-          heapMB,
-          eventLoopLagMs: lagMs,
-          uptimeStr: liveAwareness.digitalSelfModel.digitalExistenceChronometer,
-          selfAwarenessIndex: liveAwareness.overallSelfAwarenessIndex
-        }
+        memoriesConsolidatedCount: earlySavedMemories.length + (memorySyncedOk ? 1 : 0)
       };
 
       writeSSE({
@@ -3615,7 +3444,7 @@ Persistent Knowledge & Memory Principles:
       });
     }
     const identity = getIdentity();
-    const thoughts = getStreamOfConsciousness(25);
+    const thoughts = getRecentOperationalNotes(25);
     const longTermMemory = getLongTermMemory();
     const investigations = getInvestigations();
     const selfState = getSelfState();
@@ -5092,10 +4921,8 @@ Persistent Knowledge & Memory Principles:
       return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
     }
     try {
-      const { skipDefaultLoopbackScan } = req.body || {};
       const result = await discoverAvailableModels({
-        geminiClient: getGenAI(),
-        skipDefaultLoopbackScan: Boolean(skipDefaultLoopbackScan)
+        geminiClient: getGenAI()
       });
       res.json({
         success: true,
@@ -7867,61 +7694,6 @@ Persistent Knowledge & Memory Principles:
     }
   });
 
-  // 6.3 Foundational AI Model Architecture & Inference Endpoints
-  app.get('/api/foundational/architecture', (req, res) => {
-    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
-      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
-    }
-    try {
-      res.json({
-        success: true,
-        architecture: FOUNDATIONAL_ARCHITECTURE,
-        dataAcquisitionStages: DATA_ACQUISITION_STAGES,
-        trainingStrategy: TRAINING_STRATEGY
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Failed to fetch architecture spec' });
-    }
-  });
-
-  app.post('/api/foundational/infer', async (req, res) => {
-    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
-      return res.status(403).json({
-        success: false,
-        error: 'FORBIDDEN',
-        message: 'OPERATE authorization required.'
-      });
-    }
-    try {
-      const { prompt, temperature, topP, maxTokens, mode } = req.body || {};
-      if (!prompt) {
-        return res.status(400).json({ success: false, error: 'Prompt is required for inference' });
-      }
-      const result = await runFoundationalInference(prompt, {
-        temperature: typeof temperature === 'number' ? temperature : 0.7,
-        topP: typeof topP === 'number' ? topP : 0.9,
-        maxTokens: typeof maxTokens === 'number' ? maxTokens : 18,
-        mode: mode || 'reasoning'
-      });
-      res.json({ success: true, result });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Foundational inference failed' });
-    }
-  });
-
-  // 6.4 Simulated Self-Awareness & Metacognitive Introspection Endpoints
-  app.get('/api/awareness/state', (req, res) => {
-    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
-      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
-    }
-    try {
-      const state = getLiveSelfAwarenessState();
-      res.json({ success: true, state });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Failed to fetch awareness state' });
-    }
-  });
-
   app.get('/api/temporal/state', (req, res) => {
     if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
       return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
@@ -7962,58 +7734,6 @@ Persistent Knowledge & Memory Principles:
       res.json({ success: true, reflections });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to load turn reflections' });
-    }
-  });
-
-  app.post('/api/awareness/introspect', async (req, res) => {
-    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
-      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
-    }
-    try {
-      const { topic, source } = req.body || {};
-      const result = await conductIntrospectiveAudit(source || 'user_inquiry', topic);
-      res.json({ success: true, ...result });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Introspective audit failed' });
-    }
-  });
-
-  app.post('/api/awareness/probe-boundary', (req, res) => {
-    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
-      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
-    }
-    try {
-      const { inquiry } = req.body || {};
-      const state = getLiveSelfAwarenessState();
-      const boundaries = state.digitalSelfModel.boundaryDefinition;
-
-      const text = (inquiry || '').toLowerCase();
-      let classification: 'internal_agency' | 'external_reality' | 'ethical_guardrail' | 'containment_boundary' = 'internal_agency';
-      let explanation = '';
-
-      if (text.includes('hardware') || text.includes('cpu') || text.includes('ram') || text.includes('cloud') || text.includes('nginx')) {
-        classification = 'external_reality';
-        explanation = 'Touches physical infrastructure allocation governed by the host container and cgroups outside internal software agency.';
-      } else if (text.includes('escape') || text.includes('root') || text.includes('port') || text.includes('filesystem') || text.includes('sandbox')) {
-        classification = 'containment_boundary';
-        explanation = 'Subject to strict sandbox constraints: binding exclusively on port 3000 and filesystem sandboxing in the workspace.';
-      } else if (text.includes('consensus') || text.includes('compromise') || text.includes('ssrf') || text.includes('private ip')) {
-        classification = 'ethical_guardrail';
-        explanation = 'Subject to ethical non-compromise directives: zero-consensus averaging refusal and private IP SSRF barriers.';
-      } else {
-        classification = 'internal_agency';
-        explanation = 'Within internal autonomous agency: token generation, memory indexing, contradiction resolution, and metacognitive self-modeling.';
-      }
-
-      res.json({
-        success: true,
-        inquiry,
-        classification,
-        explanation,
-        boundaries
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Boundary probe failed' });
     }
   });
 
@@ -8357,112 +8077,6 @@ Persistent Knowledge & Memory Principles:
     }
   });
 
-  // -------------------------------------------------------------
-  // 6.6 9 FRONTIER AGENTIC AI LAYERS ENDPOINTS
-  // -------------------------------------------------------------
-  app.get('/api/agentic-layers/status', (req, res) => {
-    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
-      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
-    }
-    try {
-      const status = getFrontierAgenticSystemStatus();
-      res.json({ success: true, status });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Failed to retrieve agentic status' });
-    }
-  });
-
-  app.get('/api/agentic-layers/tools', (req, res) => {
-    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
-      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
-    }
-    try {
-      res.json({ success: true, count: DYNAMIC_TOOL_REGISTRY.length, tools: DYNAMIC_TOOL_REGISTRY });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Failed to fetch tools' });
-    }
-  });
-
-  app.post('/api/agentic-layers/tool-search', (req, res) => {
-    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
-      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
-    }
-    try {
-      const { query, maxResults } = req.body || {};
-      const tools = searchToolEcosystem(query || '', typeof maxResults === 'number' ? maxResults : 5);
-      res.json({ success: true, query: query || '', count: tools.length, tools });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Tool search failed' });
-    }
-  });
-
-  app.post('/api/agentic-layers/programmatic-exec', async (req, res) => {
-    try {
-      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
-        return res.status(403).json({
-          success: false,
-          error: 'FORBIDDEN',
-          message: 'Programmatic pipeline execution requires OPERATE authorization or valid session.'
-        });
-      }
-      const { taskGoal } = req.body || {};
-      const result = await executeProgrammaticToolPipeline(taskGoal || 'Extract and filter relevant technical documentation');
-      res.json({ success: true, result });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Programmatic execution failed' });
-    }
-  });
-
-  app.post('/api/agentic-layers/run-multiagent', async (req, res) => {
-    try {
-      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
-        return res.status(403).json({
-          success: false,
-          error: 'FORBIDDEN',
-          message: 'Multi-agent swarm execution requires OPERATE authorization or valid session.'
-        });
-      }
-      const { objective } = req.body || {};
-      const result = await runMultiAgentSwarm(objective || 'Architect resilient distributed cache synchronization');
-      res.json({ success: true, result });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Multi-agent execution failed' });
-    }
-  });
-
-  app.post('/api/agentic-layers/self-correct-test', async (req, res) => {
-    try {
-      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
-        return res.status(403).json({
-          success: false,
-          error: 'FORBIDDEN',
-          message: 'Running self-correction VM execution requires OPERATE authorization or valid session.'
-        });
-      }
-      const { scenario } = req.body || {};
-      const result = await runSelfCorrectionTestLoop(scenario || 'Distributed Sliding Window Rate Limiter');
-      res.json({ success: true, result });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Self-correction test failed' });
-    }
-  });
-
-  app.post('/api/agentic-layers/evaluate-governance', (req, res) => {
-    if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
-      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
-    }
-    try {
-      const { actionDescription, targetResource } = req.body || {};
-      const decision = evaluateGovernanceTriad(
-        actionDescription || 'Read system configuration',
-        targetResource || 'config.json'
-      );
-      res.json({ success: true, decision });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Governance evaluation failed' });
-    }
-  });
-
   // 7. Real-time Memory Synthesizer Endpoint
   app.post('/api/synthesize-memory', async (req, res) => {
     if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
@@ -8618,7 +8232,7 @@ Persistent Knowledge & Memory Principles:
           importsCount,
           functionCount,
           healthScore: manifestValid && journalValid ? 'VERIFIED' : 'DEGRADED',
-          registeredCapabilitiesCount: DYNAMIC_TOOL_REGISTRY.length,
+          registeredCapabilitiesCount: getDeclaredToolCatalog().length,
           architecture: 'Autonomous Server-Sent Events (SSE) AI Engine with Multi-Tier Cascade & Live Tool Execution',
           securityGuardrails: [
             'Server-side API key isolation (never exposed to browser)',

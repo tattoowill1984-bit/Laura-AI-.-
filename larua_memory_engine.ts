@@ -122,13 +122,12 @@ export function sanitizeMemoryContent(text: string): string {
   cleaned = cleaned.replace(/(larua_(?:admin|oper|insp|sess)_[a-f0-9]{16,})/gi, '[REDACTED_SECRET]');
   cleaned = cleaned.replace(/(bearer\s+)[a-zA-Z0-9_\-\.]{8,}/gi, '$1[REDACTED_SECRET]');
   cleaned = cleaned.replace(
-    /((?:LOCAL_LLM_API_KEY|LARUA_BRIDGE_API_KEY|CUSTOM_GEMINI_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|password|secret)\s*[:=]\s*['"]?)[^\s'",]{4,}/gi,
+    /((?:LARUA_BRIDGE_API_KEY|CUSTOM_GEMINI_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|password|secret)\s*[:=]\s*['"]?)[^\s'",]{4,}/gi,
     '$1[REDACTED_SECRET]'
   );
 
-  // Redact exact literal matches of configured server secrets so custom local key formats cannot persist to memory
+  // Redact exact literal matches of configured server secrets so custom key formats cannot persist to memory
   const runtimeSecrets = [
-    process.env.LOCAL_LLM_API_KEY,
     process.env.LARUA_BRIDGE_API_KEY,
     process.env.OPENAI_API_KEY,
     process.env.CUSTOM_GEMINI_API_KEY,
@@ -141,6 +140,51 @@ export function sanitizeMemoryContent(text: string): string {
     }
   }
   return cleaned;
+}
+
+/**
+ * Detects pasted developer session recaps, compiler diagnostics, test logs, stack traces,
+ * and assistant status dumps so they never pollute persistent user memory or learning rules.
+ */
+export function isDeveloperOrAssistantNoise(text: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+
+  // Compiler diagnostics, test runner logs, stack traces, diffs
+  if (
+    /\bTS\d{4}\b/.test(trimmed) ||
+    /\btsc\s+--noEmit\b|\btsx\s+--test\b|\bnode\s+--test\b|\bnpm\s+run\s+(?:lint|test|build)\b/i.test(trimmed) ||
+    /\bassert\.(?:equal|deepEqual|ok|match|rejects|throws)\b/.test(trimmed) ||
+    /\b(?:All tests and build checks|Ran for \d+m\s+\d+s|Exited with code)\b/i.test(trimmed) ||
+    /^\s*at\s+[\w.$]+\s*\([^)]+:\d+:\d+\)/m.test(trimmed) ||
+    /```[\s\S]*```/.test(trimmed)
+  ) {
+    return true;
+  }
+
+  // Developer patch notes / multi-file architecture recaps / internal baseline strings
+  if (
+    /\/[a-z0-9_.-]+\.tsx?\b[\s\S]{0,160}\b(?:Forwarded|Modified|Updated|Refactored|Removed|Added|Deleted)\b/i.test(trimmed) ||
+    /\bChecked internal baseline for\b/i.test(trimmed) ||
+    /\bUpgraded due-commitment follow-through handling\b/i.test(trimmed) ||
+    /\bReconciles Logistics follow-through\b/i.test(trimmed) ||
+    /\bForwarded customBaseDir\b/i.test(trimmed) ||
+    /\bcontinuous multimodal ingestion \(the senses\b/i.test(trimmed)
+  ) {
+    return true;
+  }
+
+  // Multi-line pasted source code / JSON dumps
+  const lines = trimmed.split(/\r?\n/);
+  if (lines.length >= 6) {
+    const codeLineCount = lines.filter((l) =>
+      /^\s*(?:import\s+|export\s+|const\s+|let\s+|function\s+|async\s+|interface\s+|type\s+|assert\.|[{}\[\]])/.test(l)
+    ).length;
+    if (codeLineCount >= 2) return true;
+  }
+
+  return false;
 }
 
 // ==========================================
@@ -1570,6 +1614,7 @@ export function getMemoryPromptContext(
 export function autoConsolidateTurnMemories(userText: string, modelReply: string): void {
   if (!userText || userText.length < 5) return;
   const trimmedUser = userText.trim();
+  if (isDeveloperOrAssistantNoise(trimmedUser)) return;
   const isQuestion =
     trimmedUser.endsWith('?') ||
     /^(what|who|where|when|why|how|do you|did you|can you|could you|would you|will you|are you|is )\b/i.test(
@@ -1585,7 +1630,7 @@ export function autoConsolidateTurnMemories(userText: string, modelReply: string
     : null;
   if (rememberMatch) {
     const rawStatement = rememberMatch[0].trim();
-    if (rawStatement.length >= 6 && !/^about me\??$/i.test(rawStatement)) {
+    if (rawStatement.length >= 6 && !/^about me\??$/i.test(rawStatement) && !isDeveloperOrAssistantNoise(rawStatement)) {
       const keyCandidate = 'user_pref_' + Math.random().toString(36).substr(2, 6);
       recordUnifiedMemory({
         type: 'USER_STATEMENT',
@@ -1607,7 +1652,7 @@ export function autoConsolidateTurnMemories(userText: string, modelReply: string
   const taskMatch = modelReply.match(/(?:(?:TODO|Next\s+steps?|Pending)\s*:\s*)([^\n]+)/i);
   if (taskMatch && taskMatch[1]) {
     const taskContent = taskMatch[1].trim();
-    if (taskContent.length > 8 && taskContent.length < 200) {
+    if (taskContent.length > 8 && taskContent.length < 200 && !isDeveloperOrAssistantNoise(taskContent)) {
       recordUnifiedMemory({
         type: 'UNFINISHED_TASK',
         key: 'task_' + Math.random().toString(36).substr(2, 6),

@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import http from 'node:http';
 
 process.env.NODE_ENV = 'test';
 
@@ -299,7 +298,7 @@ describe('LARUA Hands-Off Autonomy, Routing, Multimodal & Comms Realignment', ()
     assert.match(offlineImageReply, /cannot inspect image pixels directly/i);
   });
 
-  it('forwards image attachments to both Gemini inlineData and local OpenAI-compatible image_url endpoints', async () => {
+  it('forwards image attachments to Gemini inlineData endpoints with proper mimeType and base64 payload', async () => {
     let capturedGeminiContents: any = null;
     const mockGeminiClient: any = {
       models: {
@@ -330,50 +329,6 @@ describe('LARUA Hands-Off Autonomy, Routing, Multimodal & Comms Realignment', ()
     const inlinePart = userMsgParts.find((p: any) => p.inlineData);
     assert.equal(inlinePart?.inlineData?.mimeType, 'image/png');
     assert.equal(inlinePart?.inlineData?.data, TINY_PNG_BASE64);
-
-    // Also verify real HTTP OpenAI-compatible image_url forwarding
-    let receivedOpenAiBody: any = null;
-    const server = http.createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on('data', (c) => chunks.push(c));
-      req.on('end', () => {
-        receivedOpenAiBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            choices: [{ message: { role: 'assistant', content: 'Local vision model saw image_url.' } }]
-          })
-        );
-      });
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-
-    try {
-      const addr = server.address() as any;
-      const localTurn = await executeSwappableReasoningTurn({
-        prompt: 'Inspect local image',
-        engineId: 'local-openai-compatible',
-        localEndpointOverride: `http://127.0.0.1:${addr.port}/v1`,
-        localModelOverride: 'llava-v1.6',
-        customBaseDir: tmpBaseDir,
-        allowFallback: false,
-        attachments: [
-          {
-            name: 'shot.png',
-            mimeType: 'image/png',
-            data: TINY_PNG_BASE64
-          }
-        ]
-      });
-      assert.equal(localTurn.engineId, 'local-openai-compatible');
-      assert.match(localTurn.responseText, /image_url/);
-      const lastMsg = receivedOpenAiBody.messages[receivedOpenAiBody.messages.length - 1];
-      assert.ok(Array.isArray(lastMsg.content));
-      assert.equal(lastMsg.content[1].type, 'image_url');
-      assert.equal(lastMsg.content[1].image_url.url, `data:image/png;base64,${TINY_PNG_BASE64}`);
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
   });
 
   it('downloads Telegram inbound photos and image documents via polling & webhooks while rejecting path traversal', async () => {

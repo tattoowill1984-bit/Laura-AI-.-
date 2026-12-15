@@ -24,8 +24,6 @@ export interface RunContinuitySuiteInput {
   customBaseDir?: string;
   manifestPaths?: { jsonPath?: string; mdPath?: string };
   geminiClient?: GoogleGenAI | null;
-  localEndpointOverride?: string;
-  localModelOverride?: string;
 }
 
 interface ProbeSpec {
@@ -192,9 +190,7 @@ export async function runContinuityVerificationSuite(
       engineId: engineA,
       customBaseDir: input.customBaseDir,
       manifestPaths: input.manifestPaths,
-      geminiClient: input.geminiClient,
-      localEndpointOverride: input.localEndpointOverride,
-      localModelOverride: input.localModelOverride
+      geminiClient: input.geminiClient
     });
 
     const outB = await executeSwappableReasoningTurn({
@@ -202,9 +198,7 @@ export async function runContinuityVerificationSuite(
       engineId: engineB,
       customBaseDir: input.customBaseDir,
       manifestPaths: input.manifestPaths,
-      geminiClient: input.geminiClient,
-      localEndpointOverride: input.localEndpointOverride,
-      localModelOverride: input.localModelOverride
+      geminiClient: input.geminiClient
     });
 
     const evalA = evaluateProbeResponse(outA.responseText, spec.expectedSignals);

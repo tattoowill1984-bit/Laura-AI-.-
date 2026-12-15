@@ -40,19 +40,11 @@ import {
   sanitizeProviderErrorMessage
 } from './gemini_quota_guard.js';
 import { dispatchCompanionChatTool, COMPANION_CHAT_TOOL_DECLARATIONS } from './larua_control_bridge.js';
-import { gatedFetch } from './nightwatch/integration.js';
 
 const DEFAULT_FALLBACK_ORDER: ReasoningEngineId[] = [
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
-  'local-openai-compatible',
   'deterministic-manifest-engine'
-];
-
-const DEFAULT_LOCAL_PROBE_URLS = [
-  'http://127.0.0.1:11434/v1', // Ollama OpenAI-compatible
-  'http://127.0.0.1:1234/v1',  // LM Studio
-  'http://127.0.0.1:8000/v1'   // vLLM / LocalAI
 ];
 
 const MAX_DISCONNECTION_EVENTS = 40;
@@ -83,8 +75,6 @@ function defaultState(customBaseDir?: string): LlmConnectionState {
       ? 'gemini-4-hydrogen'
       : activeEngineId === 'gemini-3.5-flash-lite'
       ? 'gemini-3.5-flash-lite'
-      : activeEngineId === 'local-openai-compatible'
-      ? resolveSafeModelName(process.env.LOCAL_LLM_MODEL, 'llama3.2')
       : 'deterministic-manifest-v1';
 
   return {
@@ -106,10 +96,10 @@ function defaultState(customBaseDir?: string): LlmConnectionState {
 function scrubStateSecrets(state: LlmConnectionState): LlmConnectionState {
   const cleanHealth: Record<string, ConnectionHealthRecord> = {};
   for (const [k, rec] of Object.entries(state.health || {})) {
-    if (!rec) continue;
+    if (!rec || k === 'local-openai-compatible') continue;
     cleanHealth[k] = {
       ...rec,
-      modelName: resolveSafeModelName(rec.modelName, k === 'local-openai-compatible' ? 'llama3.2' : k),
+      modelName: resolveSafeModelName(rec.modelName, k),
       statusReason: sanitizeCredentialText(rec.statusReason || '')
     };
   }
@@ -194,22 +184,6 @@ export function isAutoFallbackEnabled(customBaseDir?: string): boolean {
   return loadLlmConnectionState(customBaseDir).autoFallbackEnabled;
 }
 
-function getSafeEnvLocalBaseUrl(): string | undefined {
-  const raw = (process.env.LOCAL_LLM_BASE_URL || '').trim();
-  const parsed = parseValidHttpUrl(raw);
-  if (!parsed) return undefined;
-  if (parsed.username || parsed.password) {
-    parsed.username = '[REDACTED]';
-    parsed.password = '';
-  }
-  return parsed.toString().replace(/\/+$/, '');
-}
-
-function isLoopbackUrl(parsed: URL): boolean {
-  const host = parsed.hostname.toLowerCase();
-  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
-}
-
 function createGeminiClient(customClient?: GoogleGenAI | null): GoogleGenAI | null {
   if (customClient) return customClient;
   const key = resolveGeminiApiKey();
@@ -234,37 +208,6 @@ function classifyGeminiCostTier(modelName: string): ModelCostTier {
   return 'free_tier_cloud';
 }
 
-async function fetchJsonSafe(
-  url: string,
-  headers: Record<string, string>,
-  timeoutMs = 1200
-): Promise<{ ok: boolean; status: number; data?: any; error?: string }> {
-  try {
-    const res = await gatedFetch(
-      url,
-      {
-        method: 'GET',
-        headers
-      },
-      {
-        purpose: 'local_llm',
-        timeoutMs
-      }
-    );
-    if (!res.ok) {
-      return { ok: false, status: res.status, error: `HTTP ${res.status}` };
-    }
-    const data = await res.json();
-    return { ok: true, status: res.status, data };
-  } catch (err: any) {
-    return {
-      ok: false,
-      status: 0,
-      error: sanitizeCredentialText(err?.message || 'Connection refused or timed out')
-    };
-  }
-}
-
 /**
  * 1. DISCOVER: Actively searches available LLM providers and models without changing
  * the currently connected engine or any machine runtime state.
@@ -272,8 +215,6 @@ async function fetchJsonSafe(
 export async function discoverAvailableModels(options: {
   customBaseDir?: string;
   geminiClient?: GoogleGenAI | null;
-  probeLocalEndpoints?: string[];
-  skipDefaultLoopbackScan?: boolean;
 } = {}): Promise<{
   discoveredAt: string;
   candidates: DiscoveredModelCandidate[];
@@ -361,57 +302,6 @@ export async function discoverAvailableModels(options: {
     });
   }
 
-  // B. Local / OpenAI-Compatible endpoint scan (server LOCAL_LLM_BASE_URL + safe loopback probes)
-  const probeUrls: string[] = [];
-  const envLocal = getSafeEnvLocalBaseUrl();
-  if (envLocal) probeUrls.push(envLocal);
-  if (Array.isArray(options.probeLocalEndpoints)) {
-    for (const u of options.probeLocalEndpoints) {
-      const parsed = parseValidHttpUrl(u);
-      if (parsed && isLoopbackUrl(parsed)) {
-        probeUrls.push(parsed.toString().replace(/\/+$/, ''));
-      }
-    }
-  } else if (!options.skipDefaultLoopbackScan) {
-    probeUrls.push(...DEFAULT_LOCAL_PROBE_URLS);
-  }
-
-  const localKey = (process.env.LOCAL_LLM_API_KEY || '').trim();
-  const localHeaders: Record<string, string> = {};
-  if (localKey) localHeaders.Authorization = `Bearer ${localKey}`;
-
-  for (const baseUrl of Array.from(new Set(probeUrls))) {
-    const modelsRes = await fetchJsonSafe(`${baseUrl}/models`, localHeaders, 1000);
-    if (modelsRes.ok && Array.isArray(modelsRes.data?.data)) {
-      for (const item of modelsRes.data.data.slice(0, 8)) {
-        const modelName = String(item?.id || '').trim();
-        if (!modelName || isCredentialLikeModelValue(modelName)) continue;
-        pushCandidate({
-          candidateId: `local:${baseUrl}::${modelName}`,
-          engineId: 'local-openai-compatible',
-          providerName: 'Local OpenAI-Compatible',
-          modelName,
-          endpointDisplay: baseUrl,
-          discoverySource: 'live_endpoint_scan',
-          discoveredAt: now,
-          costTier: 'zero_cost_local',
-          credentialsPresent: true,
-          credentialRequirement: localKey
-            ? 'Local endpoint reachable + server LOCAL_LLM_API_KEY configured'
-            : 'Local endpoint reachable (no API key required)',
-          capabilities: {
-            text: true,
-            streaming: true,
-            tools: true,
-            multimodal: /llava|vision|qwen2\.5-vl|gemma3/i.test(modelName)
-          }
-        });
-      }
-    } else if (baseUrl === envLocal) {
-      notes.push(`Configured LOCAL_LLM_BASE_URL (${baseUrl}) unreachable: ${modelsRes.error}`);
-    }
-  }
-
   // D. Built-in Zero-Cost Deterministic Manifest Engine
   pushCandidate({
     candidateId: 'deterministic-manifest-engine:deterministic-manifest-v1',
@@ -467,26 +357,6 @@ function resolveCandidateFromState(
     };
   }
 
-  if (candidateIdOrEngineId === 'local-openai-compatible') {
-    const endpoint = getSafeEnvLocalBaseUrl();
-    const modelName = resolveSafeModelName(process.env.LOCAL_LLM_MODEL, 'llama3.2');
-    return {
-      candidateId: endpoint ? `local:${endpoint}::${modelName}` : `local:${modelName}`,
-      engineId: 'local-openai-compatible',
-      providerName: 'Local OpenAI-Compatible',
-      modelName,
-      endpointDisplay: endpoint || undefined,
-      discoverySource: 'server_env_catalog',
-      discoveredAt: new Date().toISOString(),
-      costTier: 'zero_cost_local',
-      credentialsPresent: Boolean(endpoint),
-      credentialRequirement: endpoint
-        ? `Server LOCAL_LLM_BASE_URL configured (${endpoint})`
-        : 'Requires running local OpenAI-compatible endpoint (LOCAL_LLM_BASE_URL)',
-      capabilities: { text: true, streaming: true, tools: true, multimodal: false }
-    };
-  }
-
   return {
     candidateId: 'deterministic-manifest-engine:deterministic-manifest-v1',
     engineId: 'deterministic-manifest-engine',
@@ -536,13 +406,6 @@ export function evaluateModelCandidate(
     if (candidate.costTier === 'paid_cloud') {
       warnings.push('Paid API key tier required for this Gemini model.');
     }
-  } else if (candidate.engineId === 'local-openai-compatible') {
-    const hasLocalUrl = Boolean(candidate.endpointDisplay);
-    credentialsSatisfied = hasLocalUrl;
-    if (!credentialsSatisfied) {
-      available = false;
-      requirements.push('Start a local OpenAI-compatible daemon (e.g. Ollama/LM Studio) or configure LOCAL_LLM_BASE_URL on server.');
-    }
   } else {
     credentialsSatisfied = true;
     available = true;
@@ -577,7 +440,6 @@ export async function verifyModelCandidate(
   options: {
     customBaseDir?: string;
     geminiClient?: GoogleGenAI | null;
-    localEndpointOverride?: string;
   } = {}
 ): Promise<ModelVerificationReport> {
   const state = loadLlmConnectionState(options.customBaseDir);
@@ -668,86 +530,6 @@ export async function verifyModelCandidate(
         toolsOk = false;
         toolProbeSummary = `Tool declaration probe failed: ${sanitizeProviderErrorMessage(toolErr)}`;
       }
-    } else {
-      // OpenAI-Compatible / Local endpoint verification
-      const rawOverride = (options.localEndpointOverride || '').trim();
-      let endpoint = candidate.endpointDisplay || getSafeEnvLocalBaseUrl() || '';
-      if (rawOverride) {
-        const parsedOverride = parseValidHttpUrl(rawOverride);
-        if (!parsedOverride || !isLoopbackUrl(parsedOverride)) {
-          throw new Error('localEndpointOverride must be a valid local loopback http(s):// URL.');
-        }
-        endpoint = parsedOverride.toString().replace(/\/+$/, '');
-      }
-      const localKey = (process.env.LOCAL_LLM_API_KEY || '').trim();
-      if (!endpoint) {
-        throw new Error('No local OpenAI-compatible endpoint (LOCAL_LLM_BASE_URL) configured.');
-      }
-
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (localKey) headers.Authorization = `Bearer ${localKey}`;
-
-      // 1 & 2: Connection + Reasoning probe
-      const chatRes = await gatedFetch(
-        `${endpoint}/chat/completions`,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            model: candidate.modelName,
-            messages: [{ role: 'user', content: 'Reply with OK_VERIFIED.' }],
-            max_tokens: 24,
-            temperature: 0
-          })
-        },
-        { purpose: 'local_llm', timeoutMs: 10000 }
-      );
-      if (!chatRes.ok) {
-        throw new Error(`Endpoint returned HTTP ${chatRes.status} on reasoning probe`);
-      }
-      const chatJson: any = await chatRes.json();
-      const content = String(chatJson?.choices?.[0]?.message?.content || '').trim();
-      connectionOk = true;
-      reasoningOk = content.length > 0;
-      reasoningSample = content.slice(0, 80);
-
-      // 3: OpenAI tool-schema compatibility probe
-      try {
-        const toolRes = await gatedFetch(
-          `${endpoint}/chat/completions`,
-          {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              model: candidate.modelName,
-              messages: [{ role: 'user', content: 'Ping check.' }],
-              tools: [
-                {
-                  type: 'function',
-                  function: {
-                    name: 'larua_ping_tool',
-                    description: 'Runtime tool compatibility check',
-                    parameters: {
-                      type: 'object',
-                      properties: { echo: { type: 'string' } }
-                    }
-                  }
-                }
-              ],
-              max_tokens: 24,
-              temperature: 0
-            })
-          },
-          { purpose: 'local_llm', timeoutMs: 10000 }
-        );
-        toolsOk = toolRes.ok;
-        toolProbeSummary = toolRes.ok
-          ? 'OpenAI-compatible endpoint accepted tools array schema.'
-          : `Endpoint rejected tools parameter (HTTP ${toolRes.status}).`;
-      } catch (toolErr: any) {
-        toolsOk = false;
-        toolProbeSummary = `Tools probe error: ${sanitizeCredentialText(toolErr?.message || 'failed')}`;
-      }
     }
   } catch (err: any) {
     if (isQuotaError(err) && !options.geminiClient) {
@@ -818,7 +600,6 @@ export interface ConnectModelRequest {
   forceReverify?: boolean;
   customBaseDir?: string;
   geminiClient?: GoogleGenAI | null;
-  localEndpointOverride?: string;
 }
 
 export interface ConnectModelResult {
@@ -909,8 +690,7 @@ export async function connectSelectedModel(input: ConnectModelRequest): Promise<
     ? existingVerify
     : await verifyModelCandidate(candidate.candidateId, {
         customBaseDir: input.customBaseDir,
-        geminiClient: input.geminiClient,
-        localEndpointOverride: input.localEndpointOverride
+        geminiClient: input.geminiClient
       });
 
   if (!verification.verified) {
@@ -943,8 +723,6 @@ export async function connectSelectedModel(input: ConnectModelRequest): Promise<
   latestState.activeCandidateId = candidate.candidateId;
   latestState.activeEngineId = candidate.engineId;
   latestState.activeModelName = candidate.modelName;
-  latestState.activeLocalEndpoint =
-    candidate.engineId === 'local-openai-compatible' ? candidate.endpointDisplay : undefined;
   saveLlmConnectionState(latestState, input.customBaseDir);
 
   // Verify machine-state invariants AFTER switching the model
@@ -1097,56 +875,6 @@ export async function runConnectionHealthCheck(options: {
           updateEngineHealth(engineId, probeModel, 'disconnected', safeErr, Date.now() - t0);
         }
       }
-    } else if (engineId === 'local-openai-compatible') {
-      const endpoint = state.activeLocalEndpoint || getSafeEnvLocalBaseUrl();
-      const localKey = (process.env.LOCAL_LLM_API_KEY || '').trim();
-      const modelName =
-        state.activeEngineId === 'local-openai-compatible'
-          ? resolveSafeModelName(state.activeModelName, 'llama3.2')
-          : resolveSafeModelName(process.env.LOCAL_LLM_MODEL, 'llama3.2');
-
-      if (!endpoint) {
-        updateEngineHealth(
-          engineId,
-          modelName,
-          'unconfigured',
-          'No LOCAL_LLM_BASE_URL configured'
-        );
-        continue;
-      }
-
-      const targetBase = endpoint;
-      const headers: Record<string, string> = {};
-      if (localKey) {
-        headers.Authorization = `Bearer ${localKey}`;
-      }
-
-      const probe = await fetchJsonSafe(`${targetBase}/models`, headers, 1500);
-      if (probe.ok) {
-        updateEngineHealth(
-          engineId,
-          modelName,
-          'connected',
-          `Endpoint reachable (${targetBase})`,
-          Date.now() - t0
-        );
-      } else if (probe.status === 401) {
-        updateEngineHealth(
-          engineId,
-          modelName,
-          'unconfigured',
-          `Local endpoint authentication failed (HTTP 401)`,
-          Date.now() - t0
-        );
-      } else {
-        updateEngineHealth(
-          engineId,
-          modelName,
-          'disconnected',
-          `Endpoint unreachable (${targetBase}): ${probe.error || 'failed'}`,
-          Date.now() - t0
-        );
-      }
     }
   }
 
@@ -1210,8 +938,7 @@ export async function autoBootstrapConnectedLlm(options: {
 }> {
   await discoverAvailableModels({
     customBaseDir: options.customBaseDir,
-    geminiClient: options.geminiClient,
-    skipDefaultLoopbackScan: false
+    geminiClient: options.geminiClient
   });
   const hc = await runConnectionHealthCheck({
     customBaseDir: options.customBaseDir,
@@ -1225,8 +952,7 @@ export async function autoBootstrapConnectedLlm(options: {
   if (currentEngine === 'deterministic-manifest-engine' || currentHealth?.status !== 'connected') {
     const preferredOrder: ReasoningEngineId[] = [
       'gemini-4-hydrogen',
-      'gemini-3.5-flash-lite',
-      'local-openai-compatible'
+      'gemini-3.5-flash-lite'
     ];
     for (const candidateEngine of preferredOrder) {
       const h = hc.health[candidateEngine];

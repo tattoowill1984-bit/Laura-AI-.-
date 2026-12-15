@@ -6,6 +6,7 @@ import { recordActionReceipt } from './action_receipts.js';
 import { emitRuntimeEvent } from './assistant_runtime_bus.js';
 import { isGeminiQuotaExhausted } from './gemini_quota_guard.js';
 import { withCenturyMemory, nowUtcTs } from './century_memory.js';
+import { isDeveloperOrAssistantNoise } from './larua_memory_engine.js';
 
 export type UnderstandingObservationKind =
   | 'stated_preference'
@@ -278,6 +279,7 @@ interface ExtractedSignal {
 function extractSignalsDeterministically(content: string, role: string): ExtractedSignal[] {
   const clean = String(content || '').replace(/\s+/g, ' ').trim();
   if (clean.length < 10 || role !== 'user') return [];
+  if (isDeveloperOrAssistantNoise(content) || isDeveloperOrAssistantNoise(clean)) return [];
 
   const signals: ExtractedSignal[] = [];
   const clauses = clean
@@ -510,7 +512,13 @@ export async function runConversationReviewCycle(
       const isOlderSession =
         typeof session.updatedAt === 'number' &&
         (options.nowMs ?? Date.now()) - session.updatedAt > 60_000;
-      if (isLastMsg && isOlderSession && msg.role === 'user' && msg.content.trim().endsWith('?')) {
+      if (
+        isLastMsg &&
+        isOlderSession &&
+        msg.role === 'user' &&
+        msg.content.trim().endsWith('?') &&
+        !isDeveloperOrAssistantNoise(msg.content)
+      ) {
         const obs: UnderstandingObservation = {
           id: `obs_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
           timestamp: msgIso,
@@ -708,6 +716,14 @@ export async function runConversationReviewCycle(
         obs.kind === 'decision' ||
         obs.kind === 'correction')
     ) {
+      const normalizedVal = obs.valueSummary.trim().toLowerCase();
+      const duplicateActive = store.confirmedContext.find(
+        (c) => c.status === 'active' && c.value.trim().toLowerCase() === normalizedVal
+      );
+      if (duplicateActive) {
+        continue;
+      }
+
       const existingConfirmed = store.confirmedContext.find(
         (c) =>
           c.status === 'active' &&

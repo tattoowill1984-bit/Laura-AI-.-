@@ -7,9 +7,9 @@ process.env.NODE_ENV = 'test';
 
 import {
   parseValidHttpUrl,
-  hasValidOpenAiCompatibleProvider,
+  isCredentialLikeModelValue,
+  resolveSafeModelName,
   listReasoningEngines,
-  callOpenAiCompatibleEngine,
   executeSwappableReasoningTurn
 } from '../swappable_engine';
 import {
@@ -34,16 +34,12 @@ import {
 } from '../persistent_knowledge_base';
 
 describe('Phase 1 & 4: Provider Config, Secret Masking & Quota Fallback Guard', () => {
-  const originalLocalUrl = process.env.LOCAL_LLM_BASE_URL;
-  const originalOpenAiKey = process.env.OPENAI_API_KEY;
+  const originalGeminiKey = process.env.GEMINI_API_KEY;
   const originalFetch = globalThis.fetch;
 
   afterEach(() => {
-    if (originalLocalUrl === undefined) delete process.env.LOCAL_LLM_BASE_URL;
-    else process.env.LOCAL_LLM_BASE_URL = originalLocalUrl;
-
-    if (originalOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = originalOpenAiKey;
+    if (originalGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalGeminiKey;
 
     globalThis.fetch = originalFetch;
     resetGeminiQuotaGuard();
@@ -51,52 +47,49 @@ describe('Phase 1 & 4: Provider Config, Secret Masking & Quota Fallback Guard', 
 
   it('1. parseValidHttpUrl accepts only http/https URLs with hostname and rejects raw tokens', () => {
     assert.equal(parseValidHttpUrl('http://127.0.0.1:11434/v1')?.hostname, '127.0.0.1');
-    assert.equal(parseValidHttpUrl('https://api.openai.com/v1')?.hostname, 'api.openai.com');
+    assert.equal(parseValidHttpUrl('https://generativelanguage.googleapis.com/v1')?.hostname, 'generativelanguage.googleapis.com');
     assert.equal(parseValidHttpUrl('not_a_url_dummy_value'), null);
     assert.equal(parseValidHttpUrl('ftp://example.com/v1'), null);
     assert.equal(parseValidHttpUrl(''), null);
   });
 
-  it('2. listReasoningEngines masks invalid non-URL LOCAL_LLM_BASE_URL and ignores OPENAI_API_KEY', () => {
-    const dummyNonUrl = 'synthetic-non-url-value-998877';
-    process.env.LOCAL_LLM_BASE_URL = dummyNonUrl;
-    process.env.OPENAI_API_KEY = 'sk-test-synthetic-openai-key-123456';
+  it('2. listReasoningEngines exposes only Gemini & deterministic engines and masks credential-like model names', () => {
+    process.env.GEMINI_API_KEY = 'AIzaSyFakeSyntheticUnitTestKey1234567890';
 
     const engines = listReasoningEngines();
-    const localEngine = engines.find((e) => e.id === 'local-openai-compatible');
-    assert.ok(localEngine);
-    assert.equal(localEngine.available, false);
-    assert.equal(hasValidOpenAiCompatibleProvider(), false);
-    assert.equal(localEngine.endpointHint?.includes(dummyNonUrl), false);
-    assert.equal(localEngine.availabilityReason.includes(dummyNonUrl), false);
-    assert.equal(localEngine.availabilityReason.includes('OPENAI_API_KEY'), false);
+    assert.equal(engines.some((e) => e.id === ('local-openai-compatible' as any)), false);
+    assert.ok(engines.some((e) => e.id === 'gemini-4-hydrogen' && e.available));
+    assert.ok(engines.some((e) => e.id === 'deterministic-manifest-engine' && e.available));
+
+    const allText = JSON.stringify(engines);
+    assert.equal(allText.includes('AIzaSyFakeSyntheticUnitTestKey1234567890'), false);
+
+    assert.equal(isCredentialLikeModelValue('AIzaSyFakeSyntheticUnitTestKey1234567890'), true);
+    assert.equal(isCredentialLikeModelValue('gemini-3.5-flash-lite'), false);
+    assert.equal(resolveSafeModelName('AIzaSyFakeSyntheticUnitTestKey1234567890', 'gemini-4-hydrogen'), 'gemini-4-hydrogen');
   });
 
-  it('3. callOpenAiCompatibleEngine skips invalid LOCAL_LLM_BASE_URL and returns null without calling paid OpenAI cloud', async () => {
-    process.env.LOCAL_LLM_BASE_URL = 'synthetic-non-url-token';
-    process.env.OPENAI_API_KEY = 'sk-test-synthetic-openai-key-123456';
+  it('3. executeSwappableReasoningTurn stays strictly local when GEMINI_API_KEY is unset without calling external HTTP endpoints', async () => {
+    delete process.env.GEMINI_API_KEY;
 
     const requestedUrls: string[] = [];
     globalThis.fetch = (async (input: any) => {
       const urlStr = typeof input === 'string' ? input : input?.url || '';
       requestedUrls.push(urlStr);
-      return new Response(
-        JSON.stringify({
-          choices: [{ message: { content: 'Should not call OpenAI.' } }]
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
+      return new Response(JSON.stringify({ ok: false }), { status: 500 });
     }) as typeof fetch;
 
-    const result = await callOpenAiCompatibleEngine('Hello', 'System instruction');
-    assert.equal(result, null);
+    const turn = await executeSwappableReasoningTurn({
+      prompt: 'Hello, check continuity',
+      engineId: 'gemini-4-hydrogen'
+    });
+    assert.equal(turn.usedFallback, true);
+    assert.ok(turn.fallbackChain?.includes('deterministic-manifest-engine'));
+    assert.match(turn.modelUsed, /offline-manifest-fallback/);
     assert.deepEqual(requestedUrls, []);
   });
 
   it('4. Quota cooldown engages clean fallback through swappable_engine without stalling', async () => {
-    process.env.LOCAL_LLM_BASE_URL = '';
-    process.env.OPENAI_API_KEY = '';
-
     recordGeminiQuotaError({ code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded; retry in 60s' });
     const turn = await executeSwappableReasoningTurn({
       prompt: 'Who are you?',
