@@ -792,7 +792,14 @@ export default function App() {
           setBriefingSnapshot(data.briefing);
           setAssistantNotices(
             Array.isArray(data.briefing.unreadNotices)
-              ? data.briefing.unreadNotices.filter((n: AssistantNotice) => n.category !== 'reminder_due')
+              ? data.briefing.unreadNotices.filter(
+                  (n: AssistantNotice) =>
+                    n.category !== 'reminder_due' &&
+                    n.category !== 'autonomous_learning_report' &&
+                    n.category !== 'task_completed' &&
+                    n.category !== 'proactive_deliverable' &&
+                    n.severity !== 'info'
+                )
               : []
           );
           setOpenCommitments(
@@ -850,6 +857,27 @@ export default function App() {
         return;
       }
       if (expandedNoticeId === id) setExpandedNoticeId(null);
+      await refreshBriefing();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDismissAllNotices = async () => {
+    try {
+      let res = await fetch('/api/assistant/notices/ack-all', {
+        method: 'POST',
+        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ action: 'dismissed' })
+      });
+      if ((res.status === 401 || res.status === 403) && (await tryAutoReconnectSession())) {
+        res = await fetch('/api/assistant/notices/ack-all', {
+          method: 'POST',
+          headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ action: 'dismissed' })
+        });
+      }
+      setExpandedNoticeId(null);
       await refreshBriefing();
     } catch {
       // ignore
@@ -1583,7 +1611,7 @@ export default function App() {
     ]);
 
     try {
-      const response = await fetchWithRetry('/api/chat', {
+      let response = await fetchWithRetry('/api/chat', {
         method: 'POST',
         credentials: 'include',
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
@@ -1603,6 +1631,29 @@ export default function App() {
           utcOffsetMinutes: new Date().getTimezoneOffset()
         })
       }, { maxRetries: 0 });
+
+      if ((response.status === 401 || response.status === 403) && (await tryAutoReconnectSession())) {
+        response = await fetchWithRetry('/api/chat', {
+          method: 'POST',
+          credentials: 'include',
+          headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
+          body: JSON.stringify({
+            prompt: content,
+            history: sanitizeMessagesForStorage(messages)
+              .slice(-16)
+              .map((m) => ({
+                role: m.role,
+                content: (m.content || '').slice(0, 4000)
+              })),
+            attachments,
+            specialistId: 'auto',
+            useSearchGrounding: 'auto',
+            includeMemoryContext: true,
+            timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+            utcOffsetMinutes: new Date().getTimezoneOffset()
+          })
+        }, { maxRetries: 0 });
+      }
 
       if (!response.ok) {
         let errorMsg = `Server error (${response.status})`;
@@ -2106,6 +2157,15 @@ export default function App() {
               >
                 Dismiss
               </button>
+              {assistantNotices.length > 1 && (
+                <button
+                  type="button"
+                  onClick={handleDismissAllNotices}
+                  className="px-2.5 py-1 bg-white/5 hover:bg-white/10 text-slate-400 hover:text-slate-200 rounded-lg text-xs cursor-pointer whitespace-nowrap"
+                >
+                  Dismiss all ({assistantNotices.length})
+                </button>
+              )}
             </div>
           </div>
           {expandedNoticeId === assistantNotices[0].id && assistantNotices[0].detailText && (

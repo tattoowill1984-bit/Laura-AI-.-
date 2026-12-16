@@ -95,7 +95,7 @@ export function loadFollowUpStore(customBaseDir?: string): FollowUpStoreData {
   }
 }
 
-function saveFollowUpStore(data: FollowUpStoreData, customBaseDir?: string): FollowUpStoreData {
+export function saveFollowUpStore(data: FollowUpStoreData, customBaseDir?: string): FollowUpStoreData {
   const filePath = getStorePath(customBaseDir);
   const safe: FollowUpStoreData = {
     notices: data.notices.slice(0, MAX_NOTICES),
@@ -115,6 +115,7 @@ function upsertNoticeInStore(
     dedupeKey: string;
     category: AssistantNoticeCategory;
     severity: AssistantNotice['severity'];
+    initialStatus?: AssistantNotice['status'];
     title: string;
     summary: string;
     detailText?: string;
@@ -141,8 +142,8 @@ function upsertNoticeInStore(
     existing.severity = input.severity;
     existing.updatedAt = now;
     if (existing.status === 'resolved') {
-      existing.status = 'unread';
-      return { notice: existing, isNew: true };
+      existing.status = input.initialStatus || 'unread';
+      return { notice: existing, isNew: existing.status === 'unread' };
     }
     return { notice: existing, isNew: contentChanged && false };
   }
@@ -157,7 +158,7 @@ function upsertNoticeInStore(
     detailText: cleanDetail,
     sourceModule: input.sourceModule,
     linkedEntityId: input.linkedEntityId,
-    status: 'unread',
+    status: input.initialStatus || 'unread',
     createdAt: now,
     updatedAt: now,
     receiptId: input.receiptId
@@ -211,6 +212,40 @@ export function acknowledgeNotice(
   return target;
 }
 
+export function acknowledgeAllNotices(
+  action: 'acknowledged' | 'dismissed' = 'dismissed',
+  customBaseDir?: string
+): { dismissedCount: number } {
+  const store = loadFollowUpStore(customBaseDir);
+  let count = 0;
+  const now = new Date().toISOString();
+  for (const n of store.notices) {
+    if (n.status === 'unread') {
+      n.status = action;
+      n.updatedAt = now;
+      count++;
+    }
+  }
+  if (count > 0) {
+    saveFollowUpStore(store, customBaseDir);
+    recordActionReceipt({
+      actionType: 'tool_exec',
+      actor: 'operator',
+      capabilityUsed: 'assistant_followup_engine.acknowledgeAllNotices',
+      riskLevel: 'low',
+      reversible: true,
+      rawInput: { action, count },
+      summary: `Dismissed all ${count} unread assistant notices`,
+      outcome: 'executed',
+      changedTarget: '.sovereign_state/assistant_followups.json',
+      provenance: 'batch_ack',
+      receiptCategory: 'workspace_mutation',
+      customBaseDir
+    });
+  }
+  return { dismissedCount: count };
+}
+
 /**
  * Safely cleans demonstrably bogus auto-generated conversational learning pollution
  * (e.g. "Follow-up learning: You didn't ... (depth 2/2)") while preserving all genuine
@@ -238,7 +273,6 @@ export function cleanBogusFollowUpPollution(customBaseDir?: string): {
   });
 
   store.notices = store.notices.filter((n) => {
-    if (n.category !== 'autonomous_learning_report') return true;
     const text = `${n.title || ''} ${n.summary || ''}`;
     return !bogusPhrasePattern.test(text);
   });
@@ -256,6 +290,7 @@ export function publishAssistantNotice(
     dedupeKey: string;
     category: AssistantNoticeCategory;
     severity: AssistantNotice['severity'];
+    initialStatus?: AssistantNotice['status'];
     title: string;
     summary: string;
     detailText?: string;
@@ -407,6 +442,7 @@ export function extractAndTrackFollowUpsFromTurn(
   options: {
     customBaseDir?: string;
     autoPlanBoundedTask?: boolean;
+    authorizedByOwner?: boolean;
     alreadyCreatedReminder?: boolean;
     alreadyCreatedTaskId?: string;
   } = {}
@@ -454,6 +490,7 @@ export function extractAndTrackFollowUpsFromTurn(
       linkedTask = createBoundedTask({
         objective: `Follow up autonomously: ${title}`,
         maxSteps: 4,
+        authorizedByOwner: Boolean(options.authorizedByOwner),
         customBaseDir: options.customBaseDir
       });
     } catch {
@@ -641,17 +678,19 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
           }
         }
 
-        const res = upsertNoticeInStore(store, {
-          dedupeKey: `sms_in:${msg.id}`,
-          category: 'sms_received',
-          severity: matchingPlan || matchingCommitment ? 'attention' : 'info',
-          title: `SMS from ${senderLabel}${linkedContextNote}`,
-          summary: msg.bodyPreview.slice(0, 200),
-          sourceModule: 'communications_engine',
-          linkedEntityId: matchingCommitment?.id || matchingPlan?.id || msg.id,
-          receiptId: msg.receiptId
-        });
-        if (res.isNew) newlyCreatedNotices.push(res.notice);
+        if (matchingPlan || matchingCommitment) {
+          const res = upsertNoticeInStore(store, {
+            dedupeKey: `sms_in:${msg.id}`,
+            category: 'sms_received',
+            severity: 'attention',
+            title: `SMS from ${senderLabel}${linkedContextNote}`,
+            summary: msg.bodyPreview.slice(0, 200),
+            sourceModule: 'communications_engine',
+            linkedEntityId: matchingCommitment?.id || matchingPlan?.id || msg.id,
+            receiptId: msg.receiptId
+          });
+          if (res.isNew) newlyCreatedNotices.push(res.notice);
+        }
       } else if (msg.channel === 'email' && msg.direction === 'inbound' && msg.status === 'received') {
         const senderLabel = (msg.participantName || msg.participant || '').trim();
         const senderLower = senderLabel.toLowerCase();
@@ -706,17 +745,19 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
         });
         const stillUnanswered = sitContext.unansweredInbound.some((u) => u.messageId === msg.id);
 
-        const res = upsertNoticeInStore(store, {
-          dedupeKey: `email_in:${msg.providerMessageId || msg.id}`,
-          category: 'email_received',
-          severity: stillUnanswered && (matchingPlan || matchingCommitment) ? 'attention' : 'info',
-          title: `Email from ${senderLabel}: ${subjectText.slice(0, 56)} (${ageBadge})${linkedContextNote}`,
-          summary: `${stillUnanswered ? '[Awaiting reply] ' : ''}${msg.bodyPreview.slice(0, 185) || subjectText}`,
-          sourceModule: 'communications_engine',
-          linkedEntityId: matchingCommitment?.id || matchingPlan?.id || msg.id,
-          receiptId: msg.receiptId
-        });
-        if (res.isNew) newlyCreatedNotices.push(res.notice);
+        if (matchingPlan || matchingCommitment) {
+          const res = upsertNoticeInStore(store, {
+            dedupeKey: `email_in:${msg.providerMessageId || msg.id}`,
+            category: 'email_received',
+            severity: 'attention',
+            title: `Email from ${senderLabel}: ${subjectText.slice(0, 56)} (${ageBadge})${linkedContextNote}`,
+            summary: `${stillUnanswered ? '[Awaiting reply] ' : ''}${msg.bodyPreview.slice(0, 185) || subjectText}`,
+            sourceModule: 'communications_engine',
+            linkedEntityId: matchingCommitment?.id || matchingPlan?.id || msg.id,
+            receiptId: msg.receiptId
+          });
+          if (res.isNew) newlyCreatedNotices.push(res.notice);
+        }
       }
     }
     resolveNoticesNotInSet(store, 'communication_failed', failedKeys);
@@ -774,15 +815,15 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
   const connState = loadLlmConnectionState(hasScopedLlm ? options.customBaseDir : undefined);
   const activeHealthKeys = new Set<string>();
   const activeHealth = connState.health?.[connState.activeEngineId];
-  if (activeHealth && (activeHealth.status === 'disconnected' || activeHealth.status === 'degraded')) {
-    const key = `model:${connState.activeEngineId}:${activeHealth.status}`;
+  if (activeHealth && activeHealth.status === 'disconnected') {
+    const key = `model:${connState.activeEngineId}:disconnected`;
     activeHealthKeys.add(key);
     const res = upsertNoticeInStore(store, {
       dedupeKey: key,
       category: 'model_health',
-      severity: activeHealth.status === 'disconnected' ? 'critical' : 'attention',
-      title: `Active model ${connState.activeEngineId} is ${activeHealth.status}`,
-      summary: activeHealth.statusReason || 'Provider health probe reported connectivity degradation.',
+      severity: 'critical',
+      title: `Active model ${connState.activeEngineId} is disconnected`,
+      summary: activeHealth.statusReason || 'Provider health probe reported connectivity failure.',
       sourceModule: 'llm_connection_manager',
       linkedEntityId: connState.activeEngineId
     });
@@ -790,7 +831,7 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
   }
   resolveNoticesNotInSet(store, 'model_health', activeHealthKeys);
 
-  // 3. Bounded tasks awaiting approval, failed, or newly completed
+  // 3. Bounded tasks awaiting approval
   const hasScopedTasks =
     Boolean(options.customBaseDir) &&
     fs.existsSync(path.join(path.resolve(options.customBaseDir!), 'bounded_tasks.json'));
@@ -810,44 +851,35 @@ export function runSituationalObservationPass(options: ObservationPassOptions = 
         linkedEntityId: bt.id
       });
       if (res.isNew) newlyCreatedNotices.push(res.notice);
-    } else if (bt.status === 'completed' && bt.stepsExecuted > 0) {
-      const key = `bt_done:${bt.id}`;
-      const res = upsertNoticeInStore(store, {
-        dedupeKey: key,
-        category: 'task_completed',
-        severity: 'info',
-        title: `Task completed: ${bt.objective.slice(0, 72)}`,
-        summary: bt.stopReason || `Finished ${bt.stepsExecuted} step(s) with ActionReceipts.`,
-        detailText: bt.steps
-          .map((s) => `${s.index}. [${s.status}] ${s.title}${s.notes ? ` — ${s.notes}` : ''}`)
-          .join('\n'),
-        sourceModule: 'bounded_tasks',
-        linkedEntityId: bt.id,
-        receiptId: bt.receiptIds[bt.receiptIds.length - 1]
-      });
-      if (res.isNew) newlyCreatedNotices.push(res.notice);
     }
   }
   resolveNoticesNotInSet(store, 'task_needs_approval', activeApprovalKeys);
 
-  // 4. Completed proactive deliverables with real artifacts
-  const proactiveTasks = options.proactiveTasksOverride ?? loadProactiveTasks();
-  for (const pt of proactiveTasks.slice(0, 8)) {
+  // 4. Proactive deliverables ready (surfaced in follow-up store; filtered from urgent top banner in UI)
+  const hasScopedProactive =
+    Boolean(options.customBaseDir) &&
+    fs.existsSync(path.join(path.resolve(options.customBaseDir!), 'proactive_tasks.json'));
+  const proactiveTasks =
+    options.proactiveTasksOverride ?? loadProactiveTasks(hasScopedProactive ? options.customBaseDir : undefined);
+  const activeProactiveKeys = new Set<string>();
+  for (const pt of proactiveTasks.slice(0, 15)) {
     if (pt.status === 'completed' && pt.artifact?.content) {
       const key = `proactive:${pt.id}`;
+      activeProactiveKeys.add(key);
       const res = upsertNoticeInStore(store, {
         dedupeKey: key,
         category: 'proactive_deliverable',
         severity: 'info',
-        title: `Prepared: ${pt.title.slice(0, 72)}`,
-        summary: pt.description || 'Completed autonomous background deliverable.',
+        title: pt.artifact.title || pt.title,
+        summary: pt.artifact.content.slice(0, 200),
         detailText: pt.artifact.content,
         sourceModule: 'proactive_engine',
         linkedEntityId: pt.id
       });
-      if (res.isNew) newlyCreatedNotices.push(res.notice);
+      if (res.isNew && res.notice.status === 'unread') newlyCreatedNotices.push(res.notice);
     }
   }
+  resolveNoticesNotInSet(store, 'proactive_deliverable', activeProactiveKeys);
 
   // 5. Unresolved contradiction branches (only surface genuine owner-choice/personal branches; internal tensions are arbitrated autonomously)
   const ck = getContradictionKernelStatus(options.customBaseDir);
@@ -1131,9 +1163,10 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
             taskDirForExec
           );
         }
-        // Strictly pass authorizedByUser: false so autonomous follow-through NEVER bypasses requiresApproval steps!
+        // Pass authorizedByUser from eligible.authorizedByOwner so owner-authorized tasks proceed cleanly
         const runResult = await runBoundedTaskUntilBoundary(eligible.id, {
-          authorizedByUser: false,
+          authorizedByUser: Boolean(eligible.authorizedByOwner),
+          authorizedScope: eligible.authorizedScope,
           geminiClient: options.geminiClient,
           customBaseDir: taskDirForExec
         });
@@ -1156,20 +1189,6 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
               runResult.task.finalSummary ||
               runResult.task.stopReason ||
               `Completed all ${runResult.task.stepsExecuted} bounded steps.`;
-            const res = upsertNoticeInStore(store, {
-              dedupeKey: `followup_done:${linked.id}`,
-              category: 'followup_completed',
-              severity: 'info',
-              title: `Followed through: ${linked.title.slice(0, 72)}`,
-              summary: linked.lastEvidenceSummary,
-              detailText: runResult.task.steps
-                .map((s) => `${s.index}. [${s.status}] ${s.title}${s.notes ? ` — ${s.notes}` : ''}`)
-                .join('\n'),
-              sourceModule: 'assistant_followup_engine',
-              linkedEntityId: linked.id,
-              receiptId: linked.lastReceiptId
-            });
-            if (res.isNew) newlyCreatedNotices.push(res.notice);
           } else if (runResult.task.status === 'awaiting_approval') {
             linked.status = 'needs_attention';
             linked.lastEvidenceSummary = runResult.task.stopReason || 'Paused awaiting explicit approval.';
@@ -1180,24 +1199,20 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
           checkedCommitments.push(linked);
           storeModified = true;
         } else if (runResult.task.status === 'completed') {
-          const deliverable =
-            runResult.task.finalSummary ||
-            runResult.task.stopReason ||
-            `Completed all ${runResult.task.stepsExecuted} bounded step(s).`;
-          const taskNotice = upsertNoticeInStore(store, {
+          upsertNoticeInStore(store, {
             dedupeKey: `task_done:${runResult.task.id}`,
-            category: 'followup_completed',
+            category: 'task_completed',
             severity: 'info',
-            title: `Background task completed: ${runResult.task.objective.slice(0, 72)}`,
-            summary: deliverable,
-            detailText: runResult.task.steps
-              .map((s) => `${s.index}. [${s.status}] ${s.title}${s.notes ? ` — ${s.notes}` : ''}`)
-              .join('\n'),
+            initialStatus: 'acknowledged',
+            title: `Task completed: ${runResult.task.objective.slice(0, 72)}`,
+            summary:
+              runResult.task.finalSummary?.slice(0, 200) ||
+              `Completed ${runResult.task.stepsExecuted} bounded step(s).`,
+            detailText: runResult.task.finalSummary,
             sourceModule: 'bounded_tasks',
             linkedEntityId: runResult.task.id,
             receiptId: lastReceipt?.id
           });
-          if (taskNotice.isNew) newlyCreatedNotices.push(taskNotice.notice);
           storeModified = true;
         } else if (runResult.task.status === 'awaiting_approval') {
           const approvalNotice = upsertNoticeInStore(store, {
@@ -1325,16 +1340,18 @@ export async function executeFollowThroughCycle(options: FollowThroughCycleOptio
       // Instead of giving up on open internal work and marking needs_attention,
       // spawn a domain-planned BoundedTask that drives to synthesis & completion.
       const internalDir = options.customBaseDir;
+      const isOwnerCommitment = c.source === 'user_turn';
       try {
         const spawned = createBoundedTask({
           objective: c.title.slice(0, 140),
           maxSteps: 4,
+          authorizedByOwner: isOwnerCommitment,
           customBaseDir: internalDir,
           skipQueueWake: true
         });
         c.linkedTaskId = spawned.id;
         const execRes = await runBoundedTaskUntilBoundary(spawned.id, {
-          authorizedByUser: false,
+          authorizedByUser: isOwnerCommitment,
           geminiClient: options.geminiClient,
           customBaseDir: internalDir
         });

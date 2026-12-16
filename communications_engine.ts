@@ -26,7 +26,10 @@ import {
   loadAndroidStore
 } from './android_companion_bridge.js';
 import {
+  getAllowedTelegramChatIds,
+  getEffectiveTelegramDefaultChatId,
   getTelegramBotStatus,
+  isTelegramChatIdAllowed,
   isTelegramConfigured,
   normalizeTelegramTarget,
   sendTelegramBotMessage
@@ -400,6 +403,21 @@ export function resolveParticipantTarget(
   if (!clean) return {};
 
   if (channel === 'email') {
+    if (/^(?:me|myself|owner)$/i.test(clean)) {
+      const envOwnerEmail = normalizeEmailAddress(process.env.LARUA_OWNER_EMAIL || '');
+      if (envOwnerEmail) {
+        return { resolved: envOwnerEmail, contactName: 'Owner' };
+      }
+      const ownerContact = listContacts(customBaseDir).find(
+        (c) =>
+          c.emails.length > 0 &&
+          (/\b(owner|self|me)\b/i.test(c.relationship || '') || /^(owner|me)$/i.test(c.name.trim()))
+      );
+      if (ownerContact) {
+        return { resolved: ownerContact.emails[0], contactName: ownerContact.name };
+      }
+      return {};
+    }
     const direct = normalizeEmailAddress(clean);
     if (direct) {
       const matched = findContacts(direct, customBaseDir)[0];
@@ -422,8 +440,11 @@ export function resolveParticipantTarget(
   }
 
   // SMS / Telegram resolution
-  const defTgChat = normalizeTelegramTarget(process.env.TELEGRAM_DEFAULT_CHAT_ID || '');
-  if (/^(me|myself|owner|my phone)$/i.test(clean)) {
+  const defTgChat =
+    normalizeTelegramTarget(getEffectiveTelegramDefaultChatId(customBaseDir) || '') ||
+    getAllowedTelegramChatIds(customBaseDir)[0] ||
+    '';
+  if (/^(?:me|myself|owner|my\s+phone|owner\s*\(telegram\))$/i.test(clean)) {
     if (preferredProvider === 'telegram' && defTgChat) {
       return { resolved: defTgChat, contactName: 'Owner (Telegram)' };
     }
@@ -435,8 +456,22 @@ export function resolveParticipantTarget(
     if (androidPrimary && preferredProvider !== 'telegram') {
       return { resolved: androidPrimary, contactName: 'Owner (Android)' };
     }
-    if (defTgChat && isTelegramConfigured()) {
+    if (defTgChat && (isTelegramConfigured(customBaseDir) || preferredProvider === 'telegram' || !preferredProvider || preferredProvider === 'auto')) {
       return { resolved: defTgChat, contactName: 'Owner (Telegram)' };
+    }
+    const ownerContact = listContacts(customBaseDir).find(
+      (c) => /\b(owner|self|me)\b/i.test(c.relationship || '') || /^(owner|me)$/i.test(c.name.trim())
+    );
+    if (ownerContact) {
+      if (preferredProvider === 'telegram' && ownerContact.telegramChatId) {
+        return { resolved: ownerContact.telegramChatId, contactName: ownerContact.name };
+      }
+      if (preferredProvider !== 'telegram' && ownerContact.phones.length > 0) {
+        return { resolved: ownerContact.phones[0], contactName: ownerContact.name };
+      }
+      if (ownerContact.telegramChatId) {
+        return { resolved: ownerContact.telegramChatId, contactName: ownerContact.name };
+      }
     }
     return {};
   }
@@ -477,7 +512,7 @@ export function resolveParticipantTarget(
     return { ambiguousMatches: matches.map((m) => `${m.name} (${m.phones[0]})`) };
   }
 
-  if (isTelegramConfigured()) {
+  if (isTelegramConfigured(customBaseDir)) {
     const tgMatches = findContacts(clean, customBaseDir).filter((c) => Boolean(c.telegramChatId));
     if (tgMatches.length === 1) {
       return { resolved: tgMatches[0].telegramChatId, contactName: tgMatches[0].name };
@@ -4445,10 +4480,15 @@ export async function runProactiveInboundTriage(
     }
 
     // 2. Check if message asks a question or invites coordination/confirmation -> stage ready draft reply
-    // Skip if already replied OR if unsolicited message is stale (> 72h old) without active plan relevance
+    // Skip if already replied, owner's own Telegram chat (handled conversationally), OR unsolicited message is stale (> 72h old) without active plan relevance
+    const isOwnerTelegramInbound =
+      (msg.provider === 'telegram_bot' || msg.executionPath === 'telegram_bot') &&
+      (isTelegramChatIdAllowed(msg.participant, options.customBaseDir) ||
+        /^(?:owner|me)(?:\s*\(telegram\))?$/i.test(senderLabel));
     const isStaleWithoutActivePlan = msgAgeMs > staleCutoffMs && !relatedPlan;
     const needsReply =
       !alreadyReplied &&
+      !isOwnerTelegramInbound &&
       !isStaleWithoutActivePlan &&
       (combinedText.includes('?') ||
         Boolean(timing && !timing.isPastRelativeToNow) ||

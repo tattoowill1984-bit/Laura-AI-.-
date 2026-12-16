@@ -817,6 +817,7 @@ export function createBoundedTask(input: {
   maxSteps?: number;
   steps?: Array<{ title: string; toolName: string; toolArgs?: Record<string, any>; requiresApproval?: boolean }>;
   authorizedScope?: AuthorizationScope;
+  authorizedByOwner?: boolean;
   customBaseDir?: string;
   skipQueueWake?: boolean;
 }): BoundedTask {
@@ -872,6 +873,7 @@ export function createBoundedTask(input: {
     stepsExecuted: 0,
     steps: plannedSteps,
     authorizedScope: input.authorizedScope,
+    authorizedByOwner: Boolean(input.authorizedByOwner),
     receiptIds: [],
     budget: {
       maxSteps,
@@ -939,6 +941,8 @@ export async function createBoundedTaskWithAiPlanning(input: {
   objective: string;
   maxSteps?: number;
   steps?: Array<{ title: string; toolName: string; toolArgs?: Record<string, any>; requiresApproval?: boolean }>;
+  authorizedScope?: AuthorizationScope;
+  authorizedByOwner?: boolean;
   geminiClient?: any;
   customBaseDir?: string;
   skipQueueWake?: boolean;
@@ -1095,10 +1099,12 @@ export async function executeNextBoundedTaskStep(
     typeof nextStep.notes === 'string' &&
     nextStep.notes.startsWith('Owner clarified:');
   const explicitStepApproval = options.approveStepId === nextStep.id || approvedViaQuestion;
+  const effectiveAuthorizedByUser =
+    options.authorizedByUser !== undefined ? options.authorizedByUser : Boolean(task.authorizedByOwner);
   const policyEval = evaluateToolExecutionPolicy({
     toolName: nextStep.toolName,
     toolArgs: nextStep.toolArgs,
-    authorizedByUser: options.authorizedByUser,
+    authorizedByUser: effectiveAuthorizedByUser,
     explicitStepApproval,
     stepRequiresApprovalFlag: nextStep.requiresApproval,
     autoConfirmSafeOutbound: options.autoConfirmSafeOutbound,

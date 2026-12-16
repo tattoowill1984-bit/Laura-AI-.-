@@ -55,6 +55,7 @@ import {
   loadAutonomousLearningState,
   runAutonomousLearningCycle
 } from './autonomous_learning_engine.js';
+import { runSelfImprovementCycle } from './self_improvement_engine.js';
 import { runProactiveLogisticsScan } from './logistics_planner.js';
 import {
   runProactiveInboundTriage,
@@ -282,7 +283,7 @@ export function getUnifiedExecutiveState(customBaseDir?: string): UnifiedExecuti
           ? 'degraded'
           : 'nominal',
       healthPercent: foundationalHealth,
-      metricsSummary: `${llmState.activeEngineId}:${llmState.activeModelName || 'gemini-4-hydrogen'} (${activeHealthStatus}) • ${enginesAvailable} available engine(s)`,
+      metricsSummary: `${llmState.activeEngineId}:${llmState.activeModelName || 'gemini-3.5-flash-lite'} (${activeHealthStatus}) • ${enginesAvailable} available engine(s)`,
       lastActive: activeHealthRec?.lastCheckedAt || llmState.lastHealthCheckAt || new Date().toISOString(),
       actionsExecuted: data.totalAutonomousCycles
     },
@@ -610,7 +611,7 @@ export async function executeAutonomousBackgroundPulse(
           if (learningCycle.report?.noticeId) {
             const fuStore = loadFollowUpStore();
             const createdNotice = fuStore.notices.find((n) => n.id === learningCycle.report!.noticeId);
-            if (createdNotice) {
+            if (createdNotice && createdNotice.status === 'unread') {
               executiveEvents.emit('assistant_notice', [createdNotice]);
             }
           }
@@ -749,6 +750,16 @@ export async function executeAutonomousBackgroundPulse(
       try {
         selfHealCycle();
         lastSelfHealCycleAtMs = nowMs;
+        if (process.env.NODE_ENV !== 'test') {
+          const siCycle = await runSelfImprovementCycle({
+            proposeOnly: true,
+            geminiClient: aiClient ?? null,
+            actor: 'autonomous_executive'
+          });
+          if (siCycle.status === 'proposed_only' && siCycle.proposal) {
+            actionsTaken.push(`Self-improvement proposal queued: "${siCycle.proposal.title}"`);
+          }
+        }
       } catch (healErr) {
         console.warn('[AutonomousExecutive] Self-heal cycle warning:', healErr);
       }
@@ -929,28 +940,9 @@ export async function executeAutonomousBackgroundPulse(
           });
           if (syncRes.success && syncRes.syncedCount > 0) {
             executedTaskCount += 1;
-            const latest = syncRes.newEmails[0];
             actionsTaken.push(
               `Synced ${syncRes.syncedCount} new Gmail message(s) (${syncRes.unreadCount} unread in inbox)`
             );
-            const noticeRes = publishAssistantNotice(
-              {
-                dedupeKey: `email_in:${latest.id}`,
-                category: 'email_received',
-                severity: latest.unread ? 'attention' : 'info',
-                title:
-                  syncRes.syncedCount > 1
-                    ? `${syncRes.syncedCount} new emails (latest: ${latest.subject.slice(0, 48)})`
-                    : `Email from ${latest.from.split('<')[0].trim() || latest.from}: ${latest.subject.slice(0, 56)}`,
-                summary: latest.snippet || latest.subject,
-                sourceModule: 'communications_engine',
-                linkedEntityId: latest.recordId
-              },
-              options.customBaseDir
-            );
-            if (noticeRes.isNew && !options.customBaseDir) {
-              executiveEvents.emit('assistant_notice', [noticeRes.notice]);
-            }
           }
         } catch (gmailSyncErr: any) {
           console.warn('[AutonomousExecutive] Background Gmail sync warning:', gmailSyncErr?.message || gmailSyncErr);

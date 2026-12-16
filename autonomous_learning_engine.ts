@@ -1713,19 +1713,23 @@ export async function runAutonomousLearningCycle(
     customBaseDir: baseDir
   });
 
-  const { notice } = publishAssistantNotice(
+  const learningDetailLines = [
+    `Topic: ${target.topic}`,
+    `Rigor Score: ${evaluation.independentScore}/100 (source=${target.source}, depth=${target.depth}/${target.maxDepth})`,
+    synthesizedFinding ? `Conclusion: ${synthesizedFinding}` : '',
+    keyFindings.length > 0 ? `Key Findings:\n- ${keyFindings.join('\n- ')}` : '',
+    retainedMemoryKeys.length > 0 ? `Retained Memory Keys: ${retainedMemoryKeys.join(', ')}` : ''
+  ].filter(Boolean);
+
+  const publishedNotice = publishAssistantNotice(
     {
-      dedupeKey: `learn:${topicSlug}:${cycleNumber}`,
+      dedupeKey: `learning:${cycleId}`,
       category: 'autonomous_learning_report',
-      severity: evaluation.shouldConsolidate ? 'info' : 'attention',
+      severity: 'info',
+      initialStatus: 'acknowledged',
       title: headline,
       summary: executiveSummary,
-      detailText: [
-        `Question: ${target.questionOrHypothesis}`,
-        `Score: ${evaluation.independentScore}/100 (${evaluation.shouldConsolidate ? 'Consolidated' : 'Not consolidated'})`,
-        ...keyFindings.map((f) => `• ${f}`),
-        `Next Action: ${evaluation.recommendedNextAction} — ${evaluation.stopReason}`
-      ].join('\n'),
+      detailText: learningDetailLines.join('\n\n'),
       sourceModule: 'autonomous_learning_engine',
       linkedEntityId: cycleId,
       receiptId: receipt.id
@@ -1736,7 +1740,7 @@ export async function runAutonomousLearningCycle(
   finishStage(
     s7,
     'completed',
-    `Issued receipt ${receipt.id} & user notice ${notice.id}.`
+    `Issued learning diagnostic receipt ${receipt.id} and acknowledged notice ${publishedNotice.notice.id}.`
   );
 
   // =========================================================================
@@ -1859,7 +1863,7 @@ export async function runAutonomousLearningCycle(
       executiveSummary,
       keyFindings,
       receiptId: receipt.id,
-      noticeId: notice.id
+      noticeId: publishedNotice.notice.id
     },
     followup: followupMeta
   };

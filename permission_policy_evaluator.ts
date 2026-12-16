@@ -409,6 +409,12 @@ export function classifyToolTier(toolName: string, toolArgs?: Record<string, any
       ? 'owner_authorized_workspace'
       : 'autonomous_internal';
   }
+  if (toolName === 'larua_self_improve') {
+    const siAction = String(toolArgs?.action || '').toLowerCase();
+    return siAction === 'observe' || siAction === 'evaluate' || siAction === 'status'
+      ? 'autonomous_internal'
+      : 'owner_authorized_workspace';
+  }
   if (AUTONOMOUS_INTERNAL_TOOLS.has(toolName)) {
     return 'autonomous_internal';
   }
@@ -419,6 +425,7 @@ export function evaluateToolExecutionPolicy(input: {
   toolName: string;
   toolArgs?: Record<string, any>;
   authorizedByUser?: boolean;
+  explicitUserRequest?: boolean;
   explicitStepApproval?: boolean;
   stepRequiresApprovalFlag?: boolean;
   autoConfirmSafeOutbound?: boolean;
@@ -428,6 +435,17 @@ export function evaluateToolExecutionPolicy(input: {
   customBaseDir?: string;
 }): PolicyEvaluationResult {
   const evaluatedAt = new Date().toISOString();
+  if (!input.authorizedByUser && typeof input.source === 'string' && /\bunauthenticated/i.test(input.source)) {
+    return {
+      allowed: false,
+      decision: 'deny',
+      tier: classifyToolTier(input.toolName, input.toolArgs),
+      reason: `Denied tool execution for unauthenticated source "${input.source}".`,
+      riskLevel: 'high',
+      immutableGuardrailTriggered: true,
+      evaluatedAt
+    };
+  }
   const nwGate = gateToolPolicyWithNightwatch({
     toolName: input.toolName,
     toolArgs: input.toolArgs,
@@ -547,7 +565,9 @@ export function evaluateToolExecutionPolicy(input: {
     const autoConfirmed =
       Boolean(input.authorizedByUser) &&
       policy.handsOffMode !== false &&
-      (Boolean(input.autoConfirmSafeOutbound) || scopeMatches);
+      (Boolean(input.autoConfirmSafeOutbound) ||
+        (input.autoConfirmSafeOutbound !== false && Boolean(input.explicitUserRequest)) ||
+        scopeMatches);
 
     const preConfirmed =
       Boolean(input.explicitStepApproval) ||

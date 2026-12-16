@@ -6,6 +6,7 @@ import type {
   PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
   UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
   AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
+  SELF_IMPROVEMENT_TOOL_DECLARATIONS,
   BLUETOOTH_TOOL_DECLARATIONS
 } from './larua_control_bridge.js';
 
@@ -56,7 +57,7 @@ const GREETING_OR_CHITCHAT_REGEX =
 
 // 2. Action triggers (user requests an action, state change, or external communication)
 const COMMUNICATION_ACTION_REGEX =
-  /\b(?:send\s+(?:an?\s+)?email|draft\s+(?:an?\s+)?email|email\s+to\b|reply\s+to\s+(?:the\s+)?email|send\s+(?:an?\s+)?(?:sms|text)|text\s+(?:to\s+)?[a-z0-9+_-]+|send\s+(?:a\s+)?telegram|telegram\s+message|pair\s+android(?:\s+(?:phone|device|companion))?|android\s+pair)\b/i;
+  /(?:\b(?:send|shoot|drop|deliver|forward|fire\s+off)\s+(?:me\s+|him\s+|her\s+|them\s+)?(?:an?\s+|something(?:\s+\w+){0,2}\s+)?(?:email|e-mail|message|msg|note|sms|text|telegram|update)(?:\s+(?:to|on|via|through|over|using)\b|\s*:)|\b(?:send|draft|write|compose)\s+(?:an?\s+)?email\b|\bemail\s+(?:this|that|the\s+\w+|me|him|her|them|to\b|[a-z0-9._%+-]+@)|\breply\s+to\s+(?:the\s+|that\s+|this\s+)?email\b|\b(?:send\s+(?:an?\s+)?(?:sms|text)|text\s+(?:me|him|her|them|to\s+[a-z0-9+_-]+|[a-z0-9+_-]+(?:\s+(?:that|about|on|:)|$)))\b|\b(?:message|msg|ping|notify|reach\s+out\s+to|let\s+(?:me|him|her|them|[a-z]+)\s+know|update)\s+(?:me|him|her|them|[a-z0-9_@-]+)?\s*(?:on|via|through|over|using)\s+telegram\b|\btelegram\s+(?:me|him|her|them|[a-z0-9_@-]+)\b|\bsend\s+(?:a\s+)?telegram\b|\btelegram\s+message\b|\bsend\s+me\s+something\s+through\s+telegram\b|\bpair\s+android(?:\s+(?:phone|device|companion))?|\bandroid\s+pair\b)/i;
 
 const REMINDER_ACTION_REGEX =
   /\b(?:remind\s+me\s+(?:to|in|at|on|tomorrow|tonight)|set\s+(?:a\s+)?reminder|create\s+(?:a\s+)?reminder|schedule\s+(?:a\s+)?reminder|snooze\s+reminder|complete\s+reminder|finish\s+reminder|done\s+reminder|dismiss\s+reminder|delete\s+reminder|remove\s+reminder|clear\s+reminder|list\s+(?:my\s+|open\s+)?(?:overdue\s+)?reminders|(?:show|check)\s+(?:overdue\s+)?(?:reminders|follow-?ups|commitments|assistant\s+briefing)|list\s+(?:open\s+)?(?:follow-?ups|commitments|assistant\s+briefing)|(?:complete|finish|resolve|track|create)\s+(?:commitment|follow-?up))\b/i;
@@ -75,7 +76,7 @@ const MEMORY_MUTATION_REGEX =
 
 // 3. Retrieval triggers (read-only inspection of web, files, memory, diagnostics, comms)
 const COMMUNICATION_RETRIEVAL_REGEX =
-  /\b(?:(?:sms|android(?:\s+companion)?)\s+status|(?:sms|text|email|gmail)\s+history|(?:check|list|read|summarize|review)\s+(?:my\s+)?(?:latest\s+|unread\s+|recent\s+)?(?:email|emails|inbox|gmail)|search\s+(?:my\s+)?(?:email|emails|gmail)|(?:list|show)\s+(?:paired\s+)?(?:contacts|android\s+devices?))\b/i;
+  /\b(?:(?:sms|telegram|android(?:\s+companion)?)\s+status|(?:sms|text|telegram|email|gmail)\s+history|(?:check|poll|sync)\s+(?:my\s+)?telegram|(?:check|list|read|summarize|review)\s+(?:my\s+)?(?:latest\s+|unread\s+|recent\s+)?(?:email|emails|inbox|gmail)|search\s+(?:my\s+)?(?:email|emails|gmail)|(?:list|show)\s+(?:paired\s+)?(?:contacts|android\s+devices?))\b/i;
 
 const TOOL_DISCOVERY_REGEX = /^(?:search|find|list)\s+tools(?:\s|$)/i;
 
@@ -90,6 +91,12 @@ const WORKSPACE_INSPECT_TRIGGER_REGEX =
 
 const DIAGNOSTICS_TRIGGER_REGEX =
   /\b(?:check\s+health|health\s+check|system\s+health|system\s+status|run\s+(?:system\s+)?diagnostics|system\s+diagnostics|check\s+engine\s+health)\b|^diagnostics$/i;
+
+const SELF_IMPROVE_ACTION_REGEX =
+  /\b(?:run\s+(?:a\s+)?self[- ]improvement(?:\s+cycle)?|self[- ]improve\b|rollback\s+self[- ]improvement|revert\s+self[- ]improvement|fix\s+recurring\s+(?:error|errors|failure|failures))\b/i;
+
+const SELF_IMPROVE_INSPECT_REGEX =
+  /\b(?:self[- ]observation|self[- ]evaluation|recurring\s+(?:error|errors|failure|failures)|evaluate\s+(?:errors|failures|self[- ]improvement)|self[- ]improvement\s+(?:status|state|proposals?|history))\b/i;
 
 /**
  * Classifies an incoming chat turn into CONVERSATION, RETRIEVAL, or ACTION,
@@ -182,6 +189,13 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_autonomous_learning');
   }
 
+  if (SELF_IMPROVE_ACTION_REGEX.test(normalizedPrompt) || SELF_IMPROVE_ACTION_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('workspace');
+    toolNames.add('larua_self_improve');
+    toolNames.add('larua_get_diagnostics');
+  }
+
   if (MEMORY_MUTATION_REGEX.test(normalizedPrompt)) {
     isAction = true;
     domains.push('memory');
@@ -191,17 +205,8 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_search_memory');
   }
 
-  if (isAction) {
-    return {
-      category: 'ACTION',
-      domains,
-      isSearchInquiry: false,
-      reason: `Action intent detected for domains: ${domains.join(', ')}`,
-      matchedToolNames: Array.from(toolNames)
-    };
-  }
-
-  // 3. Retrieval domain checks (read-only inspection & search)
+  // 3. Retrieval domain checks (evaluated even on compound ACTION turns so multi-step requests like
+  // "search the web for X and message me on Telegram" include both retrieval and action tools)
   let isRetrieval = false;
 
   const urlPresent = Boolean(options.hasUrl || /https?:\/\/\S+/i.test(prompt));
@@ -225,7 +230,7 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_web_browse');
   }
 
-  if (COMMUNICATION_RETRIEVAL_REGEX.test(normalizedPrompt)) {
+  if (!isAction && COMMUNICATION_RETRIEVAL_REGEX.test(normalizedPrompt)) {
     isRetrieval = true;
     domains.push('communication');
     toolNames.add('larua_email_manage');
@@ -233,7 +238,7 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_telegram_manage');
   }
 
-  if (TOOL_DISCOVERY_REGEX.test(normalizedPrompt)) {
+  if (!isAction && TOOL_DISCOVERY_REGEX.test(normalizedPrompt)) {
     isRetrieval = true;
     domains.push('tool_discovery');
     toolNames.add('larua_search_tools');
@@ -252,11 +257,27 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_inspect_file');
   }
 
-  if (DIAGNOSTICS_TRIGGER_REGEX.test(normalizedPrompt)) {
+  if (!isAction && DIAGNOSTICS_TRIGGER_REGEX.test(normalizedPrompt)) {
     isRetrieval = true;
     domains.push('diagnostics');
     toolNames.add('larua_get_health');
     toolNames.add('larua_get_diagnostics');
+  }
+
+  if (SELF_IMPROVE_INSPECT_REGEX.test(normalizedPrompt)) {
+    isRetrieval = true;
+    domains.push('diagnostics');
+    toolNames.add('larua_self_improve');
+  }
+
+  if (isAction) {
+    return {
+      category: 'ACTION',
+      domains,
+      isSearchInquiry: false,
+      reason: `Action intent detected for domains: ${domains.join(', ')}`,
+      matchedToolNames: Array.from(toolNames)
+    };
   }
 
   if (isRetrieval) {

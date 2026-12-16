@@ -103,7 +103,7 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
 
   // Swappable Engine & LLM Connection Lifecycle state
   const [engines, setEngines] = useState<ReasoningEngineDescriptor[]>([]);
-  const [activeEngineId, setActiveEngineId] = useState<ReasoningEngineId>('gemini-4-hydrogen');
+  const [activeEngineId, setActiveEngineId] = useState<ReasoningEngineId>('gemini-3.5-flash-lite');
   const [connectionState, setConnectionState] = useState<LlmConnectionState | null>(null);
   const [switchReason, setSwitchReason] = useState('');
   const [isSwitchingEngine, setIsSwitchingEngine] = useState(false);
@@ -133,7 +133,7 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
   } | null>(null);
 
   // Continuity Verification state
-  const [verifyEngineA, setVerifyEngineA] = useState<ReasoningEngineId>('gemini-4-hydrogen');
+  const [verifyEngineA, setVerifyEngineA] = useState<ReasoningEngineId>('gemini-3.5-flash-lite');
   const [verifyEngineB, setVerifyEngineB] = useState<ReasoningEngineId>('deterministic-manifest-engine');
   const [verifyReport, setVerifyReport] = useState<ContinuityVerificationReport | null>(null);
   const [isRunningVerify, setIsRunningVerify] = useState(false);

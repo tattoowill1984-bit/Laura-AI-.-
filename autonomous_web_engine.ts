@@ -706,7 +706,7 @@ export async function autonomousSearch(
 
   // 3. Primary: Google Search Grounding via Gemini Client (cascading Primary -> Lite fallback)
   if (geminiClient && !isGeminiQuotaExhausted()) {
-    const searchModels = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
+    const searchModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
     let lastQuotaErr: unknown = null;
 
     for (const model of searchModels) {

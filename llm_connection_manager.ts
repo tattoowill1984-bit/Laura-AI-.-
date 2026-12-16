@@ -42,8 +42,8 @@ import {
 import { dispatchCompanionChatTool, COMPANION_CHAT_TOOL_DECLARATIONS } from './larua_control_bridge.js';
 
 const DEFAULT_FALLBACK_ORDER: ReasoningEngineId[] = [
-  'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
   'deterministic-manifest-engine'
 ];
 
@@ -254,7 +254,7 @@ export async function discoverAvailableModels(options: {
         // Skip deprecated 1.5 / 2.0 / unverified embedding-only names for chat engines
         if (/gemini-1\.5|gemini-2\.0|embedding|tts|transcribe|image|live/i.test(rawName)) continue;
         const mappedEngineId: ReasoningEngineId =
-          rawName === 'gemini-3.5-flash-lite' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
+          /^gemini-3\.5/i.test(rawName) ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
         geminiLiveListed = true;
         pushCandidate({
           candidateId: `gemini:${rawName}`,
@@ -280,7 +280,7 @@ export async function discoverAvailableModels(options: {
   }
 
   // Ensure standard active free-tier Gemini defaults are always represented in discovery catalog
-  for (const modelName of ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const) {
+  for (const modelName of ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const) {
     pushCandidate({
       candidateId: `gemini:${modelName}`,
       engineId: modelName,
@@ -951,8 +951,8 @@ export async function autoBootstrapConnectedLlm(options: {
 
   if (currentEngine === 'deterministic-manifest-engine' || currentHealth?.status !== 'connected') {
     const preferredOrder: ReasoningEngineId[] = [
-      'gemini-4-hydrogen',
-      'gemini-3.5-flash-lite'
+      'gemini-3.5-flash-lite',
+      'gemini-4-hydrogen'
     ];
     for (const candidateEngine of preferredOrder) {
       const h = hc.health[candidateEngine];

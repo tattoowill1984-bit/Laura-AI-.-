@@ -72,7 +72,13 @@ function inferReceiptCategory(actionType: ActionReceipt['actionType']): NonNulla
   if (actionType === 'autonomous_learning' || actionType === 'judgment_eval') {
     return 'internal_diagnostic';
   }
-  if (actionType === 'memory_write' || actionType === 'reminder_create' || actionType === 'reminder_update' || actionType === 'reminder_delete') {
+  if (
+    actionType === 'memory_write' ||
+    actionType === 'reminder_create' ||
+    actionType === 'reminder_update' ||
+    actionType === 'reminder_delete' ||
+    actionType === 'self_improvement'
+  ) {
     return 'workspace_mutation';
   }
   return 'external_action';

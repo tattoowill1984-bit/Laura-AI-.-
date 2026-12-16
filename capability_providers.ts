@@ -347,8 +347,8 @@ export function listCapabilityProviders(): CapabilityProviderDescriptor[] {
       envVarsRequired: ['GEMINI_API_KEY'],
       configured: hasGemini,
       defaultModels: {
-        text: 'gemini-4-hydrogen',
-        vision: 'gemini-4-hydrogen',
+        text: 'gemini-3.5-flash-lite',
+        vision: 'gemini-3.5-flash-lite',
         stt: 'gemini-3.5-transcribe',
         tts: 'gemini-3.8-flash-lite-tts',
         image_generation: 'gemini-3-pro-image'
@@ -653,7 +653,7 @@ export async function analyzeImageBufferWithProvider(
           throw new Error('GEMINI_API_KEY is not configured.');
         }
 
-        const geminiModels = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
+        const geminiModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
         let gemErr: unknown = null;
 
         for (const model of geminiModels) {

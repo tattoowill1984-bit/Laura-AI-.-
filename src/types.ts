@@ -127,7 +127,8 @@ export interface ActionReceipt {
     | 'vision_analyze'
     | 'audio_transcribe'
     | 'speech_synthesize'
-    | 'autonomous_learning';
+    | 'autonomous_learning'
+    | 'self_improvement';
   actor: string;
   capabilityUsed: string;
   riskLevel: 'low' | 'medium' | 'high';
@@ -375,6 +376,7 @@ export interface BoundedTask {
   stepsExecuted: number;
   steps: BoundedTaskStep[];
   authorizedScope?: AuthorizationScope;
+  authorizedByOwner?: boolean;
   stopReason?: string;
   finalSummary?: string;
   receiptIds: string[];
@@ -2298,6 +2300,187 @@ export interface BluetoothBridgeStatus {
     lastSeenAt: string;
   }>;
 }
+
+// -------------------------------------------------------------
+// 5-STAGE CLOSED-LOOP SELF-IMPROVEMENT ENGINE
+// -------------------------------------------------------------
+
+export type SelfImprovementStageName =
+  | 'self_observation'
+  | 'self_evaluation'
+  | 'improvement_proposal'
+  | 'controlled_modification'
+  | 'independent_verification';
+
+export type SelfImprovementTargetScope = 'code' | 'config' | 'operational_policy';
+
+export type SelfImprovementNoChangeReason =
+  | 'transient_or_below_threshold'
+  | 'intentional_guardrail'
+  | 'external_configuration_gap'
+  | 'already_mitigated'
+  | 'insufficient_evidence';
+
+export interface SelfObservationEvidenceItem {
+  source: 'action_receipt' | 'turn_reflection' | 'operational_outcome' | 'runtime_event' | 'command_failure';
+  id: string;
+  timestamp: string;
+  moduleOrCapability: string;
+  message: string;
+}
+
+export interface SelfObservationPattern {
+  id: string;
+  signature: string;
+  category: 'recurring_failure' | 'inefficiency' | 'limitation' | 'regression';
+  affectedModules: string[];
+  occurrenceCount: number;
+  successAfterLastFailure: boolean;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  sampleErrors: string[];
+  evidenceRefs: SelfObservationEvidenceItem[];
+  baselineFailureRate: number;
+  averageLatencyMs?: number;
+}
+
+export interface SelfEvaluationResult {
+  observationId: string;
+  signature: string;
+  decision: 'propose_change' | 'no_change';
+  noChangeReason?: SelfImprovementNoChangeReason;
+  isActualDefect: boolean;
+  confidence: number; // 0..1
+  rationale: string;
+  recommendedScope?: SelfImprovementTargetScope;
+  evaluatedAt: string;
+}
+
+export interface SelfImprovementFilePatch {
+  path: string;
+  content: string;
+  summary: string;
+}
+
+export interface OperationalPolicyTuning {
+  version: number;
+  updatedAt: string;
+  updatedBy: string;
+  retryBackoffBaseMs: number;
+  searchCacheTtlMs: number;
+  boundedStepTimeoutMs: number;
+  reflectionLookbackLimit: number;
+  minFailureRecurrenceForProposal: number;
+}
+
+export interface SelfImprovementProposal {
+  id: string;
+  observationId: string;
+  signature: string;
+  title: string;
+  rootCause: string;
+  researchNotes: string[];
+  implementationPlan: string[];
+  targetScope: SelfImprovementTargetScope;
+  targetPaths: string[];
+  filePatches?: SelfImprovementFilePatch[];
+  policyPatch?: Partial<Omit<OperationalPolicyTuning, 'version' | 'updatedAt' | 'updatedBy'>>;
+  verificationPlan: {
+    mode: 'command' | 'typecheck' | 'custom_verifier';
+    command?: string;
+    args?: string[];
+    expectedCriteria: string[];
+  };
+  boundaryCheck: {
+    allowed: boolean;
+    requiresExplicitApproval: boolean;
+    blockedReason?: string;
+  };
+  createdAt: string;
+}
+
+export interface SelfImprovementModificationSnapshot {
+  versionNumber: number;
+  appliedAt: string;
+  targetScope: SelfImprovementTargetScope;
+  fileBackups: Array<{
+    path: string;
+    backupId: string;
+    oldSha256?: string;
+    newSha256?: string;
+  }>;
+  previousPolicyState?: OperationalPolicyTuning;
+  newPolicyState?: OperationalPolicyTuning;
+}
+
+export interface SelfImprovementVerificationResult {
+  passed: boolean;
+  regressionDetected: boolean;
+  baselineSummary: string;
+  postChangeSummary: string;
+  baselineErrorCount: number;
+  postChangeErrorCount: number;
+  exitCode?: number;
+  stdoutExcerpt?: string;
+  stderrExcerpt?: string;
+  checksRun: Array<{ name: string; passed: boolean; detail: string }>;
+  verifiedAt: string;
+}
+
+export interface SelfImprovementStageLog {
+  stage: SelfImprovementStageName;
+  status: 'completed' | 'skipped' | 'stopped' | 'failed';
+  startedAt: string;
+  completedAt: string;
+  latencyMs: number;
+  summary: string;
+}
+
+export interface SelfImprovementCycleRecord {
+  id: string;
+  cycleNumber: number;
+  versionNumber: number;
+  startedAt: string;
+  completedAt: string;
+  status:
+    | 'no_change_decided'
+    | 'proposed_only'
+    | 'blocked_by_boundary'
+    | 'retained'
+    | 'reverted_on_regression'
+    | 'manually_reverted'
+    | 'failed';
+  stages: SelfImprovementStageLog[];
+  observationsCount: number;
+  selectedObservation?: SelfObservationPattern;
+  evaluation?: SelfEvaluationResult;
+  proposal?: SelfImprovementProposal;
+  modification?: SelfImprovementModificationSnapshot;
+  verification?: SelfImprovementVerificationResult;
+  rollbackResult?: {
+    performed: boolean;
+    success: boolean;
+    restoredPaths: string[];
+    error?: string;
+    revertedAt: string;
+  };
+  receiptId?: string;
+  summary: string;
+}
+
+export interface SelfImprovementState {
+  currentVersion: number;
+  totalCyclesRun: number;
+  totalNoChangeDecisions: number;
+  totalRetainedChanges: number;
+  totalRevertedChanges: number;
+  lastCycleAt?: string;
+  operationalPolicy: OperationalPolicyTuning;
+  observations: SelfObservationPattern[];
+  proposals: SelfImprovementProposal[];
+  cycles: SelfImprovementCycleRecord[];
+}
+
 
 
 

@@ -28,6 +28,7 @@ import {
   getInvestigations,
   addOrUpdateInvestigation,
   routePromptStrategy,
+  classifyTaskComplexity,
   updateNASModelScore,
   getNASTopModel,
   distillPostTrainingInsights,
@@ -137,6 +138,7 @@ import {
   PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
   UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
   AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
+  SELF_IMPROVEMENT_TOOL_DECLARATIONS,
   BLUETOOTH_TOOL_DECLARATIONS,
   TELEGRAM_TOOL_DECLARATIONS,
   dispatchChatAutonomyTool,
@@ -148,6 +150,13 @@ import {
   loadOrCreateBridgeTokens,
   authenticateToken
 } from './larua_control_bridge';
+import {
+  evaluateImprovementNeed,
+  loadSelfImprovementState,
+  observeOperationalEvidence,
+  rollbackImprovementCycle,
+  runSelfImprovementCycle
+} from './self_improvement_engine';
 import {
   buildAutonomousLearningPromptContext,
   deleteLearnedRule,
@@ -341,6 +350,7 @@ import {
 } from './llm_connection_manager';
 import {
   acknowledgeNotice,
+  acknowledgeAllNotices,
   buildAssistantBriefingPromptContext,
   cleanBogusFollowUpPollution,
   createCommitment,
@@ -703,8 +713,8 @@ if (process.env.NODE_ENV !== 'test') {
 }
 
 const ACTIVE_MODELS = [
-  'gemini-4-hydrogen',
-  'gemini-3.5-flash-lite'
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen'
 ];
 
 // Helper to extract clean user text from history
@@ -1700,7 +1710,9 @@ async function startServer() {
       }
 
       // 1. Dynamic Prompt & Routing Strategy
-      const promptStrategy = routePromptStrategy(prompt || '', Array.isArray(attachments) && attachments.length > 0);
+      const promptStrategy = routePromptStrategy(prompt || '', Array.isArray(attachments) && attachments.length > 0, {
+        specialistId: activeSpecialistId
+      });
       
       // 2. Multimodal Perception Pre-processor
       const perceptionPercepts = preprocessMultimodalPercepts(attachments);
@@ -2327,15 +2339,6 @@ Persistent Knowledge & Memory Principles:
             !/image|tts|transcribe|live|omni|embedding|2\.5|2\.0|1\.5/i.test(c.modelName)
         )
         .map((c) => c.modelName);
-      const candidateModels = resolveGeminiCandidateModels({
-        activeEngineProfile,
-        activeModelName: connState.activeModelName,
-        fallbackOrder: connState.fallbackOrder,
-        autoFallbackEnabled: connState.autoFallbackEnabled,
-        nasTopModel,
-        requestedEngineId,
-        discoveredModels: discoveredGeminiTextModels
-      });
       const providerFailures: ClassifiedProviderError[] = [];
       const nonTextAttachments = Array.isArray(attachments)
         ? attachments.filter((att: any) => {
@@ -2380,6 +2383,7 @@ Persistent Knowledge & Memory Principles:
         ...PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
         ...UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
         ...AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
+        ...SELF_IMPROVEMENT_TOOL_DECLARATIONS,
         ...BLUETOOTH_TOOL_DECLARATIONS
       ];
 
@@ -2395,6 +2399,36 @@ Persistent Knowledge & Memory Principles:
         allChatToolDeclarations,
         turnIntent.matchedToolNames
       );
+
+      const taskComplexity = classifyTaskComplexity({
+        prompt: prompt || '',
+        specialistId: activeSpecialistId,
+        toolCount: intentionalChatToolDeclarations.length,
+        hasAttachments: Array.isArray(attachments) && attachments.length > 0,
+        contradictionActive: Boolean(dialecticalProtocolUsed),
+        historyLength: Array.isArray(history) ? history.length : 0
+      });
+
+      const candidateModels = resolveGeminiCandidateModels({
+        activeEngineProfile,
+        activeModelName: connState.activeModelName,
+        fallbackOrder: connState.fallbackOrder,
+        autoFallbackEnabled: connState.autoFallbackEnabled,
+        nasTopModel,
+        requestedEngineId,
+        discoveredModels: discoveredGeminiTextModels,
+        prompt: prompt || '',
+        complexReasoning: taskComplexity.tier === 'complex',
+        specialistId: activeSpecialistId,
+        toolCount: intentionalChatToolDeclarations.length,
+        contradictionActive: Boolean(dialecticalProtocolUsed),
+        hasAttachments: Array.isArray(attachments) && attachments.length > 0
+      });
+      if (taskComplexity.tier === 'complex' && candidateModels[0] === 'gemini-4-hydrogen') {
+        turnActionsTaken.push(
+          `Escalated reasoning tier to Gemini 4 Hydrogen (${taskComplexity.reasons.join(', ')})`
+        );
+      }
 
       let createdBoundedTaskIdInTurn: string | undefined;
 
@@ -2463,23 +2497,126 @@ Persistent Knowledge & Memory Principles:
                 : {})
             },
             authorizedByUser: chatOwnerAuthorized,
+            explicitUserRequest: chatOwnerAuthorized,
             autoConfirmSafeOutbound: chatOwnerAuthorized && handsOffModeEnabled,
             source: actorLabel
           });
 
-          if (
-            chatOutboundPolicy.allowed &&
-            !preview.safety.sensitiveDisclosure &&
-            !preview.safety.invalidSyntax &&
-            (isTelegramTool || preview.safety.recipientResolved)
-          ) {
-            fc.args = {
-              ...fc.args,
-              ...(preview.exactParams.resolvedRecipient
-                ? { to: preview.exactParams.resolvedRecipient }
-                : {}),
-              confirmedExactParams: true
+          const hasAmbiguousMatches =
+            Array.isArray(preview.safety.ambiguousMatches) && preview.safety.ambiguousMatches.length > 1;
+          const recipientResolvedCleanly =
+            (isTelegramTool && Boolean(preview.exactParams.resolvedRecipient || fc.args?.to)) ||
+            (preview.safety.recipientResolved && !preview.safety.invalidSyntax && !hasAmbiguousMatches);
+
+          if (!chatOwnerAuthorized) {
+            const denyReceipt = recordActionReceipt({
+              actionType: channel === 'sms' ? 'sms_send' : 'email_send',
+              actor: actorLabel,
+              capabilityUsed: fc.name,
+              riskLevel: 'high',
+              reversible: false,
+              rawInput: {
+                to: preview.exactParams.resolvedRecipient || preview.exactParams.to,
+                subject: preview.exactParams.subject,
+                bodyLength: preview.exactParams.body.length
+              },
+              summary: `Blocked unauthenticated outbound ${channel} attempt`,
+              outcome: 'blocked',
+              reasonIfBlocked: 'Owner authorization required before dispatching or staging external communications.',
+              provenance: `${provenanceLabel} (fail-closed auth)`
+            });
+            turnToolsUsed.push(fc.name);
+            turnReceipts.push(denyReceipt);
+            const denyMsg = 'POLICY_DENIED: Owner authorization required before sending external messages.';
+            writeSSE({
+              type: 'tool_result',
+              tool: fc.name,
+              success: false,
+              data: { policyDenied: true, receiptId: denyReceipt.id },
+              error: denyMsg
+            });
+            return {
+              success: false,
+              error: denyMsg,
+              data: { policyDenied: true, receiptId: denyReceipt.id }
             };
+          } else if (handsOffModeEnabled) {
+            if (!recipientResolvedCleanly) {
+              const clarificationText = hasAmbiguousMatches
+                ? `I found multiple contacts matching "${preview.exactParams.to}": ${preview.safety.ambiguousMatches.join(', ')}. Which one did you mean?`
+                : `I couldn't resolve the recipient for this ${channel} message. Could you clarify their ${channel === 'email' ? 'email address' : isTelegramTool ? 'Telegram chat ID' : 'phone number'}?`;
+              writeSSE({
+                type: 'tool_result',
+                tool: fc.name,
+                success: false,
+                data: { recipientUnresolved: true, ambiguousMatches: preview.safety.ambiguousMatches },
+                error: clarificationText
+              });
+              return {
+                success: false,
+                error: clarificationText,
+                data: { recipientUnresolved: true }
+              };
+            }
+
+            if (chatOutboundPolicy.allowed && !preview.safety.sensitiveDisclosure) {
+              fc.args = {
+                ...fc.args,
+                ...(preview.exactParams.resolvedRecipient
+                  ? { to: preview.exactParams.resolvedRecipient }
+                  : {}),
+                confirmedExactParams: true
+              };
+            } else if (chatOutboundPolicy.decision === 'deny' || preview.safety.sensitiveDisclosure) {
+              // Denied by immutable guardrail: dispatchCompanionChatTool will record policy denial cleanly
+            } else {
+              // Approval required due to explicit immutable flag (e.g. unconfirmed financial commitment)
+              const proposal = {
+                id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+                channel,
+                action: preview.action,
+                exactParams: {
+                  ...preview.exactParams,
+                  ...(attachmentPayloads.length > 0 ? { attachmentPayloads } : {}),
+                  ...(effectiveProvider ? { provider: effectiveProvider } : {})
+                },
+                contextUsed: preview.contextUsed,
+                safety: preview.safety,
+                status: 'pending_approval' as const,
+                createdAt: new Date().toISOString()
+              };
+              const proposedReceipt = recordActionReceipt({
+                actionType: channel === 'sms' ? 'sms_send' : 'email_send',
+                actor: actorLabel,
+                capabilityUsed: fc.name,
+                riskLevel: 'high',
+                reversible: false,
+                rawInput: {
+                  to: preview.exactParams.resolvedRecipient || preview.exactParams.to,
+                  subject: preview.exactParams.subject,
+                  bodyLength: preview.exactParams.body.length
+                },
+                summary: `Prepared outbound ${channel} for exact-parameter user approval before sending`,
+                outcome: 'proposed',
+                provenance: `${provenanceLabel} (exact-parameter approval gate)`
+              });
+              turnToolsUsed.push(fc.name);
+              turnReceipts.push(proposedReceipt);
+              turnActionsTaken.push(`Prepared outbound ${channel} approval card for ${preview.exactParams.resolvedRecipient || preview.exactParams.to}`);
+              writeSSE({ type: 'outbound_approval_required', proposal });
+              writeSSE({
+                type: 'tool_result',
+                tool: fc.name,
+                success: false,
+                data: { requiresExactParamApproval: true, proposal, receiptId: proposedReceipt.id },
+                error: 'Exact-parameter user approval is required before sending outbound messages.'
+              });
+              return {
+                success: false,
+                error: 'APPROVAL_REQUIRED: Present the exact recipient, subject, body, and context used and ask the user to click Approve & Send in the card below.',
+                data: { requiresExactParamApproval: true, proposal, receiptId: proposedReceipt.id }
+              };
+            }
           } else {
             const proposal = {
               id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
@@ -2532,6 +2669,7 @@ Persistent Knowledge & Memory Principles:
         const dispatchRes = await dispatchCompanionChatTool(fc.name, fc.args, {
           geminiClient: ai,
           authorizedByUser: chatOwnerAuthorized,
+          explicitUserRequest: chatOwnerAuthorized,
           autoConfirmSafeOutbound: chatOwnerAuthorized && handsOffModeEnabled,
           source: actorLabel,
           googleAccessToken
@@ -2760,6 +2898,7 @@ Persistent Knowledge & Memory Principles:
             createdReminder: createdReminderRecord,
             savedMemories: earlySavedMemories,
             authorizedByUser: chatOwnerAuthorized,
+            explicitUserRequest: chatOwnerAuthorized,
             googleAccessToken,
             requireOutboundSendApproval: true,
             autoConfirmSafeOutbound: chatOwnerAuthorized && handsOffModeEnabled,
@@ -2821,7 +2960,7 @@ Persistent Knowledge & Memory Principles:
         });
         writeSSE({
           type: 'engine_failover',
-          from: candidateModels[0] || 'gemini-4-hydrogen',
+          from: candidateModels[0] || 'gemini-3.5-flash-lite',
           to: 'Larua Local Core',
           reason: msg
         });
@@ -2857,7 +2996,7 @@ Persistent Knowledge & Memory Principles:
           systemInstruction,
           temperature: promptStrategy.temperature,
           thinkingLevel:
-            activeSpecialistId === 'architect' && (prompt || '').length > 180
+            taskComplexity.tier === 'complex' || (activeSpecialistId === 'architect' && (prompt || '').length > 180)
               ? ThinkingLevel.MEDIUM
               : ThinkingLevel.LOW,
           isSearchInquiry,
@@ -2922,6 +3061,7 @@ Persistent Knowledge & Memory Principles:
             createdReminder: createdReminderRecord,
             savedMemories: earlySavedMemories,
             authorizedByUser: chatOwnerAuthorized,
+            explicitUserRequest: chatOwnerAuthorized,
             googleAccessToken,
             requireOutboundSendApproval: true,
             autoConfirmSafeOutbound: chatOwnerAuthorized && handsOffModeEnabled,
@@ -3185,7 +3325,7 @@ Persistent Knowledge & Memory Principles:
       // Emit the 6 Agent Pillars record strictly derived from live turn telemetry
       const cleanPrompt = (prompt || '').trim();
       const primaryGoal = cleanPrompt.length > 100 ? cleanPrompt.slice(0, 97) + '...' : cleanPrompt || 'Direct Autonomous Deliberation';
-      const activeEngineDisplay = successfulEngine || activeEngineProfile || 'gemini-4-hydrogen';
+      const activeEngineDisplay = successfulEngine || activeEngineProfile || 'gemini-3.5-flash-lite';
 
       if (isWebGroundingEngaged || accumulatedCitations.length > 0) {
         if (!turnToolsUsed.includes('googleSearch')) {
@@ -3412,6 +3552,7 @@ Persistent Knowledge & Memory Principles:
             /\b(?:create|start|launch|run|spin\s+up)\s+(?:a\s+)?(?:background|autonomous|bounded|multi-step)\s+task\b/i.test(prompt || '');
           extractAndTrackFollowUpsFromTurn(prompt || '', {
             autoPlanBoundedTask: isExplicitTaskRequest,
+            authorizedByOwner: chatOwnerAuthorized,
             alreadyCreatedReminder: Boolean(createdReminderRecord),
             alreadyCreatedTaskId: createdBoundedTaskIdInTurn
           });
@@ -4447,6 +4588,78 @@ Persistent Knowledge & Memory Principles:
       res.json({ success: true, state: loadAutonomousLearningState() });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to delete learned rule' });
+    }
+  });
+
+  // 5-Stage Closed-Loop Self-Improvement Endpoints
+  app.get('/api/self-improvement/state', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      const state = loadSelfImprovementState();
+      res.json({ success: true, state });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to load self-improvement state' });
+    }
+  });
+
+  app.post('/api/self-improvement/observe', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      const observations = observeOperationalEvidence();
+      const evaluations = observations.map((obs) => ({
+        observation: obs,
+        evaluation: evaluateImprovementNeed(obs)
+      }));
+      res.json({ success: true, observations, evaluations });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to observe operational evidence' });
+    }
+  });
+
+  app.post('/api/self-improvement/cycle', async (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Running a self-improvement cycle requires OPERATE authorization.'
+        });
+      }
+      const body = req.body || {};
+      const cycle = await runSelfImprovementCycle({
+        targetSignature: typeof body.targetSignature === 'string' ? body.targetSignature : undefined,
+        proposeOnly: typeof body.proposeOnly === 'boolean' ? body.proposeOnly : false,
+        policyPatch: body.policyPatch && typeof body.policyPatch === 'object' ? body.policyPatch : undefined,
+        explicitApproval: Boolean(body.explicitApproval),
+        geminiClient: getGenAI(),
+        actor: 'owner_api'
+      });
+      res.json({ success: true, cycle, state: loadSelfImprovementState() });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to run self-improvement cycle' });
+    }
+  });
+
+  app.post('/api/self-improvement/rollback/:id', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE')) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Reverting a self-improvement cycle requires OPERATE authorization.'
+        });
+      }
+      const result = rollbackImprovementCycle(req.params.id, { actor: 'owner_api' });
+      if (!result.success) {
+        return res.status(400).json({ success: false, error: result.error || 'Rollback failed' });
+      }
+      res.json({ success: true, cycle: result.cycle, state: loadSelfImprovementState() });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Failed to revert self-improvement cycle' });
     }
   });
 
@@ -6678,6 +6891,23 @@ Persistent Knowledge & Memory Principles:
       res.json({ success: true, notice: updated, briefing: getAssistantBriefingSnapshot() });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to update notice' });
+    }
+  });
+
+  app.post('/api/assistant/notices/ack-all', (req, res) => {
+    try {
+      if (!isAuthorizedCaller(req, 'OPERATE') && !isTrustedDevWorkspaceRequest(req)) {
+        return res.status(403).json({
+          success: false,
+          error: 'FORBIDDEN',
+          message: 'Acknowledging assistant notices requires OPERATE authorization or valid session.'
+        });
+      }
+      const action = req.body?.action === 'acknowledged' ? 'acknowledged' : 'dismissed';
+      const outcome = acknowledgeAllNotices(action, req.body?.customBaseDir);
+      res.json({ success: true, ...outcome, briefing: getAssistantBriefingSnapshot(req.body?.customBaseDir) });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to dismiss notices' });
     }
   });
 

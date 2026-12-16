@@ -536,22 +536,96 @@ export interface PromptStrategy {
   systemInstructionMod?: string;
 }
 
-export const PRIMARY_CLOUD_MODEL = 'gemini-4-hydrogen';
-export const FALLBACK_CLOUD_MODEL = 'gemini-3.5-flash-lite';
+export const PRIMARY_CLOUD_MODEL = 'gemini-3.5-flash-lite';
+export const FALLBACK_CLOUD_MODEL = 'gemini-4-hydrogen';
 const LEGACY_RETIRED_MODELS = new Set([
   'gemini-3.8-flash',
   'gemini-flash-latest',
   'gemini-3-flash-preview'
 ]);
 
-export function routePromptStrategy(prompt: string = '', hasAttachments: boolean = false): PromptStrategy {
+export interface TaskComplexityAssessment {
+  tier: 'standard' | 'complex';
+  recommendedEngine: 'gemini-3.5-flash-lite' | 'gemini-4-hydrogen';
+  reasons: string[];
+}
+
+const COMPLEX_REASONING_REGEX =
+  /\b(architect|architecture|refactor|debug|root cause|stack trace|algorithm|complexity|distributed|consensus|concurrency|race condition|deadlock|cryptograph|security audit|threat model|vulnerability|formal proof|theorem|mathematical|calculus|differential|matrix|optimize|benchmark|trade[- ]?offs?|compare and contrast|deep dive|multi[- ]step|step[- ]by[- ]step analysis|analyze .* codebase|implement .* system|self[- ]improv|self[- ]eval|dialectic|contradiction|arbitrat)\b/i;
+
+const CODE_SYNTAX_REGEX =
+  /```|\b(?:function|class|interface|export\s+(?:async\s+)?function|import\s+\{|SELECT\s+.+\s+FROM)\b/;
+
+export function classifyTaskComplexity(
+  options: {
+    prompt?: string;
+    specialistId?: string;
+    toolCount?: number;
+    hasAttachments?: boolean;
+    contradictionActive?: boolean;
+    historyLength?: number;
+  } = {}
+): TaskComplexityAssessment {
+  const prompt = String(options.prompt || '').trim();
+  const reasons: string[] = [];
+
+  if (options.specialistId && ['architect', 'researcher', 'critic', 'engineer'].includes(options.specialistId)) {
+    reasons.push(`specialist_mode:${options.specialistId}`);
+  }
+  if (options.contradictionActive) {
+    reasons.push('dialectical_contradiction_active');
+  }
+  if (typeof options.toolCount === 'number' && options.toolCount >= 4) {
+    reasons.push(`multi_tool_orchestration:${options.toolCount}`);
+  }
+  if (COMPLEX_REASONING_REGEX.test(prompt)) {
+    reasons.push('complex_reasoning_domain');
+  }
+  if (CODE_SYNTAX_REGEX.test(prompt)) {
+    reasons.push('code_or_structured_syntax');
+  }
+  if (prompt.length >= 450 || prompt.split('\n').filter((l) => l.trim().length > 0).length >= 6) {
+    reasons.push('multi_clause_dense_prompt');
+  }
+  if (
+    options.hasAttachments &&
+    prompt.length >= 120 &&
+    /\b(analy[sz]e|extract|compar|audit|verify|explain|summar)\b/i.test(prompt)
+  ) {
+    reasons.push('complex_multimodal_analysis');
+  }
+
+  const isComplex = reasons.length > 0;
+  return {
+    tier: isComplex ? 'complex' : 'standard',
+    recommendedEngine: isComplex ? FALLBACK_CLOUD_MODEL : PRIMARY_CLOUD_MODEL,
+    reasons
+  };
+}
+
+export function routePromptStrategy(
+  prompt: string = '',
+  hasAttachments: boolean = false,
+  options: {
+    specialistId?: string;
+    toolCount?: number;
+    contradictionActive?: boolean;
+  } = {}
+): PromptStrategy {
   const lower = prompt.toLowerCase();
-  
+  const complexity = classifyTaskComplexity({
+    prompt,
+    hasAttachments,
+    specialistId: options.specialistId,
+    toolCount: options.toolCount,
+    contradictionActive: options.contradictionActive
+  });
+
   if (hasAttachments || /image|photo|picture|audio|sound|file|pdf|doc/i.test(lower)) {
     return {
       name: 'Multimodal File Perception',
       domain: 'perception',
-      primaryModel: PRIMARY_CLOUD_MODEL,
+      primaryModel: complexity.recommendedEngine,
       temperature: 0.3,
       systemInstructionMod: 'Focus on extracting visual, auditory, and structural details from attached files.'
     };
@@ -561,7 +635,7 @@ export function routePromptStrategy(prompt: string = '', hasAttachments: boolean
     return {
       name: 'Google Search Grounding',
       domain: 'grounding',
-      primaryModel: PRIMARY_CLOUD_MODEL,
+      primaryModel: complexity.recommendedEngine,
       temperature: 0.2,
       systemInstructionMod: 'Prioritize precise factual accuracy and live web search citations.'
     };
@@ -571,9 +645,20 @@ export function routePromptStrategy(prompt: string = '', hasAttachments: boolean
     return {
       name: 'System Diagnostics & Posture',
       domain: 'governance',
-      primaryModel: PRIMARY_CLOUD_MODEL,
+      primaryModel: complexity.recommendedEngine,
       temperature: 0.1,
       systemInstructionMod: 'Report exact system telemetry, memory counts, and operational health.'
+    };
+  }
+
+  if (complexity.tier === 'complex') {
+    return {
+      name: 'Hydrogen Complex Reasoning',
+      domain: 'reasoning',
+      primaryModel: FALLBACK_CLOUD_MODEL,
+      temperature: 0.4,
+      systemInstructionMod:
+        'Apply rigorous multi-step verification, architectural precision, and grounded evidence for complex reasoning.'
     };
   }
 

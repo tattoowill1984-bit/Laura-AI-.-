@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ThinkingLevel } from '@google/genai';
 import {
   routePromptStrategy,
+  classifyTaskComplexity,
   getNASFitnessScores,
   getNASTopModel,
   updateNASModelScore,
@@ -19,6 +21,8 @@ import {
 } from '../gemini_quota_guard.js';
 import {
   executeSwappableReasoningTurn,
+  executeGeminiStreamingTurn,
+  resolveGeminiCandidateModels,
   listReasoningEngines
 } from '../swappable_engine.js';
 import {
@@ -45,19 +49,22 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
     } catch {}
   });
 
-  it('1. Sovereign Spine routes all domains to active gemini-4-hydrogen and rejects retired models', () => {
-    assert.equal(PRIMARY_CLOUD_MODEL, 'gemini-4-hydrogen');
-    assert.equal(FALLBACK_CLOUD_MODEL, 'gemini-3.5-flash-lite');
+  it('1. Sovereign Spine routes standard tasks to gemini-3.5-flash-lite and escalates complex reasoning to gemini-4-hydrogen', () => {
+    assert.equal(PRIMARY_CLOUD_MODEL, 'gemini-3.5-flash-lite');
+    assert.equal(FALLBACK_CLOUD_MODEL, 'gemini-4-hydrogen');
 
     for (const [prompt, hasAtt] of [
       ['Inspect this image attachment', true],
       ['Search for the latest benchmarks today', false],
       ['Check system health and memory diagnostics', false],
-      ['Analyze a complex distributed systems trade-off', false]
+      ['Send me a quick reminder for 5pm', false]
     ] as const) {
       const strat = routePromptStrategy(prompt, hasAtt);
-      assert.equal(strat.primaryModel, 'gemini-4-hydrogen');
+      assert.equal(strat.primaryModel, 'gemini-3.5-flash-lite');
     }
+
+    const complexStrat = routePromptStrategy('Analyze a complex distributed systems trade-off', false);
+    assert.equal(complexStrat.primaryModel, 'gemini-4-hydrogen');
 
     updateNASModelScore('gemini-3.8-flash', 120, true);
     const scores = getNASFitnessScores();
@@ -329,5 +336,75 @@ describe('Restored 4-Tier Engine & Fallback Cascade Suite', () => {
 
     const engines = listReasoningEngines();
     assert.equal(JSON.stringify(engines).includes(fakeToken), false);
+  });
+
+  it('12. Automatically routes standard tasks to Gemini 3.5 and escalates to Hydrogen on complex reasoning or unreliable 3.5 execution', async () => {
+    // 1. Standard conversational prompt uses Gemini 3.5 first with Hydrogen right behind as fallback
+    const stdComplexity = classifyTaskComplexity({ prompt: 'Remind me to buy milk at 5pm' });
+    assert.equal(stdComplexity.tier, 'standard');
+    assert.equal(stdComplexity.recommendedEngine, 'gemini-3.5-flash-lite');
+
+    const stdCandidates = resolveGeminiCandidateModels({
+      activeEngineProfile: 'gemini-3.5-flash-lite',
+      activeModelName: 'gemini-3.5-flash-lite',
+      fallbackOrder: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'deterministic-manifest-engine'],
+      autoFallbackEnabled: true,
+      prompt: 'Remind me to buy milk at 5pm'
+    });
+    assert.equal(stdCandidates[0], 'gemini-3.5-flash-lite');
+    assert.equal(stdCandidates[1], 'gemini-4-hydrogen');
+
+    // 2. Complex architectural / code / debugging prompt escalates directly to Hydrogen
+    const complexComplexity = classifyTaskComplexity({
+      prompt: 'Architect a distributed consensus deadlock recovery protocol and refactor our concurrency lock manager'
+    });
+    assert.equal(complexComplexity.tier, 'complex');
+    assert.equal(complexComplexity.recommendedEngine, 'gemini-4-hydrogen');
+
+    const complexCandidates = resolveGeminiCandidateModels({
+      activeEngineProfile: 'gemini-3.5-flash-lite',
+      activeModelName: 'gemini-3.5-flash-lite',
+      fallbackOrder: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'deterministic-manifest-engine'],
+      autoFallbackEnabled: true,
+      prompt: 'Architect a distributed consensus deadlock recovery protocol and refactor our concurrency lock manager'
+    });
+    assert.equal(complexCandidates[0], 'gemini-4-hydrogen');
+    assert.equal(complexCandidates[1], 'gemini-3.5-flash-lite');
+
+    // 3. When Gemini 3.5 fails on an action-tool call, do NOT strip tools; escalate with full tools to Hydrogen
+    const called: Array<{ model: string; hasTools: boolean }> = [];
+    const mockAi: any = {
+      models: {
+        generateContentStream: async (req: any) => {
+          const hasTools = Array.isArray(req.config?.tools) && req.config.tools.length > 0;
+          called.push({ model: req.model, hasTools });
+          if (req.model === 'gemini-3.5-flash-lite') {
+            throw new Error('Malformed function call from lightweight model');
+          }
+          return (async function* () {
+            yield { text: 'Executed reliably with Hydrogen and tools intact.' };
+          })();
+        }
+      }
+    };
+
+    const res = await executeGeminiStreamingTurn({
+      ai: mockAi,
+      candidateModels: stdCandidates,
+      baseContents: [{ role: 'user', parts: [{ text: 'Send me a Telegram update' }] }],
+      systemInstruction: 'Test',
+      temperature: 0.7,
+      thinkingLevel: ThinkingLevel.LOW,
+      isSearchInquiry: false,
+      tools: [{ functionDeclarations: [{ name: 'larua_telegram_send', description: 'Send Telegram message' }] }],
+      executeTool: async () => ({ success: true })
+    });
+
+    assert.equal(res.streamedSuccessfully, true);
+    assert.equal(res.successfulEngine, 'gemini-4-hydrogen');
+    assert.deepEqual(called, [
+      { model: 'gemini-3.5-flash-lite', hasTools: true },
+      { model: 'gemini-4-hydrogen', hasTools: true }
+    ]);
   });
 });

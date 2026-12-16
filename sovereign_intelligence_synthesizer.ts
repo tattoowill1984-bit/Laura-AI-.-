@@ -62,6 +62,7 @@ export interface SovereignSynthesisContext {
   } | null;
   savedMemories?: Array<{ key: string; content: string }>;
   authorizedByUser?: boolean;
+  explicitUserRequest?: boolean;
   googleAccessToken?: string;
   requireOutboundSendApproval?: boolean;
   autoConfirmSafeOutbound?: boolean;
@@ -267,6 +268,58 @@ function matchDeterministicToolIntent(prompt: string): DeterministicRouteMatch |
     return { toolName: 'larua_search_memory', args: { query: memSearchMatch[1].trim(), limit: 8 } };
   }
 
+  if (/^(?:telegram|tg)\s+status$/i.test(trimmed)) {
+    return { toolName: 'larua_telegram_manage', args: { action: 'status' } };
+  }
+  if (/^(?:telegram|tg)\s+history$/i.test(trimmed)) {
+    return { toolName: 'larua_telegram_manage', args: { action: 'history' } };
+  }
+  if (/^(?:check|poll|sync)\s+(?:my\s+)?telegram$/i.test(trimmed)) {
+    return { toolName: 'larua_telegram_manage', args: { action: 'poll' } };
+  }
+
+  // Explicit & natural Telegram sends
+  const telegramSendExplicitMatch = rawTrimmed.match(
+    /^(?:(?:hey\s+)?larua[,:\s]+)?(?:can you\s+|please\s+)?(?:send\s+(?:an?\s+)?(?:telegram(?:\s+message)?|message)|message|ping)\s+(?:to\s+)?([^\s:]+)\s*(?:on|via|through|over)\s+telegram\s*:\s*([\s\S]+)$/i
+  );
+  if (telegramSendExplicitMatch && telegramSendExplicitMatch[1] && telegramSendExplicitMatch[2].trim()) {
+    return {
+      toolName: 'larua_telegram_send',
+      args: { to: telegramSendExplicitMatch[1].trim(), body: telegramSendExplicitMatch[2].trim() }
+    };
+  }
+
+  const telegramMeMatch = rawTrimmed.match(
+    /^(?:(?:hey\s+)?larua[,:\s]+)?(?:can you\s+|please\s+)?(?:send\s+(?:an?\s+)?(?:message|telegram(?:\s+message)?)\s+(?:to\s+)?(?:me|myself|owner)\s+(?:through|on|via|over)\s+telegram|message\s+(?:me|myself|owner)\s+(?:through|on|via|over)\s+telegram|telegram\s+(?:me|myself|owner))(?:\s*[:,\-]\s*|\s+(?:saying|with|that)\s+|\s+)?([\s\S]*)$/i
+  );
+  if (telegramMeMatch) {
+    const rawBody = (telegramMeMatch[1] || '').trim();
+    const cleanBody = rawBody
+      ? (/^just\s+something\s+simple\.?$/i.test(rawBody) ? 'Hello from Larua!' : rawBody)
+      : 'Hello from Larua!';
+    return {
+      toolName: 'larua_telegram_send',
+      args: { to: 'owner', body: cleanBody }
+    };
+  }
+
+  const telegramGeneralSendMatch = rawTrimmed.match(
+    /^(?:(?:hey\s+)?larua[,:\s]+)?(?:can you\s+|please\s+)?(?:send\s+(?:an?\s+)?(?:message|telegram(?:\s+message)?)\s+(?:to\s+)?([^\s:]+)\s+(?:through|on|via|over)\s+telegram|telegram\s+([^\s:]+))(?:\s*[:,\-]\s*|\s+(?:saying|with|that)\s+|\s+)?([\s\S]*)$/i
+  );
+  if (telegramGeneralSendMatch) {
+    const target = (telegramGeneralSendMatch[1] || telegramGeneralSendMatch[2] || '').trim();
+    const rawBody = (telegramGeneralSendMatch[3] || '').trim();
+    const cleanBody = rawBody
+      ? (/^just\s+something\s+simple\.?$/i.test(rawBody) ? 'Hello from Larua!' : rawBody)
+      : 'Hello from Larua!';
+    if (target) {
+      return {
+        toolName: 'larua_telegram_send',
+        args: { to: target, body: cleanBody }
+      };
+    }
+  }
+
   if (/^(?:sms|android(?:\s+companion)?)\s+status$/i.test(trimmed)) {
     return { toolName: 'larua_sms_manage', args: { action: 'status' } };
   }
@@ -278,6 +331,12 @@ function matchDeterministicToolIntent(prompt: string): DeterministicRouteMatch |
   }
   if (/^(?:sms|text)\s+history$/i.test(trimmed)) {
     return { toolName: 'larua_sms_manage', args: { action: 'history' } };
+  }
+  const smsMeMatch = rawTrimmed.match(
+    /^(?:(?:hey\s+)?larua[,:\s]+)?(?:can you\s+|please\s+)?(?:send\s+(?:an?\s+)?(?:sms|text)(?:\s+(?:message)?)?\s+(?:to\s+)?(?:me|myself|owner)|text\s+(?:me|myself|owner))(?:\s*[:,\-]\s*|\s+(?:saying|that|with)\s+|\s+)([\s\S]+)$/i
+  );
+  if (smsMeMatch && smsMeMatch[1].trim()) {
+    return { toolName: 'larua_sms_manage', args: { action: 'send', to: 'owner', body: smsMeMatch[1].trim() } };
   }
   const smsSendMatch = rawTrimmed.match(/^(?:(?:hey\s+)?larua[,:\s]+)?(?:can you\s+|please\s+)?(?:send\s+(?:an?\s+)?(?:sms|text)|text)\s+(?:to\s+)?([^\s:]+)\s*:\s*([\s\S]+)$/i);
   if (smsSendMatch && smsSendMatch[1] && smsSendMatch[2].trim()) {
@@ -303,6 +362,20 @@ function matchDeterministicToolIntent(prompt: string): DeterministicRouteMatch |
   const emailSearchMatch = trimmed.match(/^search\s+(?:my\s+)?(?:email|emails|gmail)\s+(?:for\s+)?(.+)$/i);
   if (emailSearchMatch && emailSearchMatch[1].trim()) {
     return { toolName: 'larua_email_manage', args: { action: 'search', query: emailSearchMatch[1].trim(), maxResults: 10 } };
+  }
+  const emailColonMatch = rawTrimmed.match(
+    /^(?:(?:hey\s+)?larua[,:\s]+)?(?:can you\s+|please\s+)?(send|draft)\s+(?:an?\s+)?email\s+(?:to\s+)?([^\s:]+)\s*:\s*([\s\S]+)$/i
+  );
+  if (emailColonMatch && emailColonMatch[2] && emailColonMatch[3].trim()) {
+    return {
+      toolName: 'larua_email_manage',
+      args: {
+        action: emailColonMatch[1].toLowerCase() === 'draft' ? 'draft' : 'send',
+        to: emailColonMatch[2].trim(),
+        subject: 'Message from Larua',
+        body: emailColonMatch[3].trim()
+      }
+    };
   }
   const emailSendMatch = rawTrimmed.match(/^(?:(?:hey\s+)?larua[,:\s]+)?(?:can you\s+|please\s+)?(send|draft)\s+(?:an?\s+)?email\s+to\s+([^\s]+)\s+subject\s+([^:]+)\s*:\s*([\s\S]+)$/i);
   if (emailSendMatch) {
@@ -729,17 +802,29 @@ export async function synthesizeSovereignIntelligenceResponse(
 
   const toolIntent = singleToolIntent;
   if (toolIntent) {
+    const isTelegramTool =
+      toolIntent.toolName === 'larua_telegram_send' ||
+      toolIntent.toolName === 'larua_telegram_manage';
     const isOutboundSendIntent =
       (toolIntent.toolName === 'larua_email_manage' &&
         ['send', 'reply'].includes(String(toolIntent.args?.action || ''))) ||
-      (toolIntent.toolName === 'larua_sms_manage' && String(toolIntent.args?.action || '') === 'send');
+      ((toolIntent.toolName === 'larua_sms_manage' || toolIntent.toolName === 'larua_telegram_manage') &&
+        String(toolIntent.args?.action || '') === 'send') ||
+      toolIntent.toolName === 'larua_telegram_send';
+
+    let resolvedPreview: any = undefined;
 
     if (
       isOutboundSendIntent &&
       context?.requireOutboundSendApproval &&
       toolIntent.args?.confirmedExactParams !== true
     ) {
-      const channel = toolIntent.toolName === 'larua_sms_manage' ? 'sms' : 'email';
+      const channel = toolIntent.toolName === 'larua_sms_manage' || isTelegramTool ? 'sms' : 'email';
+      const effectiveProvider = isTelegramTool
+        ? 'telegram'
+        : toolIntent.args?.provider === 'android' || toolIntent.args?.provider === 'telegram'
+        ? toolIntent.args.provider
+        : undefined;
       const rawAttachments = Array.isArray(toolIntent.args?.attachments) ? toolIntent.args.attachments : [];
       const attachmentNames = rawAttachments
         .map((a: any) => (typeof a === 'string' ? a : typeof a?.filename === 'string' ? a.filename : ''))
@@ -755,102 +840,133 @@ export async function synthesizeSovereignIntelligenceResponse(
       const preview = await buildScopedCommunicationContext({
         channel,
         action: toolIntent.args?.action === 'reply' ? 'reply' : 'send',
-        to: String(toolIntent.args?.to || ''),
+        to: String(toolIntent.args?.to || (isTelegramTool ? 'owner' : '')),
         subject: typeof toolIntent.args?.subject === 'string' ? toolIntent.args.subject : undefined,
         body: String(toolIntent.args?.body || ''),
         threadId: typeof toolIntent.args?.threadId === 'string' ? toolIntent.args.threadId : undefined,
         inReplyTo: typeof toolIntent.args?.inReplyTo === 'string' ? toolIntent.args.inReplyTo : undefined,
         attachments: attachmentNames,
         accessToken: context?.googleAccessToken,
+        preferredProvider: effectiveProvider,
         recentConversationMessages: context?.history,
         customBaseDir: context?.diagnosticContext?.customBaseDir
       });
+      resolvedPreview = preview;
+
       const outboundPolicyEval = evaluateToolExecutionPolicy({
         toolName: toolIntent.toolName,
         toolArgs: {
           ...toolIntent.args,
-          to: preview.exactParams.resolvedRecipient || preview.exactParams.to
+          ...(preview.exactParams.resolvedRecipient
+            ? { to: preview.exactParams.resolvedRecipient }
+            : isTelegramTool
+            ? { to: String(toolIntent.args?.to || 'owner') }
+            : {})
         },
         authorizedByUser: context?.authorizedByUser === true,
+        explicitUserRequest:
+          context?.explicitUserRequest ??
+          (context?.authorizedByUser === true &&
+            context?.autoConfirmSafeOutbound !== false &&
+            !context?.requireOutboundSendApproval),
         autoConfirmSafeOutbound: Boolean(context?.autoConfirmSafeOutbound),
         authorizedScope: context?.authorizedScope,
         confirmedFinancialCommitment: context?.confirmedFinancialCommitment,
         source: 'tier4_deterministic_router',
         customBaseDir: context?.diagnosticContext?.customBaseDir
       });
+
+      const hasAmbiguousMatches =
+        Array.isArray(preview.safety.ambiguousMatches) && preview.safety.ambiguousMatches.length > 1;
+      const recipientResolvedCleanly =
+        (isTelegramTool && Boolean(preview.exactParams.resolvedRecipient || toolIntent.args?.to)) ||
+        (preview.safety.recipientResolved && !preview.safety.invalidSyntax && !hasAmbiguousMatches);
+
       if (
         outboundPolicyEval.allowed &&
-        preview.safety.recipientResolved &&
-        !preview.safety.invalidSyntax &&
+        recipientResolvedCleanly &&
         !preview.safety.sensitiveDisclosure
       ) {
         toolIntent.args = {
           ...toolIntent.args,
-          to: preview.exactParams.resolvedRecipient || preview.exactParams.to,
+          ...(preview.exactParams.resolvedRecipient ? { to: preview.exactParams.resolvedRecipient } : {}),
           confirmedExactParams: true
         };
+      } else if (
+        context?.authorizedByUser &&
+        context?.autoConfirmSafeOutbound &&
+        !recipientResolvedCleanly &&
+        !preview.safety.sensitiveDisclosure
+      ) {
+        const clarificationText = hasAmbiguousMatches
+          ? `I found multiple contacts matching "${preview.exactParams.to}": ${preview.safety.ambiguousMatches.join(', ')}. Which one did you mean?`
+          : `I couldn't resolve the recipient for this ${channel} message. Could you clarify their ${channel === 'email' ? 'email address' : isTelegramTool ? 'Telegram chat ID' : 'phone number'}?`;
+        return clarificationText;
       } else {
-      const proposal = {
-        id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
-        channel,
-        action: preview.action,
-        exactParams: {
-          ...preview.exactParams,
-          ...(attachmentPayloads.length > 0 ? { attachmentPayloads } : {}),
-          ...(toolIntent.args?.provider === 'android' || toolIntent.args?.provider === 'telegram'
-            ? { provider: toolIntent.args.provider }
-            : {})
-        },
-        contextUsed: preview.contextUsed,
-        safety: preview.safety,
-        status: 'pending_approval' as const,
-        createdAt: new Date().toISOString()
-      };
-      const receipt = recordActionReceipt({
-        actionType: channel === 'sms' ? 'sms_send' : 'email_send',
-        actor: 'larua-tier4-bridge',
-        capabilityUsed: toolIntent.toolName,
-        riskLevel: 'high',
-        reversible: false,
-        rawInput: {
-          to: preview.exactParams.resolvedRecipient || preview.exactParams.to,
-          subject: preview.exactParams.subject,
-          bodyLength: preview.exactParams.body.length
-        },
-        summary: `Prepared outbound ${channel} for exact-parameter user approval before sending`,
-        outcome: 'proposed',
-        provenance: 'Tier 4 exact-parameter send approval gate',
-        customBaseDir: context?.diagnosticContext?.customBaseDir
-      });
-      try {
-        context?.onOutboundApprovalRequired?.(proposal);
-      } catch {
-        // ignore observer errors
-      }
-      const recipientDisplay = preview.exactParams.recipientName
-        ? `${preview.exactParams.recipientName} (${preview.exactParams.resolvedRecipient || preview.exactParams.to})`
-        : preview.exactParams.resolvedRecipient || preview.exactParams.to;
-      const warningsLine =
-        preview.safety.warnings.length > 0
-          ? `\n- **Checks:** ${preview.safety.warnings.join(' | ')}`
-          : '';
-      return [
-        `I prepared this outbound **${channel === 'email' ? 'Email' : 'SMS'}** and paused before sending so you can review the exact details:`,
-        `- **To:** ${recipientDisplay}`,
-        ...(channel === 'email' ? [`- **Subject:** ${preview.exactParams.subject || '(No Subject)'}`] : []),
-        `- **Body:** ${preview.exactParams.body}`,
-        `- **Context used:** ${preview.contextUsed.relevantMemories.length} matching memor${
-          preview.contextUsed.relevantMemories.length === 1 ? 'y' : 'ies'
-        }, ${preview.contextUsed.threadMessages.length} thread message(s), ${
-          preview.contextUsed.priorConversationTurns.length
-        } recent conversation turn(s)${warningsLine}`,
-        `\nUse **Approve & Send** below to dispatch it (ActionReceipt \`${receipt.id}\`).`
-      ].join('\n');
+        const proposal = {
+          id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+          channel,
+          action: preview.action,
+          exactParams: {
+            ...preview.exactParams,
+            ...(attachmentPayloads.length > 0 ? { attachmentPayloads } : {}),
+            ...(effectiveProvider ? { provider: effectiveProvider } : {})
+          },
+          contextUsed: preview.contextUsed,
+          safety: preview.safety,
+          status: 'pending_approval' as const,
+          createdAt: new Date().toISOString()
+        };
+        const receipt = recordActionReceipt({
+          actionType: channel === 'sms' ? 'sms_send' : 'email_send',
+          actor: 'larua-tier4-bridge',
+          capabilityUsed: toolIntent.toolName,
+          riskLevel: 'high',
+          reversible: false,
+          rawInput: {
+            to: preview.exactParams.resolvedRecipient || preview.exactParams.to,
+            subject: preview.exactParams.subject,
+            bodyLength: preview.exactParams.body.length
+          },
+          summary: `Prepared outbound ${channel} for exact-parameter user approval before sending`,
+          outcome: 'proposed',
+          provenance: 'Tier 4 exact-parameter send approval gate',
+          customBaseDir: context?.diagnosticContext?.customBaseDir
+        });
+        try {
+          context?.onOutboundApprovalRequired?.(proposal);
+        } catch {
+          // ignore observer errors
+        }
+        const recipientDisplay = preview.exactParams.recipientName
+          ? `${preview.exactParams.recipientName} (${preview.exactParams.resolvedRecipient || preview.exactParams.to})`
+          : preview.exactParams.resolvedRecipient || preview.exactParams.to;
+        const warningsLine =
+          preview.safety.warnings.length > 0
+            ? `\n- **Checks:** ${preview.safety.warnings.join(' | ')}`
+            : '';
+        return [
+          `I prepared this outbound **${channel === 'email' ? 'Email' : isTelegramTool ? 'Telegram message' : 'SMS'}** and paused before sending so you can review the exact details:`,
+          `- **To:** ${recipientDisplay}`,
+          ...(channel === 'email' ? [`- **Subject:** ${preview.exactParams.subject || '(No Subject)'}`] : []),
+          `- **Body:** ${preview.exactParams.body}`,
+          `- **Context used:** ${preview.contextUsed.relevantMemories.length} matching memor${
+            preview.contextUsed.relevantMemories.length === 1 ? 'y' : 'ies'
+          }, ${preview.contextUsed.threadMessages.length} thread message(s), ${
+            preview.contextUsed.priorConversationTurns.length
+          } recent conversation turn(s)${warningsLine}`,
+          `\nUse **Approve & Send** below to dispatch it (ActionReceipt \`${receipt.id}\`).`
+        ].join('\n');
       }
     }
 
     const result = await dispatchCompanionChatTool(toolIntent.toolName, toolIntent.args, {
       authorizedByUser: context?.authorizedByUser === true,
+      explicitUserRequest:
+        context?.explicitUserRequest ??
+        (context?.authorizedByUser === true &&
+          context?.autoConfirmSafeOutbound !== false &&
+          !context?.requireOutboundSendApproval),
       autoConfirmSafeOutbound: context?.autoConfirmSafeOutbound,
       authorizedScope: context?.authorizedScope,
       confirmedFinancialCommitment: context?.confirmedFinancialCommitment,
@@ -917,6 +1033,26 @@ export async function synthesizeSovereignIntelligenceResponse(
       }
       if (result.data.deduplicated) commHighlights.push('deduplicated: `true`');
     }
+
+    // Provide natural, clean messaging with verified receipt metadata for routine external communications
+    if (result.success && isOutboundSendIntent) {
+      const dest = String(result.data?.to || toolIntent.args?.to || (isTelegramTool ? 'you' : 'the recipient'));
+      const leadLine = isTelegramTool
+        ? `I've sent that message to you on Telegram.${result.data?.messageId ? ` (Message ID \`${result.data.messageId}\`)` : ''}`
+        : toolIntent.toolName === 'larua_sms_manage'
+        ? `I've sent that text message to ${dest}.`
+        : `I've sent the email to ${dest}.`;
+      return [
+        leadLine,
+        `**Tool:** \`${toolIntent.toolName}\` · **ActionReceipt:** \`${receipt.id}\`${commHighlights.length > 0 ? ` — ${commHighlights.join(', ')}` : ''}`
+      ].join('\n');
+    } else if (!result.success && isOutboundSendIntent) {
+      if (isTelegramTool) {
+        return `I couldn't send the Telegram message: ${result.error || 'delivery failed'}. (Please ensure your Telegram bot token and default chat ID are configured in Settings).`;
+      }
+      return `Failed to dispatch communication via \`${toolIntent.toolName}\`: ${result.error || 'execution error'}.`;
+    }
+
     return [
       result.success
         ? `**Executed deterministically (Tier 4 Bridge):** \`${toolIntent.toolName}\``

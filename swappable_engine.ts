@@ -15,6 +15,7 @@ import {
 } from './open_memory_store.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { sanitizeMemoryContent } from './larua_memory_engine.js';
+import { classifyTaskComplexity } from './sovereign_spine.js';
 import {
   classifyProviderError,
   getLastGeminiProviderStatus,
@@ -31,14 +32,14 @@ import {
 } from './gemini_quota_guard.js';
 
 export const VALID_REASONING_ENGINES: ReasoningEngineId[] = [
-  'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
   'deterministic-manifest-engine'
 ];
 
 export function normalizeLegacyEngineId(raw: unknown): ReasoningEngineId | undefined {
   if (raw === 'gemini-3.1-flash-lite') return 'gemini-3.5-flash-lite';
-  if (raw === 'local-openai-compatible') return 'gemini-4-hydrogen';
+  if (raw === 'local-openai-compatible') return 'gemini-3.5-flash-lite';
   if (typeof raw === 'string' && VALID_REASONING_ENGINES.includes(raw as ReasoningEngineId)) {
     return raw as ReasoningEngineId;
   }
@@ -139,18 +140,18 @@ export function listReasoningEngines(): ReasoningEngineDescriptor[] {
 
   return [
     {
-      id: 'gemini-4-hydrogen',
-      label: 'Gemini 4 Hydrogen (Cloud Primary)',
+      id: 'gemini-3.5-flash-lite',
+      label: 'Gemini 3.5 Flash Lite (Cloud Primary)',
       providerType: 'cloud_gemini',
-      modelName: 'gemini-4-hydrogen',
+      modelName: 'gemini-3.5-flash-lite',
       available: hasGeminiKey && !geminiQuotaExhausted,
       availabilityReason: geminiAvailabilityReason
     },
     {
-      id: 'gemini-3.5-flash-lite',
-      label: 'Gemini 3.5 Flash Lite (Cloud Fast)',
+      id: 'gemini-4-hydrogen',
+      label: 'Gemini 4 Hydrogen (Cloud Fallback)',
       providerType: 'cloud_gemini',
-      modelName: 'gemini-3.5-flash-lite',
+      modelName: 'gemini-4-hydrogen',
       available: hasGeminiKey && !geminiQuotaExhausted,
       availabilityReason: geminiAvailabilityReason
     },
@@ -168,7 +169,7 @@ export function listReasoningEngines(): ReasoningEngineDescriptor[] {
 export function getActiveReasoningEngineId(customBaseDir?: string): ReasoningEngineId {
   const windowState = getWorkingWindow(customBaseDir);
   const candidate = normalizeLegacyEngineId(windowState.activeEngineId);
-  return candidate || 'gemini-4-hydrogen';
+  return candidate || 'gemini-3.5-flash-lite';
 }
 
 export function switchActiveReasoningEngine(
@@ -351,10 +352,16 @@ export function resolveGeminiCandidateModels(options: {
   nasTopModel?: string;
   requestedEngineId?: string;
   discoveredModels?: string[];
+  prompt?: string;
+  complexReasoning?: boolean;
+  specialistId?: string;
+  toolCount?: number;
+  contradictionActive?: boolean;
+  hasAttachments?: boolean;
 }): string[] {
   const defaultModels = [
-    'gemini-4-hydrogen',
     'gemini-3.5-flash-lite',
+    'gemini-4-hydrogen',
     'gemini-3.5-flash',
     'gemini-3.6-flash'
   ];
@@ -368,12 +375,35 @@ export function resolveGeminiCandidateModels(options: {
 
   const normalizedRequested = normalizeLegacyEngineId(options.requestedEngineId);
   const normalizedActiveModel = normalizeLegacyModelName(options.activeModelName);
+  const inferredComplexity =
+    typeof options.complexReasoning === 'boolean'
+      ? options.complexReasoning
+      : options.prompt
+      ? classifyTaskComplexity({
+          prompt: options.prompt,
+          specialistId: options.specialistId,
+          toolCount: options.toolCount,
+          contradictionActive: options.contradictionActive,
+          hasAttachments: options.hasAttachments
+        }).tier === 'complex'
+      : false;
+
   const primaryList: string[] = [];
   if (
     normalizedRequested === 'gemini-3.5-flash-lite' ||
     normalizedRequested === 'gemini-4-hydrogen'
   ) {
     primaryList.push(normalizedRequested);
+  } else if (
+    inferredComplexity &&
+    options.autoFallbackEnabled !== false &&
+    (options.activeEngineProfile === 'gemini-3.5-flash-lite' ||
+      options.activeEngineProfile === 'gemini-4-hydrogen')
+  ) {
+    primaryList.push('gemini-4-hydrogen');
+    if (isValidGeminiModel(normalizedActiveModel) && normalizedActiveModel !== 'gemini-4-hydrogen') {
+      primaryList.push(normalizedActiveModel);
+    }
   } else if (
     (options.activeEngineProfile === 'gemini-4-hydrogen' ||
       options.activeEngineProfile === 'gemini-3.5-flash-lite') &&
@@ -388,7 +418,7 @@ export function resolveGeminiCandidateModels(options: {
   }
 
   if (options.autoFallbackEnabled === false) {
-    return primaryList.length > 0 ? Array.from(new Set(primaryList)) : ['gemini-4-hydrogen'];
+    return primaryList.length > 0 ? Array.from(new Set(primaryList)) : ['gemini-3.5-flash-lite'];
   }
 
   const configuredGeminiFallbacks = (options.fallbackOrder || [])
@@ -509,10 +539,17 @@ export async function executeGeminiStreamingTurn(
       : { temperature };
     const nextFallbackTarget = modelsToRun[i + 1] || 'Larua Local Core';
 
-    // Step A: Attempt with Google Search Grounding if appropriate
+    // Step A: Attempt with Google Search Grounding if appropriate (only when no non-web action tools are required,
+    // otherwise Step B multi-turn function calling runs so search + action tools execute together)
     let skipDirectAttempt = false;
     let abortAllGeminiModels = false;
-    if (isSearchInquiry) {
+    const fnDecls: any[] = tools.flatMap((t: any) =>
+      Array.isArray(t?.functionDeclarations) ? t.functionDeclarations : []
+    );
+    const hasActionTools = fnDecls.some(
+      (d: any) => d?.name && !['larua_web_search', 'web_search', 'larua_web_browse'].includes(d.name)
+    );
+    if (isSearchInquiry && !hasActionTools) {
       try {
         const responseStream = await ai.models.generateContentStream({
           model,
@@ -737,17 +774,24 @@ export async function executeGeminiStreamingTurn(
         summary: `Model "${model}" completed without streaming text output.`,
         retryable: true
       });
+      onFailover?.({
+        from: model,
+        to: nextFallbackTarget,
+        reason: 'Model completed without usable output: escalating to fallback tier'
+      });
     } catch (directErr: any) {
       recordGeminiProviderStatus(false, model, directErr);
       const classified = classifyProviderError(directErr, 'Google Gemini', model);
       failures.push(classified);
 
+      const hasMoreCapableFallback = i + 1 < modelsToRun.length;
       const canRetryToolFree =
         classified.category !== 'quota_exhausted' &&
         classified.category !== 'auth_failure' &&
         classified.category !== 'model_unavailable' &&
         classified.category !== 'temporary_outage' &&
         classified.category !== 'unconfigured' &&
+        !(hasActionTools && hasMoreCapableFallback) &&
         !streamedSuccessfully &&
         !isClientDisconnected?.();
 
@@ -1062,8 +1106,23 @@ export async function executeSwappableReasoningTurn(
       retrieval.promptContextBlock
     ].join('\n');
 
+  const turnComplexity = classifyTaskComplexity({
+    prompt: input.prompt,
+    hasAttachments: Boolean(input.attachments && input.attachments.length > 0)
+  });
+  const escalateToHydrogen =
+    !input.engineId &&
+    allowFallback &&
+    targetEngine === 'gemini-3.5-flash-lite' &&
+    turnComplexity.tier === 'complex';
   const candidateSequence: ReasoningEngineId[] = allowFallback
-    ? Array.from(new Set<ReasoningEngineId>([targetEngine, ...prefs.fallbackOrder]))
+    ? Array.from(
+        new Set<ReasoningEngineId>(
+          escalateToHydrogen
+            ? ['gemini-4-hydrogen', targetEngine, ...prefs.fallbackOrder]
+            : [targetEngine, ...prefs.fallbackOrder]
+        )
+      )
     : [targetEngine];
   const fallbackChain: string[] = [targetEngine];
   const diagnosticFailures: ClassifiedProviderError[] = [];
@@ -1130,7 +1189,9 @@ export async function executeSwappableReasoningTurn(
       const gemRes = gemAttempt.result;
       if (gemRes) {
         const resolvedEngineId: ReasoningEngineId =
-          gemRes.modelUsed === 'gemini-3.5-flash-lite' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
+          gemRes.modelUsed === 'gemini-3.5-flash-lite' || gemRes.modelUsed.startsWith('gemini-3.5')
+            ? 'gemini-3.5-flash-lite'
+            : 'gemini-4-hydrogen';
         if (resolvedEngineId !== targetEngine) fallbackChain.push(resolvedEngineId);
         return {
           engineId: resolvedEngineId,

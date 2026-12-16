@@ -136,7 +136,7 @@ export function ensureSixTierOpenMemoryStore(customBaseDir?: string): PortableSt
   if (!fs.existsSync(p.workingFile)) {
     const initialWorking: WorkingWindowState = {
       activeGoal: 'Maintain continuous identity and grounded assistance across swappable models',
-      activeEngineId: 'gemini-4-hydrogen',
+      activeEngineId: 'gemini-3.5-flash-lite',
       recentNotes: ['Initialized open-format 6-tier memory hierarchy.'],
       turnCount: 0,
       updatedAt: new Date().toISOString()

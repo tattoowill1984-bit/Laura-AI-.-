@@ -4489,6 +4489,40 @@ export const AUTONOMOUS_LEARNING_TOOL_DECLARATIONS = [
   }
 ];
 
+export const SELF_IMPROVEMENT_TOOL_DECLARATIONS = [
+  {
+    name: 'larua_self_improve',
+    description:
+      'Run or inspect LARUA 5-stage Self-Improvement engine (1. self_observation -> 2. self_evaluation with explicit no_change restraint -> 3. improvement_proposal -> 4. controlled_modification with snapshots -> 5. independent_verification and automatic regression rollback). Never touches Nightwatch or protected auth/policy files.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          description: 'One of: status, observe, evaluate, run_cycle, rollback.'
+        },
+        targetSignature: {
+          type: 'STRING',
+          description: 'Optional observed error signature to target.'
+        },
+        proposeOnly: {
+          type: 'BOOLEAN',
+          description: 'If true, runs observation, evaluation, and proposal without modifying files or policy.'
+        },
+        explicitApproval: {
+          type: 'BOOLEAN',
+          description: 'Explicit owner approval flag when modifying critical workspace files.'
+        },
+        cycleId: {
+          type: 'STRING',
+          description: 'Self-improvement cycle ID to revert (required for rollback).'
+        }
+      },
+      required: ['action']
+    }
+  }
+];
+
 export const BLUETOOTH_TOOL_DECLARATIONS = [
   {
     name: 'larua_bluetooth_manage',
@@ -4555,6 +4589,7 @@ export function getDeclaredToolCatalog(): Array<{ name: string; description: str
     PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
     UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
     AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
+    SELF_IMPROVEMENT_TOOL_DECLARATIONS,
     TELEGRAM_TOOL_DECLARATIONS,
     BLUETOOTH_TOOL_DECLARATIONS
   ];
@@ -4580,6 +4615,7 @@ export async function dispatchCompanionChatTool(
     customBaseDir?: string;
     geminiClient?: any;
     authorizedByUser?: boolean;
+    explicitUserRequest?: boolean;
     explicitStepApproval?: boolean;
     autoConfirmSafeOutbound?: boolean;
     authorizedScope?: AuthorizationScope;
@@ -4611,6 +4647,7 @@ export async function dispatchCompanionChatTool(
     toolName,
     toolArgs: args,
     authorizedByUser: options?.authorizedByUser,
+    explicitUserRequest: options?.explicitUserRequest,
     explicitStepApproval: options?.explicitStepApproval,
     autoConfirmSafeOutbound: options?.autoConfirmSafeOutbound,
     authorizedScope: options?.authorizedScope,
@@ -4742,6 +4779,8 @@ export async function dispatchCompanionChatTool(
         let task = await createBoundedTaskWithAiPlanning({
           objective,
           maxSteps,
+          authorizedScope: options?.authorizedScope,
+          authorizedByOwner: Boolean(options?.authorizedByUser),
           customBaseDir,
           skipQueueWake: runToCompletion || autoRun
         });
@@ -5190,6 +5229,7 @@ export async function dispatchCompanionChatTool(
             inReplyTo: typeof args.inReplyTo === 'string' ? args.inReplyTo : undefined,
             attachments: attachments && attachments.length > 0 ? attachments : undefined,
             authorizedByUser: options?.authorizedByUser,
+            explicitUserRequest: options?.explicitUserRequest ?? options?.authorizedByUser,
             confirmedFinancialCommitment:
               options?.confirmedFinancialCommitment || Boolean(args.confirmedFinancialCommitment),
             idempotencyKey,
@@ -5302,6 +5342,7 @@ export async function dispatchCompanionChatTool(
             body: String(args.body || ''),
             preferredProvider,
             authorizedByUser: options?.authorizedByUser,
+            explicitUserRequest: options?.explicitUserRequest ?? options?.authorizedByUser,
             confirmedFinancialCommitment:
               options?.confirmedFinancialCommitment || Boolean(args.confirmedFinancialCommitment),
             isUrgent: Boolean(args.isUrgent),
@@ -5377,6 +5418,7 @@ export async function dispatchCompanionChatTool(
             body: String(args.body || ''),
             preferredProvider: 'telegram',
             authorizedByUser: options?.authorizedByUser,
+            explicitUserRequest: options?.explicitUserRequest ?? options?.authorizedByUser,
             confirmedFinancialCommitment:
               options?.confirmedFinancialCommitment || Boolean(args.confirmedFinancialCommitment),
             isUrgent: Boolean(args.isUrgent),
@@ -5813,6 +5855,91 @@ export async function dispatchCompanionChatTool(
             job,
             bridgeStatus: latestStatus
           }
+        };
+      }
+
+      case 'larua_self_improve': {
+        const si = await import('./self_improvement_engine.js');
+        const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : 'status';
+        const baseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+
+        if (action === 'status') {
+          const state = si.loadSelfImprovementState(baseDir, options?.customRoot);
+          return { success: true, data: { state } };
+        }
+
+        if (action === 'observe') {
+          const observations = si.observeOperationalEvidence({
+            customBaseDir: baseDir,
+            customRoot: options?.customRoot
+          });
+          return { success: true, data: { observations, count: observations.length } };
+        }
+
+        if (action === 'evaluate') {
+          const observations = si.observeOperationalEvidence({
+            customBaseDir: baseDir,
+            customRoot: options?.customRoot
+          });
+          const evaluations = observations.map((obs) => ({
+            observation: obs,
+            evaluation: si.evaluateImprovementNeed(obs, {
+              customBaseDir: baseDir,
+              customRoot: options?.customRoot
+            })
+          }));
+          return { success: true, data: { evaluations, count: evaluations.length } };
+        }
+
+        if (action === 'rollback') {
+          const cycleId = typeof args.cycleId === 'string' ? args.cycleId.trim() : '';
+          if (!cycleId) {
+            return { success: false, error: 'INVALID_ARGUMENTS: "cycleId" is required for rollback' };
+          }
+          const res = si.rollbackImprovementCycle(cycleId, {
+            customRoot: options?.customRoot,
+            customBaseDir: baseDir,
+            actor: clientIdentity
+          });
+          return res.success
+            ? { success: true, data: { cycle: res.cycle } }
+            : { success: false, error: res.error || 'Rollback failed' };
+        }
+
+        if (action === 'run_cycle') {
+          const cycle = await si.runSelfImprovementCycle({
+            customRoot: options?.customRoot,
+            customBaseDir: baseDir,
+            targetSignature: typeof args.targetSignature === 'string' ? args.targetSignature : undefined,
+            proposeOnly: typeof args.proposeOnly === 'boolean' ? args.proposeOnly : false,
+            explicitApproval: Boolean(args.explicitApproval || options?.explicitStepApproval),
+            geminiClient: options?.geminiClient || null,
+            actor: clientIdentity
+          });
+          logBridgeAudit({
+            clientIdentity,
+            clientIp,
+            requestedOperation: `COMPANION_TOOL [larua_self_improve] (${cycle.status})`,
+            requiredPermission: 'OPERATE',
+            clientPermission: 'OPERATE',
+            decision: cycle.status === 'blocked_by_boundary' ? 'DENIED' : 'GRANTED',
+            details: {
+              cycleId: cycle.id,
+              status: cycle.status,
+              decision: cycle.evaluation?.decision,
+              noChangeReason: cycle.evaluation?.noChangeReason
+            },
+            durationMs: Date.now() - startTime,
+            success: cycle.status !== 'failed'
+          });
+          return { success: true, data: { cycle } };
+        }
+
+        return {
+          success: false,
+          error: 'INVALID_ARGUMENTS: action must be status, observe, evaluate, run_cycle, or rollback'
         };
       }
 

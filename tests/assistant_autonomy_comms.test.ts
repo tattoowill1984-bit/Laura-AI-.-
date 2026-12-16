@@ -741,7 +741,7 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
       assert.ok(secretProposals[0].safety.sensitiveDisclosure);
       assert.match(secretResp, /Approve & Send/);
 
-      // 4. Unresolved recipient still pauses even when autoConfirmSafeOutbound is true
+      // 4. Unresolved recipient asks concise clarification instead of popping manual approval card
       const unresolvedProposals: any[] = [];
       const unresolvedResp = await synthesizeSovereignIntelligenceResponse(
         'text to NobodyInContacts: Checking in',
@@ -753,9 +753,9 @@ describe('LARUA Autonomy, Judgment, Persistence & Real Communications Suite', ()
           diagnosticContext: { customBaseDir: autoDir }
         }
       );
-      assert.equal(unresolvedProposals.length, 1);
-      assert.equal(unresolvedProposals[0].safety.recipientResolved, false);
-      assert.match(unresolvedResp, /Approve & Send/);
+      assert.equal(unresolvedProposals.length, 0);
+      assert.match(unresolvedResp, /couldn't resolve the recipient|clarify|Which one did you mean/i);
+      assert.equal(unresolvedResp.includes('Approve & Send'), false);
     } finally {
       fs.rmSync(autoDir, { recursive: true, force: true });
     }
