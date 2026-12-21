@@ -4629,7 +4629,7 @@ export const UNIFIED_COORDINATOR_TOOL_DECLARATIONS = [
         workflow: {
           type: 'STRING',
           description:
-            'Optional: auto, daily_briefing, triage_communications, resolve_schedule, or coordinate_goal.'
+            'Optional: auto, daily_briefing, triage_communications, resolve_schedule, synthesize_deliverable, or coordinate_goal.'
         },
         goal: {
           type: 'STRING',

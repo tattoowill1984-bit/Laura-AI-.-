@@ -46,7 +46,7 @@ import {
 } from './open_memory_store.js';
 import { getActionReceipts } from './action_receipts.js';
 import { getDefenseState } from './ransomware_defense_engine.js';
-import { runReminderMonitorTick } from './reminders_engine.js';
+import { runReminderMonitorTick, listReminders } from './reminders_engine.js';
 import { listReasoningEngines } from './swappable_engine.js';
 import {
   executeFollowThroughCycle,
@@ -59,7 +59,9 @@ import {
   runAutonomousLearningCycle
 } from './autonomous_learning_engine.js';
 import { runSelfImprovementCycle } from './self_improvement_engine.js';
-import { runProactiveLogisticsScan } from './logistics_planner.js';
+import { analyzeScheduleAndConflicts, runProactiveLogisticsScan } from './logistics_planner.js';
+import { listCircuitBreakers, verifyIntegrityBaselines } from './nightwatch/index.js';
+import { listRecoveryIncidents } from './error_handoff.js';
 import {
   runProactiveInboundTriage,
   syncGmailInboxBackground
@@ -1082,6 +1084,33 @@ export async function executeAutonomousBackgroundPulse(
       }
     }
 
+    // Proactive scheduled routine triggers (morning scan, repo health monitor, quiet schedule check-in)
+    if (data.isAutonomousRunning) {
+      try {
+        const triggerRes = runProactiveScheduledTriggers({
+          nowMs,
+          timezone: effectiveTemporal.timezone,
+          utcOffsetMinutes: effectiveTemporal.utcOffsetMinutes,
+          customBaseDir: options.customBaseDir,
+          customRoot: options.customBaseDir ? path.dirname(path.resolve(options.customBaseDir)) : undefined
+        });
+        if (triggerRes.surfacedNoticesCount > 0) {
+          executedTaskCount += triggerRes.surfacedNoticesCount;
+          actionsTaken.push(
+            `Proactive triggers surfaced ${triggerRes.surfacedNoticesCount} attention notice(s): ${triggerRes.outcomes
+              .filter((o) => o.surfaced)
+              .map((o) => o.kind)
+              .join(', ')}`
+          );
+          if (!options.customBaseDir && triggerRes.publishedNotices.length > 0) {
+            executiveEvents.emit('assistant_notice', triggerRes.publishedNotices);
+          }
+        }
+      } catch (trigErr: any) {
+        console.warn('[AutonomousExecutive] Proactive trigger warning:', trigErr?.message || trigErr);
+      }
+    }
+
     if (executedTaskCount === 0 && !followThroughSummary) {
       actionsTaken.push('No unnecessary autonomous intervention warranted this cycle; queues and commitments nominal');
     }
@@ -1240,6 +1269,444 @@ export async function executeAutonomousBackgroundPulse(
       isExecutingPulse = false;
     }
   }
+}
+
+export type ProactiveTriggerKind =
+  | 'morning_scan'
+  | 'repo_health_monitor'
+  | 'quiet_schedule_checkin';
+
+export interface ProactiveTriggerOutcome {
+  kind: ProactiveTriggerKind;
+  ran: boolean;
+  skippedWindow: boolean;
+  needsAttention: boolean;
+  surfaced: boolean;
+  summary: string;
+  findings: string[];
+  checkedAt: string;
+  windowBucket: string;
+}
+
+export interface ProactiveTriggerStatusSnapshot {
+  updatedAt: string;
+  lastRunAt?: string;
+  totalSurfacedCount: number;
+  lastOutcomes: Record<string, ProactiveTriggerOutcome>;
+}
+
+const PROACTIVE_TRIGGER_STATE_FILE = 'proactive_triggers_state.json';
+
+function loadProactiveTriggerState(customBaseDir?: string): ProactiveTriggerStatusSnapshot {
+  const dir = customBaseDir ? path.resolve(customBaseDir) : path.resolve(process.cwd(), '.sovereign_state');
+  const filePath = path.join(dir, PROACTIVE_TRIGGER_STATE_FILE);
+  if (!fs.existsSync(filePath)) {
+    return {
+      updatedAt: new Date().toISOString(),
+      totalSurfacedCount: 0,
+      lastOutcomes: {}
+    };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('invalid');
+    }
+    return {
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      lastRunAt: typeof parsed.lastRunAt === 'string' ? parsed.lastRunAt : undefined,
+      totalSurfacedCount: Number(parsed.totalSurfacedCount) || 0,
+      lastOutcomes: parsed.lastOutcomes && typeof parsed.lastOutcomes === 'object' ? parsed.lastOutcomes : {}
+    };
+  } catch {
+    return {
+      updatedAt: new Date().toISOString(),
+      totalSurfacedCount: 0,
+      lastOutcomes: {}
+    };
+  }
+}
+
+function saveProactiveTriggerState(state: ProactiveTriggerStatusSnapshot, customBaseDir?: string): void {
+  const dir = customBaseDir ? path.resolve(customBaseDir) : path.resolve(process.cwd(), '.sovereign_state');
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const filePath = path.join(dir, PROACTIVE_TRIGGER_STATE_FILE);
+  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+export function getProactiveTriggerStatus(customBaseDir?: string): ProactiveTriggerStatusSnapshot {
+  return loadProactiveTriggerState(customBaseDir);
+}
+
+function getLocalClockForOffset(nowMs: number, utcOffsetMinutes: number): {
+  localHour: number;
+  localDateKey: string;
+} {
+  const shifted = new Date(nowMs + utcOffsetMinutes * 60_000);
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getUTCDate()).padStart(2, '0');
+  return {
+    localHour: shifted.getUTCHours(),
+    localDateKey: `${y}-${m}-${d}`
+  };
+}
+
+/**
+ * Schedule-aware proactive triggers:
+ * - morning_scan: once per local day (after 6am local time unless forced)
+ * - repo_health_monitor: every 30 min (integrity baselines, circuit breakers, unresolved incidents)
+ * - quiet_schedule_checkin: every 15 min (upcoming due reminders within 60m & schedule conflicts)
+ *
+ * Quiet-by-default: surfaces a notice ONLY when something genuinely needs the user's attention.
+ */
+export function runProactiveScheduledTriggers(options: {
+  nowMs?: number;
+  timezone?: string;
+  utcOffsetMinutes?: number;
+  customBaseDir?: string;
+  customRoot?: string;
+  forceAll?: boolean;
+  includeTriggers?: ProactiveTriggerKind[];
+} = {}): {
+  outcomes: ProactiveTriggerOutcome[];
+  surfacedNoticesCount: number;
+  publishedNotices: any[];
+  status: ProactiveTriggerStatusSnapshot;
+} {
+  const nowMs = options.nowMs ?? Date.now();
+  const checkedAt = new Date(nowMs).toISOString();
+  const tzProfile = getEffectiveUserTemporalProfile({
+    timezone: options.timezone,
+    utcOffsetMinutes: options.utcOffsetMinutes,
+    customBaseDir: options.customBaseDir
+  });
+  const localClock = getLocalClockForOffset(nowMs, tzProfile.utcOffsetMinutes);
+  const allowedSet = options.includeTriggers ? new Set(options.includeTriggers) : null;
+  const triggerState = loadProactiveTriggerState(options.customBaseDir);
+  const outcomes: ProactiveTriggerOutcome[] = [];
+  const publishedNotices: any[] = [];
+  let surfacedNoticesCount = 0;
+
+  const shouldRunKind = (kind: ProactiveTriggerKind) => !allowedSet || allowedSet.has(kind);
+
+  // 1. Morning Scan (once per local day >= 6am unless forceAll)
+  if (shouldRunKind('morning_scan')) {
+    const windowBucket = `morning:${localClock.localDateKey}`;
+    const isMorningWindow = options.forceAll || localClock.localHour >= 6;
+    if (!isMorningWindow) {
+      outcomes.push({
+        kind: 'morning_scan',
+        ran: false,
+        skippedWindow: true,
+        needsAttention: false,
+        surfaced: false,
+        summary: 'Waiting for morning window (06:00 local).',
+        findings: [],
+        checkedAt,
+        windowBucket
+      });
+    } else {
+      const claim = options.forceAll
+        ? { allowed: true, windowBucket }
+        : claimScheduledExecutionWindow({
+            jobKind: 'morning_scan',
+            targetKey: localClock.localDateKey,
+            windowMs: 20 * 60 * 60_000,
+            nowMs,
+            customBaseDir: options.customBaseDir
+          });
+      if (!claim.allowed) {
+        outcomes.push({
+          kind: 'morning_scan',
+          ran: false,
+          skippedWindow: true,
+          needsAttention: false,
+          surfaced: false,
+          summary: 'Morning scan already completed for today.',
+          findings: [],
+          checkedAt,
+          windowBucket: claim.windowBucket
+        });
+      } else {
+        const findings: string[] = [];
+        const reminders = listReminders(options.customBaseDir);
+        const dueTodayOrOverdue = reminders.filter((r) => {
+          if (r.status === 'triggered') return true;
+          if (r.status !== 'pending') return false;
+          const dueMs = Date.parse(r.dueAt);
+          return Number.isFinite(dueMs) && dueMs <= nowMs + 12 * 60 * 60_000;
+        });
+        if (dueTodayOrOverdue.length > 0) {
+          findings.push(`${dueTodayOrOverdue.length} reminder(s) due today or overdue`);
+        }
+        const conflicts = analyzeScheduleAndConflicts({ customBaseDir: options.customBaseDir, nowMs }).conflicts;
+        if (conflicts.length > 0) {
+          findings.push(`${conflicts.length} schedule/readiness conflict(s)`);
+        }
+        const openCommitments = loadFollowUpStore(options.customBaseDir).commitments.filter(
+          (c) => c.status === 'open' || c.status === 'in_progress' || c.status === 'needs_attention'
+        );
+        if (openCommitments.length > 0) {
+          findings.push(`${openCommitments.length} open follow-up commitment(s)`);
+        }
+        const openIncidents = listRecoveryIncidents({
+          customBaseDir: options.customBaseDir,
+          customRoot: options.customRoot,
+          limit: 20
+        }).filter((i) => i.status !== 'resolved_routinely' && i.status !== 'patch_verified_applied');
+        if (openIncidents.length > 0) {
+          findings.push(`${openIncidents.length} unresolved runtime/UI incident(s)`);
+        }
+
+        const needsAttention = findings.length > 0;
+        let surfaced = false;
+        if (needsAttention) {
+          const noticeRes = publishAssistantNotice(
+            {
+              dedupeKey: `proactive:morning_scan:${localClock.localDateKey}`,
+              category: 'proactive_deliverable',
+              severity: openIncidents.some((i) => i.authorityTier === 'critical') ? 'critical' : 'attention',
+              title: `Morning Scan (${localClock.localDateKey})`,
+              summary: findings.join(' • '),
+              sourceModule: 'autonomous_executive.morning_scan'
+            },
+            options.customBaseDir
+          );
+          if (noticeRes.isNew) {
+            surfaced = true;
+            surfacedNoticesCount += 1;
+            publishedNotices.push(noticeRes.notice);
+          }
+        }
+        if (!options.forceAll) {
+          recordScheduledExecutionOutcome({
+            jobKind: 'morning_scan',
+            targetKey: localClock.localDateKey,
+            windowBucket: claim.windowBucket,
+            status: 'completed',
+            summary: needsAttention ? findings.join('; ') : 'Quiet morning — nothing needs attention.',
+            customBaseDir: options.customBaseDir
+          });
+        }
+        const outcome: ProactiveTriggerOutcome = {
+          kind: 'morning_scan',
+          ran: true,
+          skippedWindow: false,
+          needsAttention,
+          surfaced,
+          summary: needsAttention ? findings.join(' • ') : 'Quiet morning — nothing needs attention.',
+          findings,
+          checkedAt,
+          windowBucket: claim.windowBucket
+        };
+        outcomes.push(outcome);
+        triggerState.lastOutcomes.morning_scan = outcome;
+      }
+    }
+  }
+
+  // 2. Repo Health Monitor (every 30 min)
+  if (shouldRunKind('repo_health_monitor')) {
+    const claim = options.forceAll
+      ? { allowed: true, windowBucket: `manual:${nowMs}` }
+      : claimScheduledExecutionWindow({
+          jobKind: 'repo_health_monitor',
+          windowMs: 30 * 60_000,
+          nowMs,
+          customBaseDir: options.customBaseDir
+        });
+    if (!claim.allowed) {
+      outcomes.push({
+        kind: 'repo_health_monitor',
+        ran: false,
+        skippedWindow: true,
+        needsAttention: false,
+        surfaced: false,
+        summary: 'Repo health monitor already ran this 30m window.',
+        findings: [],
+        checkedAt,
+        windowBucket: claim.windowBucket
+      });
+    } else {
+      const findings: string[] = [];
+      try {
+        const integrity = verifyIntegrityBaselines({
+          workspaceRoot: options.customRoot,
+          customBaseDir: options.customBaseDir
+        });
+        if (!integrity.ok) {
+          const driftedCount = (integrity.drifts || []).length;
+          findings.push(
+            driftedCount > 0
+              ? `${driftedCount} protected baseline file(s) drifted`
+              : 'Integrity baseline verification reported drift'
+          );
+        }
+      } catch {
+        // Skip isolated temp dirs with no baselines initialized
+      }
+      try {
+        const tripped = listCircuitBreakers(options.customBaseDir).filter((b) => b.state !== 'closed');
+        if (tripped.length > 0) {
+          findings.push(`${tripped.length} circuit breaker(s) non-closed (${tripped.map((b) => b.subsystem).join(', ')})`);
+        }
+      } catch {}
+      const unresolvedIncidents = listRecoveryIncidents({
+        customBaseDir: options.customBaseDir,
+        customRoot: options.customRoot,
+        limit: 20
+      }).filter(
+        (i) =>
+          i.status === 'contained_critical' ||
+          i.status === 'awaiting_engineering_patch' ||
+          i.status === 'unconfigured_handoff' ||
+          i.status === 'patch_reverted_on_failure'
+      );
+      if (unresolvedIncidents.length > 0) {
+        findings.push(`${unresolvedIncidents.length} open engineering/critical incident(s)`);
+      }
+
+      const needsAttention = findings.length > 0;
+      let surfaced = false;
+      if (needsAttention) {
+        const noticeRes = publishAssistantNotice(
+          {
+            dedupeKey: `proactive:repo_health:${findings.join('|').slice(0, 80)}`,
+            category: 'error_pattern',
+            severity: unresolvedIncidents.some((i) => i.authorityTier === 'critical') ? 'critical' : 'attention',
+            title: 'Repo / Runtime Health Needs Attention',
+            summary: findings.join(' • '),
+            sourceModule: 'autonomous_executive.repo_health_monitor'
+          },
+          options.customBaseDir
+        );
+        if (noticeRes.isNew) {
+          surfaced = true;
+          surfacedNoticesCount += 1;
+          publishedNotices.push(noticeRes.notice);
+        }
+      }
+      if (!options.forceAll) {
+        recordScheduledExecutionOutcome({
+          jobKind: 'repo_health_monitor',
+          windowBucket: claim.windowBucket,
+          status: 'completed',
+          summary: needsAttention ? findings.join('; ') : 'Repo health nominal.',
+          customBaseDir: options.customBaseDir
+        });
+      }
+      const outcome: ProactiveTriggerOutcome = {
+        kind: 'repo_health_monitor',
+        ran: true,
+        skippedWindow: false,
+        needsAttention,
+        surfaced,
+        summary: needsAttention ? findings.join(' • ') : 'Repo health nominal — nothing surfaced.',
+        findings,
+        checkedAt,
+        windowBucket: claim.windowBucket
+      };
+      outcomes.push(outcome);
+      triggerState.lastOutcomes.repo_health_monitor = outcome;
+    }
+  }
+
+  // 3. Quiet Calendar & Schedule Check-In (every 15 min)
+  if (shouldRunKind('quiet_schedule_checkin')) {
+    const claim = options.forceAll
+      ? { allowed: true, windowBucket: `manual:${nowMs}` }
+      : claimScheduledExecutionWindow({
+          jobKind: 'quiet_schedule_checkin',
+          windowMs: 15 * 60_000,
+          nowMs,
+          customBaseDir: options.customBaseDir
+        });
+    if (!claim.allowed) {
+      outcomes.push({
+        kind: 'quiet_schedule_checkin',
+        ran: false,
+        skippedWindow: true,
+        needsAttention: false,
+        surfaced: false,
+        summary: 'Schedule check-in already ran this 15m window.',
+        findings: [],
+        checkedAt,
+        windowBucket: claim.windowBucket
+      });
+    } else {
+      const findings: string[] = [];
+      const upcomingSoon = listReminders(options.customBaseDir).filter((r) => {
+        if (r.status !== 'pending') return false;
+        const dueMs = Date.parse(r.dueAt);
+        return Number.isFinite(dueMs) && dueMs >= nowMs && dueMs <= nowMs + 60 * 60_000;
+      });
+      if (upcomingSoon.length > 0) {
+        findings.push(
+          `${upcomingSoon.length} upcoming reminder(s) within 60 min: ${upcomingSoon
+            .slice(0, 2)
+            .map((r) => r.title)
+            .join(', ')}`
+        );
+      }
+      const conflicts = analyzeScheduleAndConflicts({ customBaseDir: options.customBaseDir, nowMs }).conflicts;
+      if (conflicts.length > 0) {
+        findings.push(`${conflicts.length} schedule conflict(s) detected`);
+      }
+
+      const needsAttention = findings.length > 0;
+      let surfaced = false;
+      if (needsAttention) {
+        const noticeRes = publishAssistantNotice(
+          {
+            dedupeKey: `proactive:schedule:${upcomingSoon.map((r) => r.id).join(',')}:${conflicts.length}`,
+            category: 'reminder_due',
+            severity: conflicts.some((c) => c.severity === 'critical') ? 'critical' : 'attention',
+            title: 'Quiet Schedule Check-In',
+            summary: findings.join(' • '),
+            sourceModule: 'autonomous_executive.quiet_schedule_checkin'
+          },
+          options.customBaseDir
+        );
+        if (noticeRes.isNew) {
+          surfaced = true;
+          surfacedNoticesCount += 1;
+          publishedNotices.push(noticeRes.notice);
+        }
+      }
+      if (!options.forceAll) {
+        recordScheduledExecutionOutcome({
+          jobKind: 'quiet_schedule_checkin',
+          windowBucket: claim.windowBucket,
+          status: 'completed',
+          summary: needsAttention ? findings.join('; ') : 'Schedule clear for the next 60 minutes.',
+          customBaseDir: options.customBaseDir
+        });
+      }
+      const outcome: ProactiveTriggerOutcome = {
+        kind: 'quiet_schedule_checkin',
+        ran: true,
+        skippedWindow: false,
+        needsAttention,
+        surfaced,
+        summary: needsAttention ? findings.join(' • ') : 'Schedule clear for next 60m — stayed silent.',
+        findings,
+        checkedAt,
+        windowBucket: claim.windowBucket
+      };
+      outcomes.push(outcome);
+      triggerState.lastOutcomes.quiet_schedule_checkin = outcome;
+    }
+  }
+
+  triggerState.updatedAt = checkedAt;
+  triggerState.lastRunAt = checkedAt;
+  triggerState.totalSurfacedCount += surfacedNoticesCount;
+  saveProactiveTriggerState(triggerState, options.customBaseDir);
+
+  return { outcomes, surfacedNoticesCount, publishedNotices, status: triggerState };
 }
 
 export interface UnifiedHeartbeatCycleInput {

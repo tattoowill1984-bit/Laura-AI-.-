@@ -97,8 +97,12 @@ import {
   wakeExecutiveScheduler,
   getExecutiveSchedulerStatus,
   shutdownAutonomousRuntime,
-  executiveEvents
+  executiveEvents,
+  getProactiveTriggerStatus,
+  runProactiveScheduledTriggers
 } from './autonomous_executive';
+import { runSandboxedSelfCorrection } from './sandbox_runner';
+import { cancelSwarmRun, getSwarmRun, listSwarmRuns, startSwarmRun } from './worker_swarm';
 import {
   loadKnowledgeBase,
   getWorkingMemory,
@@ -5169,6 +5173,136 @@ Persistent Knowledge & Memory Principles:
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to apply engineering patch' });
     }
+  });
+
+  // 1. Autonomous Proactive Trigger Endpoints (Quiet-by-default morning scan, repo health, schedule check-in)
+  app.get('/api/proactive/triggers', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      res.json({ success: true, status: getProactiveTriggerStatus() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read proactive trigger status' });
+    }
+  });
+
+  app.post('/api/proactive/triggers/run', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = runProactiveScheduledTriggers({
+        forceAll: Boolean(body.forceAll),
+        includeTriggers: Array.isArray(body.includeTriggers) ? body.includeTriggers : undefined,
+        timezone: typeof body.timezone === 'string' ? body.timezone : undefined,
+        utcOffsetMinutes: typeof body.utcOffsetMinutes === 'number' ? body.utcOffsetMinutes : undefined
+      });
+      if (result.publishedNotices.length > 0) {
+        executiveEvents.emit('assistant_notice', result.publishedNotices);
+      }
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to run proactive triggers' });
+    }
+  });
+
+  // 2. Isolated Code Sandbox Runner Endpoint
+  app.post('/api/sandbox/run', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const targetFiles = Array.isArray(body.targetFiles) ? body.targetFiles.map(String) : [];
+      const verifyCommand = body.verifyCommand && typeof body.verifyCommand === 'object' ? body.verifyCommand : null;
+      if (!verifyCommand || typeof verifyCommand.command !== 'string') {
+        return res.status(400).json({
+          success: false,
+          error: 'INVALID_PAYLOAD',
+          message: 'verifyCommand.command (node, npm, npx, or tsx) is required.'
+        });
+      }
+      const canApproveCritical = isAuthorizedCaller(req, 'ADMINISTER');
+      const outcome = await runSandboxedSelfCorrection({
+        targetFiles,
+        initialFiles: Array.isArray(body.initialFiles) ? body.initialFiles : undefined,
+        verifyCommand: {
+          command: verifyCommand.command,
+          args: Array.isArray(verifyCommand.args) ? verifyCommand.args.map(String) : [],
+          timeoutMs: typeof verifyCommand.timeoutMs === 'number' ? verifyCommand.timeoutMs : undefined
+        },
+        maxIterations: typeof body.maxIterations === 'number' ? body.maxIterations : 1,
+        promoteOnSuccess: Boolean(body.promoteOnSuccess),
+        explicitApproval: Boolean(body.explicitApproval) && canApproveCritical,
+        actor: 'owner_api'
+      });
+      res.json({ success: true, result: outcome });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Sandbox execution failed' });
+    }
+  });
+
+  // 3. Concurrent Background Worker Swarm Endpoints
+  app.get('/api/swarm/runs', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      const limit = Math.max(1, Math.min(Number(req.query?.limit || 20), 40));
+      res.json({ success: true, runs: listSwarmRuns({ limit }) });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to list swarm runs' });
+    }
+  });
+
+  app.get('/api/swarm/runs/:id', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    const run = getSwarmRun(req.params.id);
+    if (!run) {
+      return res.status(404).json({ success: false, error: 'SWARM_RUN_NOT_FOUND' });
+    }
+    res.json({ success: true, run });
+  });
+
+  app.post('/api/swarm/runs', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const workers = Array.isArray(body.workers) ? body.workers : [];
+      if (workers.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'INVALID_PAYLOAD',
+          message: 'workers array must contain at least one worker spec.'
+        });
+      }
+      const run = await startSwarmRun({
+        objective: typeof body.objective === 'string' ? body.objective : 'Multi-worker analysis',
+        workers,
+        maxConcurrency: typeof body.maxConcurrency === 'number' ? body.maxConcurrency : 3,
+        waitForCompletion: Boolean(body.waitForCompletion),
+        onComplete: (completed) => {
+          executiveEvents.emit('swarm_completed', completed);
+        }
+      });
+      res.status(body.waitForCompletion ? 200 : 202).json({ success: true, run });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to start swarm run' });
+    }
+  });
+
+  app.post('/api/swarm/runs/:id/cancel', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    const cancelled = cancelSwarmRun(req.params.id);
+    res.status(cancelled ? 200 : 404).json({ success: cancelled, cancelled });
   });
 
   // Proactive Planning & Logistics Endpoints

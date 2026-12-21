@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type {
   AssistantBriefingSnapshot,
   AssistantSuggestedDelegation,
@@ -40,6 +42,7 @@ export type CoordinatedWorkflowType =
   | 'daily_briefing'
   | 'triage_communications'
   | 'resolve_schedule'
+  | 'synthesize_deliverable'
   | 'coordinate_goal';
 
 export interface CoordinatedGoalInput {
@@ -64,6 +67,18 @@ export interface CoordinatedActionItem {
   receiptId?: string;
 }
 
+export interface SynthesizedDeliverable {
+  title: string;
+  format: 'brief' | 'reply_package' | 'project_plan' | 'research_memo';
+  executiveSummary: string;
+  sections: Array<{ heading: string; content: string }>;
+  readyToUseDraft: string;
+  workspaceRefs: Array<{ path: string; matchedTerms: string[]; excerpt: string }>;
+  memoryRefs: Array<{ key: string; content: string }>;
+  nextActions: string[];
+  generatedAt: string;
+}
+
 export interface CoordinatedGoalResult {
   success: boolean;
   workflow: Exclude<CoordinatedWorkflowType, 'auto'>;
@@ -80,6 +95,7 @@ export interface CoordinatedGoalResult {
   savedMemory?: { key: string; content: string } | null;
   createdCommitment?: any;
   boundedTask?: any;
+  deliverable?: SynthesizedDeliverable;
   pendingOutboundProposal?: OutboundApprovalProposal;
   notes: string[];
   receiptId: string;
@@ -327,13 +343,127 @@ function inferWorkflowFromInput(input: CoordinatedGoalInput): Exclude<Coordinate
   if (/\b(resolve\s+(?:schedule|conflicts?)|auto[- ]?prep|scan\s+(?:schedule|logistics)|buffer\s+conflicts?)\b/i.test(goal)) {
     return 'resolve_schedule';
   }
+  if (/\b(deliverable|package|cross[- ]?reference|synthesize|memo|executive\s+brief|project\s+report|ready[- ]?to[- ]?use)\b/i.test(goal)) {
+    return 'synthesize_deliverable';
+  }
   return goal.trim() ? 'coordinate_goal' : 'daily_briefing';
+}
+
+const WORKSPACE_SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  '.sovereign_state',
+  '.aistudio',
+  'android_companion'
+]);
+const WORKSPACE_TEXT_EXTS = new Set(['.md', '.txt', '.ts', '.tsx', '.js', '.mjs', '.json']);
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'about', 'your', 'have',
+  'will', 'need', 'make', 'draft', 'write', 'create', 'build', 'please', 'cross', 'reference',
+  'package', 'deliverable', 'notes', 'project', 'workspace', 'files', 'memo', 'brief', 'report'
+]);
+
+function extractSearchTerms(query: string): string[] {
+  const words = query
+    .toLowerCase()
+    .replace(/[^a-z0-9_\-\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
+  return Array.from(new Set(words)).slice(0, 8);
+}
+
+function redactInlineSecrets(raw: string): string {
+  return raw
+    .replace(/\bsk-(?:proj-)?[A-Za-z0-9_\-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bAIza[0-9A-Za-z_\-]{20,}\b/g, '[REDACTED_GOOGLE_KEY]')
+    .replace(/\b\d{8,12}:[A-Za-z0-9_\-]{25,}\b/g, '[REDACTED_BOT_TOKEN]');
+}
+
+function scanWorkspaceForRelevantNotes(
+  query: string,
+  customRoot?: string,
+  maxMatches = 5
+): Array<{ path: string; matchedTerms: string[]; excerpt: string }> {
+  const terms = extractSearchTerms(query);
+  if (terms.length === 0) return [];
+  const rootDir = customRoot ? path.resolve(customRoot) : process.cwd();
+  if (!fs.existsSync(rootDir)) return [];
+
+  const scored: Array<{ path: string; score: number; matchedTerms: string[]; excerpt: string }> = [];
+  let filesScanned = 0;
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 3 || filesScanned >= 120) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (filesScanned >= 120) break;
+      const fullPath = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (!WORKSPACE_SKIP_DIRS.has(ent.name) && !ent.name.startsWith('.')) {
+          walk(fullPath, depth + 1);
+        }
+        continue;
+      }
+      const lower = ent.name.toLowerCase();
+      if (lower === '.env' || (lower.startsWith('.env.') && !lower.endsWith('.example'))) continue;
+      if (/\.(?:pem|key|p12|pfx|db|sqlite)$/.test(lower)) continue;
+      if (!WORKSPACE_TEXT_EXTS.has(path.extname(lower))) continue;
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (stat.size === 0 || stat.size > 160_000) continue;
+      filesScanned += 1;
+      let content = '';
+      try {
+        content = fs.readFileSync(fullPath, 'utf8');
+      } catch {
+        continue;
+      }
+      const relPath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+      const hay = `${relPath.toLowerCase()}\n${content.toLowerCase()}`;
+      const matchedTerms = terms.filter((t) => hay.includes(t));
+      if (matchedTerms.length === 0) continue;
+
+      const firstTerm = matchedTerms[0];
+      const idx = content.toLowerCase().indexOf(firstTerm);
+      const start = Math.max(0, idx - 60);
+      const rawExcerpt = content.slice(start, start + 240).replace(/\s+/g, ' ').trim();
+      const score =
+        matchedTerms.length * 2 +
+        (lower.endsWith('.md') || lower.endsWith('.txt') ? 2 : 0) +
+        (terms.some((t) => relPath.toLowerCase().includes(t)) ? 3 : 0);
+
+      scored.push({
+        path: relPath,
+        score,
+        matchedTerms,
+        excerpt: redactInlineSecrets(rawExcerpt)
+      });
+    }
+  };
+
+  walk(rootDir, 0);
+  return scored
+    .sort((a, b) => b.score - a.score)
+    .slice(0, maxMatches)
+    .map(({ path: p, matchedTerms, excerpt }) => ({ path: p, matchedTerms, excerpt }));
 }
 
 export async function executeCoordinatedGoal(
   input: CoordinatedGoalInput = {},
   context: {
     customBaseDir?: string;
+    customRoot?: string;
     googleAccessToken?: string;
     authorizedByUser?: boolean;
     autoSend?: boolean;
@@ -855,6 +985,123 @@ export async function executeCoordinatedGoal(
     googleAccessToken: context.googleAccessToken
   });
 
+  // 9. Multi-Tool Synthesis Deliverable Packaging (cross-references workspace notes, memory, schedule & comms)
+  let deliverable: SynthesizedDeliverable | undefined;
+  if (workflow === 'synthesize_deliverable' || (workflow === 'coordinate_goal' && goal.length > 0)) {
+    const workspaceRefs = goal
+      ? scanWorkspaceForRelevantNotes(goal, context.customRoot, 5)
+      : [];
+    if (workspaceRefs.length > 0) {
+      coordinatedActions.push({
+        label: `Cross-referenced ${workspaceRefs.length} workspace file(s)`,
+        category: 'task',
+        detail: workspaceRefs.map((r) => r.path).join(', ').slice(0, 120)
+      });
+    }
+
+    if (workflow === 'synthesize_deliverable') {
+      const memoryRefs = (memoriesFound || []).map((m) => ({
+        key: m.key,
+        content: redactInlineSecrets(m.content).slice(0, 260)
+      }));
+      const format: SynthesizedDeliverable['format'] =
+        input.recipient || input.messageBody
+          ? 'reply_package'
+          : /\bplan|roadmap|schedule\b/i.test(goal)
+          ? 'project_plan'
+          : /\bresearch|analyze|compare|memo\b/i.test(goal)
+          ? 'research_memo'
+          : 'brief';
+
+      const sections: SynthesizedDeliverable['sections'] = [
+        {
+          heading: 'Objective',
+          content: goal || 'Synthesized operational brief across workspace and memory.'
+        }
+      ];
+      if (memoryRefs.length > 0) {
+        sections.push({
+          heading: 'Related Project Notes & Memory',
+          content: memoryRefs.map((m) => `- [${m.key}] ${m.content}`).join('\n')
+        });
+      }
+      if (workspaceRefs.length > 0) {
+        sections.push({
+          heading: 'Local Workspace Cross-References',
+          content: workspaceRefs
+            .map((r) => `- ${r.path} (matched: ${r.matchedTerms.join(', ')}): ${r.excerpt}`)
+            .join('\n')
+        });
+      }
+      if (contactsResolved && contactsResolved.length > 0) {
+        sections.push({
+          heading: 'Contacts & Recipients',
+          content: contactsResolved
+            .map((c) => `- ${c.name}${c.email ? ` <${c.email}>` : ''}${c.phone ? ` (${c.phone})` : ''}`)
+            .join('\n')
+        });
+      }
+      if ((emailMatches && emailMatches.length > 0) || (recentSms && recentSms.length > 0)) {
+        const commLines: string[] = [];
+        for (const em of (emailMatches || []).slice(0, 3)) {
+          commLines.push(`- Email: ${em.subject || '(no subject)'} from ${em.from || 'unknown'}`);
+        }
+        for (const sms of (recentSms || []).slice(0, 3)) {
+          commLines.push(`- SMS (${sms.direction}): ${sms.bodyPreview}`);
+        }
+        sections.push({
+          heading: 'Communication Context',
+          content: commLines.join('\n')
+        });
+      }
+
+      const nextActions: string[] = [];
+      if (pendingOutboundProposal) {
+        nextActions.push(`Review and send staged ${pendingOutboundProposal.channel.toUpperCase()} draft to ${pendingOutboundProposal.exactParams.resolvedRecipient || pendingOutboundProposal.exactParams.to}.`);
+      }
+      if (briefing.scheduleConflictsCount > 0) {
+        nextActions.push(`Resolve ${briefing.scheduleConflictsCount} open schedule conflict(s).`);
+      }
+      if (briefing.overdueRemindersCount > 0) {
+        nextActions.push(`Follow up on ${briefing.overdueRemindersCount} overdue reminder(s).`);
+      }
+      if (nextActions.length === 0) {
+        nextActions.push('Review the synthesized package and confirm any edits or outbound actions.');
+      }
+
+      const title = goal ? goal.slice(0, 96) : 'Synthesized Deliverable Package';
+      const executiveSummary =
+        `Packaged ${format.replace('_', ' ')} cross-referencing ${memoryRefs.length} memory note(s), ` +
+        `${workspaceRefs.length} workspace file(s), and ${briefing.openCommitments.length} open commitment(s).`;
+      const readyToUseDraft = [
+        `# ${title}`,
+        '',
+        executiveSummary,
+        '',
+        ...sections.flatMap((s) => [`## ${s.heading}`, s.content, '']),
+        '## Recommended Next Actions',
+        ...nextActions.map((a) => `- ${a}`)
+      ].join('\n');
+
+      deliverable = {
+        title,
+        format,
+        executiveSummary,
+        sections,
+        readyToUseDraft,
+        workspaceRefs,
+        memoryRefs,
+        nextActions,
+        generatedAt: new Date().toISOString()
+      };
+      coordinatedActions.push({
+        label: `Packaged ready-to-use ${format.replace('_', ' ')} deliverable`,
+        category: 'task',
+        detail: title
+      });
+    }
+  }
+
   const summaryParts: string[] = [];
   if (coordinatedActions.length > 0) {
     summaryParts.push(coordinatedActions.map((a) => a.label).join('; '));
@@ -894,6 +1141,7 @@ export async function executeCoordinatedGoal(
     savedMemory,
     createdCommitment,
     boundedTask,
+    deliverable,
     pendingOutboundProposal,
     notes,
     receiptId: receipt.id
