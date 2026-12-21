@@ -1,11 +1,13 @@
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
-import { ErrorBoundary } from './components/ErrorBoundary.tsx';
+import { ErrorBoundary, installGlobalClientErrorListeners } from './components/ErrorBoundary.tsx';
 import './index.css';
 
 import { getInMemorySessionId, setInMemorySessionId } from './lib/authSession';
 import { initPushSubscription } from './lib/pushNotifications';
+
+installGlobalClientErrorListeners();
 
 interface AuthSessionDetail {
   authenticated: boolean;

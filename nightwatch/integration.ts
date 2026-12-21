@@ -438,11 +438,13 @@ export function gateOutboundUrlWithNightwatch(
     purpose?: EgressPurpose;
     customBaseDir?: string;
     recordBlockedSignal?: boolean;
+    extraAllowedHosts?: string[];
   } = {}
 ): { allowed: boolean; reason: string; evaluation: EgressEvaluation } {
   const evaluation = evaluateEgress(rawUrl, {
     purpose: options.purpose,
-    customBaseDir: options.customBaseDir
+    customBaseDir: options.customBaseDir,
+    extraAllowedHosts: options.extraAllowedHosts
   });
 
   if (!evaluation.allowed && options.recordBlockedSignal) {
@@ -627,6 +629,7 @@ export async function gatedFetch(
     maxRedirects?: number;
     fetchFn?: typeof fetch;
     allowBodySecrets?: boolean;
+    extraAllowedHosts?: string[];
   } = {}
 ): Promise<Response> {
   const fetchFn = options.fetchFn || globalThis.fetch;
@@ -638,7 +641,8 @@ export async function gatedFetch(
     const gate = gateOutboundUrlWithNightwatch(currentUrl, {
       purpose: options.purpose,
       customBaseDir: options.customBaseDir,
-      recordBlockedSignal: true
+      recordBlockedSignal: true,
+      extraAllowedHosts: options.extraAllowedHosts
     });
     if (!gate.allowed) {
       throw new Error(`[Nightwatch Egress] ${gate.reason}`);

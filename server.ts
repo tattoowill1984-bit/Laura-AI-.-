@@ -219,7 +219,12 @@ import {
   verifyRemediationOutcome,
   writeEvidencePackage
 } from './nightwatch/index';
-import { dispatchErrorHandoffToTelegram } from './error_handoff';
+import {
+  applyEngineeringPatchForIncident,
+  getRecoveryIncidentById,
+  handleAutonomousErrorRecovery,
+  listRecoveryIncidents
+} from './error_handoff';
 import {
   DEFAULT_SESSION_TTL_MS,
   createAuthenticatedSession,
@@ -637,14 +642,14 @@ process.on('uncaughtException', (err) => {
   console.warn('[Larua Autonomous Self-Healing] Intercepted Uncaught Exception:', err?.message || err);
   appendToLedger('SYSTEM_UNCAUGHT_EXCEPTION_RECOVERED', { error: err?.message || String(err) });
   selfHealCycle();
-  void dispatchErrorHandoffToTelegram({ source: 'uncaughtException', error: err, context: 'server_process' });
+  void handleAutonomousErrorRecovery({ source: 'uncaughtException', error: err, context: 'server_process' });
 });
 
 process.on('unhandledRejection', (reason) => {
   console.warn('[Larua Autonomous Self-Healing] Intercepted Unhandled Rejection:', reason);
   appendToLedger('SYSTEM_UNHANDLED_REJECTION_RECOVERED', { reason: String(reason) });
   selfHealCycle();
-  void dispatchErrorHandoffToTelegram({ source: 'unhandledRejection', error: reason, context: 'server_process' });
+  void handleAutonomousErrorRecovery({ source: 'unhandledRejection', error: reason, context: 'server_process' });
 });
 
 // Initialize Gemini Client Lazily (must precede boot bootstrap block)
@@ -5043,6 +5048,126 @@ Persistent Knowledge & Memory Principles:
       res.json({ success: true, cycle: result.cycle, state: loadSelfImprovementState() });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err?.message || 'Failed to revert self-improvement cycle' });
+    }
+  });
+
+  // Autonomous Error Recovery & Browser Telemetry Endpoints
+  app.post('/api/telemetry/client-error', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'Authenticated owner session or trusted dev workspace header required.'
+      });
+    }
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const rate = consumePersistentRateLimit({
+      key: `client_telemetry:${clientIp}`,
+      limit: 15,
+      windowMs: 60_000
+    });
+    if (!rate.allowed) {
+      return res.status(429).json({
+        success: false,
+        error: 'RATE_LIMIT_EXCEEDED',
+        message: 'Too many client error telemetry events; please wait briefly.'
+      });
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const message = typeof body.message === 'string' ? body.message.trim().slice(0, 500) : '';
+      if (!message) {
+        return res.status(400).json({
+          success: false,
+          error: 'INVALID_PAYLOAD',
+          message: 'Non-empty error message is required.'
+        });
+      }
+      const errObj = new Error(message);
+      errObj.name = typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 80) : 'BrowserUIError';
+      if (typeof body.stack === 'string' && body.stack.trim()) {
+        errObj.stack = body.stack.slice(0, 2500);
+      }
+      const incident = await handleAutonomousErrorRecovery({
+        source: 'browser_ui',
+        error: errObj,
+        component: typeof body.component === 'string' ? body.component.slice(0, 100) : 'BrowserUI',
+        context: typeof body.context === 'string' ? body.context.slice(0, 160) : 'browser_ui',
+        stack: typeof body.stack === 'string' ? body.stack.slice(0, 2500) : undefined,
+        componentStack: typeof body.componentStack === 'string' ? body.componentStack.slice(0, 1500) : undefined,
+        url: typeof body.url === 'string' ? body.url.slice(0, 200) : undefined
+      });
+      res.json({
+        success: true,
+        incident: {
+          id: incident.id,
+          signature: incident.signature,
+          status: incident.status,
+          authorityTier: incident.authorityTier,
+          occurrences: incident.occurrences,
+          externalHandoff: incident.externalHandoff
+        }
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to record client error incident' });
+    }
+  });
+
+  app.get('/api/recovery/incidents', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      const limit = Math.max(1, Math.min(Number(req.query?.limit || 50), 200));
+      const status = typeof req.query?.status === 'string' ? (req.query.status.trim() as any) : undefined;
+      const incidents = listRecoveryIncidents({ status, limit });
+      res.json({
+        success: true,
+        count: incidents.length,
+        engineeringEndpointConfigured: Boolean(String(process.env.LARUA_ENGINEERING_ENDPOINT_URL || '').trim()),
+        incidents
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to load recovery incidents' });
+    }
+  });
+
+  app.get('/api/recovery/incidents/:id', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    const incident = getRecoveryIncidentById(req.params.id);
+    if (!incident) {
+      return res.status(404).json({ success: false, error: 'INCIDENT_NOT_FOUND', message: 'Recovery incident not found.' });
+    }
+    res.json({ success: true, incident });
+  });
+
+  app.post('/api/recovery/incidents/:id/patch', async (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN',
+        message: 'Applying an engineering recovery patch requires OPERATE authorization.'
+      });
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const canApproveCritical = isAuthorizedCaller(req, 'ADMINISTER');
+      const result = await applyEngineeringPatchForIncident({
+        incidentId: req.params.id,
+        actor: 'owner_api',
+        patchSummary: typeof body.patchSummary === 'string' ? body.patchSummary : 'Authorized recovery patch',
+        filePatches: Array.isArray(body.filePatches) ? body.filePatches : [],
+        verificationCommand:
+          body.verificationCommand && typeof body.verificationCommand === 'object'
+            ? body.verificationCommand
+            : undefined,
+        explicitApproval: Boolean(body.explicitApproval) && canApproveCritical
+      });
+      res.status(result.statusCode).json(result);
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to apply engineering patch' });
     }
   });
 
@@ -9892,9 +10017,10 @@ Persistent Knowledge & Memory Principles:
     console.warn('[Express Global Interceptor]:', err?.message || err);
     appendToLedger('EXPRESS_ERROR_RECOVERED', { error: err?.message || String(err), url: req.url });
     selfHealCycle();
-    void dispatchErrorHandoffToTelegram({
+    void handleAutonomousErrorRecovery({
       source: 'express_error',
       error: err,
+      component: String(req.path || req.url || 'express').slice(0, 80),
       context: `${req.method || 'REQ'} ${String(req.path || req.url || '/').slice(0, 80)}`
     });
     if (!res.headersSent) {

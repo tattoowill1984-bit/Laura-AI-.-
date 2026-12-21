@@ -1441,6 +1441,82 @@ export function getOpenApiSpec(appBaseUrl: string = 'http://localhost:3000'): Re
             '400': { description: 'Validation error or Android companion not paired' }
           }
         }
+      },
+      '/incidents': {
+        get: {
+          summary: 'List Autonomous Recovery Incidents (INSPECT)',
+          description: 'List captured runtime, server, and browser UI incidents along with investigation notes, routine verification results, and external handoff status.',
+          operationId: 'laruaListRecoveryIncidents',
+          parameters: [
+            { name: 'status', in: 'query', schema: { type: 'string' }, description: 'Optional incident status filter' },
+            { name: 'limit', in: 'query', schema: { type: 'integer', default: 50 }, description: 'Max incidents returned' }
+          ],
+          responses: {
+            '200': { description: 'Incidents returned successfully' }
+          }
+        }
+      },
+      '/incidents/{id}': {
+        get: {
+          summary: 'Inspect Specific Recovery Incident (INSPECT)',
+          operationId: 'laruaGetRecoveryIncident',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Incident ID' }
+          ],
+          responses: {
+            '200': { description: 'Incident details' },
+            '404': { description: 'Incident not found' }
+          }
+        }
+      },
+      '/incidents/{id}/patch': {
+        post: {
+          summary: 'Submit & Verify Engineering Patch for Incident (OPERATE)',
+          description: 'Receives proposed file patches for an open incident, validates workspace & security boundaries, snapshots backups, verifies with compiler/tests, and automatically rolls back on regression.',
+          operationId: 'laruaApplyIncidentPatch',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Incident ID' }
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    patchSummary: { type: 'string' },
+                    filePatches: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          path: { type: 'string' },
+                          content: { type: 'string' },
+                          summary: { type: 'string' }
+                        },
+                        required: ['path', 'content']
+                      }
+                    },
+                    verificationCommand: {
+                      type: 'object',
+                      properties: {
+                        command: { type: 'string' },
+                        args: { type: 'array', items: { type: 'string' } }
+                      }
+                    },
+                    explicitApproval: { type: 'boolean' }
+                  },
+                  required: ['filePatches']
+                }
+              }
+            }
+          },
+          responses: {
+            '200': { description: 'Patch applied, verified, and retained' },
+            '403': { description: 'Blocked by security boundary or missing ADMINISTER approval' },
+            '422': { description: 'Patch failed verification and was automatically rolled back' }
+          }
+        }
       }
     }
   };
@@ -2673,6 +2749,102 @@ export function createLaruaBridgeRouter(): Router {
       success: outcome.success
     });
     res.status(outcome.statusCode).json(outcome.body);
+  });
+
+  // 19. Autonomous Recovery & Engineering Incident Bridge Routes
+  router.get('/incidents', enforceRole('INSPECT'), async (req: Request, res: Response) => {
+    const { listRecoveryIncidents } = await import('./error_handoff.js');
+    const auth = (req as any).bridgeAuth;
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const status = typeof req.query?.status === 'string' ? (req.query.status.trim() as any) : undefined;
+    const limit = Math.max(1, Math.min(Number(req.query?.limit || 50), 200));
+    const incidents = listRecoveryIncidents({ status, limit });
+    logBridgeAudit({
+      clientIdentity: auth.identity,
+      clientIp,
+      requestedOperation: 'GET /incidents',
+      requiredPermission: 'INSPECT',
+      clientPermission: auth.role,
+      decision: 'GRANTED',
+      details: { count: incidents.length, status: status || 'all' },
+      durationMs: 1,
+      success: true
+    });
+    res.json({
+      success: true,
+      count: incidents.length,
+      engineeringEndpointConfigured: Boolean(String(process.env.LARUA_ENGINEERING_ENDPOINT_URL || '').trim()),
+      incidents
+    });
+  });
+
+  router.get('/incidents/:id', enforceRole('INSPECT'), async (req: Request, res: Response) => {
+    const { getRecoveryIncidentById } = await import('./error_handoff.js');
+    const auth = (req as any).bridgeAuth;
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const incident = getRecoveryIncidentById(req.params.id);
+    logBridgeAudit({
+      clientIdentity: auth.identity,
+      clientIp,
+      requestedOperation: `GET /incidents/${req.params.id}`,
+      requiredPermission: 'INSPECT',
+      clientPermission: auth.role,
+      decision: 'GRANTED',
+      denialReason: incident ? undefined : 'INCIDENT_NOT_FOUND',
+      details: { incidentId: req.params.id },
+      durationMs: 1,
+      success: Boolean(incident)
+    });
+    if (!incident) {
+      res.status(404).json({
+        success: false,
+        error: 'INCIDENT_NOT_FOUND',
+        message: `Recovery incident "${req.params.id}" not found.`
+      });
+      return;
+    }
+    res.json({ success: true, incident });
+  });
+
+  router.post('/incidents/:id/patch', enforceRole('OPERATE'), async (req: Request, res: Response) => {
+    const { applyEngineeringPatchForIncident } = await import('./error_handoff.js');
+    const auth = (req as any).bridgeAuth;
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const startTime = Date.now();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const canApproveCritical = hasSufficientPermission(auth.role, 'ADMINISTER');
+
+    const outcome = await applyEngineeringPatchForIncident({
+      incidentId: req.params.id,
+      actor: auth.identity,
+      patchSummary: typeof body.patchSummary === 'string' ? body.patchSummary : `Bridge patch by ${auth.identity}`,
+      filePatches: Array.isArray(body.filePatches) ? body.filePatches : [],
+      verificationCommand:
+        body.verificationCommand && typeof body.verificationCommand === 'object'
+          ? body.verificationCommand
+          : undefined,
+      explicitApproval: Boolean(body.explicitApproval) && canApproveCritical
+    });
+
+    logBridgeAudit({
+      clientIdentity: auth.identity,
+      clientIp,
+      requestedOperation: `POST /incidents/${req.params.id}/patch`,
+      requiredPermission: 'OPERATE',
+      clientPermission: auth.role,
+      decision: outcome.statusCode === 403 ? 'DENIED' : 'GRANTED',
+      denialReason: outcome.error,
+      details: {
+        incidentId: req.params.id,
+        applied: outcome.applied,
+        verified: outcome.verified,
+        rolledBack: outcome.rolledBack
+      },
+      durationMs: Date.now() - startTime,
+      success: outcome.success
+    });
+
+    res.status(outcome.statusCode).json(outcome);
   });
 
   return router;
