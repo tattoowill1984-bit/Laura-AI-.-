@@ -79,7 +79,7 @@ export function getIdentity(customBaseDir?: string): LaruaIdentity {
   const defaultIdentity: LaruaIdentity = {
     name: 'Larua',
     archetype: 'Personal AI Assistant & Companion',
-    essence: 'Gemini 4 Hydrogen autonomous agent engine running as a warm, perceptive, resourceful personal assistant—built to adapt patiently to each person, remember context, handle responsibilities independently, respect privacy, learn from corrections, and exercise sound judgment without ever being judgmental.',
+    essence: 'LARUA — an autonomous personal AI assistant system whose identity, continuity, and memory exist independently of the underlying language models (using Gemini 3.5 Flash Lite for everyday conversation and Gemini 4 Hydrogen for engineering, debugging, and self-repair).',
     coreDirectives: [
       'JUDGMENT WITHOUT BEING JUDGMENTAL: Exercise sound judgment on timing, privacy, and when to act vs. ask, while remaining patient, warm, and adaptive to every person without lecturing or condescension.',
       'ADAPTIVE & TEACHABLE: Learn how different people think, communicate, and work; take corrections gracefully without defensiveness and improve from experience.',
@@ -222,8 +222,9 @@ export function recordMemory(
   category: SovereignMemoryItem['category'],
   key: string,
   content: string,
-  confidence = 0.95,
-  customBaseDir?: string
+  confidence = 0.78,
+  customBaseDir?: string,
+  options?: { verified?: boolean }
 ): SovereignMemoryItem {
   const memories = getLongTermMemory(customBaseDir);
   const existingIndex = memories.findIndex(m => m.key.toLowerCase() === key.toLowerCase());
@@ -251,10 +252,15 @@ export function recordMemory(
   saveLongTermMemory(memories, customBaseDir);
   appendToLedger('MEMORY_CONSOLIDATED', { key, category, contentLength: content.length }, customBaseDir);
 
-  // Authoritative sync to Unified Century Memory
+  // Authoritative sync to Unified Century Memory without auto-promoting unverified memories to 'verified'
   try {
     const layer: 'foundational' | 'semantic' =
       category === 'directive' || category === 'user_model' ? 'foundational' : 'semantic';
+    const trustState = options?.verified
+      ? ('verified' as const)
+      : category === 'directive'
+      ? ('provisional' as const)
+      : ('unverified' as const);
     const recordInput = {
       recordId: `LTM-${item.id}-${Date.now().toString(36)}`,
       content,
@@ -262,7 +268,7 @@ export function recordMemory(
       origin: 'sovereign_spine.recordMemory',
       topic: key,
       confidence,
-      trustState: 'verified' as const
+      trustState
     };
     if (customBaseDir) {
       new UnifiedMemoryService(customBaseDir).remember(recordInput);
@@ -546,15 +552,19 @@ const LEGACY_RETIRED_MODELS = new Set([
 
 export interface TaskComplexityAssessment {
   tier: 'standard' | 'complex';
+  taskRole: 'conversation' | 'development';
   recommendedEngine: 'gemini-3.5-flash-lite' | 'gemini-4-hydrogen';
   reasons: string[];
 }
 
-const COMPLEX_REASONING_REGEX =
-  /\b(architect|architecture|refactor|debug|root cause|stack trace|algorithm|complexity|distributed|consensus|concurrency|race condition|deadlock|cryptograph|security audit|threat model|vulnerability|formal proof|theorem|mathematical|calculus|differential|matrix|optimize|benchmark|trade[- ]?offs?|compare and contrast|deep dive|multi[- ]step|step[- ]by[- ]step analysis|analyze .* codebase|implement .* system|self[- ]improv|self[- ]eval|dialectic|contradiction|arbitrat)\b/i;
+// Strict builder/developer/architecture boundary: ordinary conversation, long prose, multi-tool
+// everyday assistance, and file Q&A stay on Gemini 3.5 Flash Lite; Gemini 4 Hydrogen is reserved
+// for genuine source-code investigation, debugging, patching, systems architecture, and self-repair.
+const DEVELOPMENT_TASK_REGEX =
+  /\b(architect(?:ure)?|refactor|debug(?:ging)?|root cause|stack trace|bug fix|code patch|self[- ]repair|self[- ]heal|self[- ]improv(?:e|ement)|unit test|integration test|typescript error|compiler error|concurrency lock|race condition|deadlock|distributed consensus|distributed systems?\s+trade[- ]?off|cryptograph|security audit|threat model|vulnerability|formal proof|theorem|differential equation|analyze .* codebase|inspect .* source|implement .* (?:system|module|service|endpoint|function)|fix .* (?:bug|defect|error|test|build)|source[- ]code)\b/i;
 
 const CODE_SYNTAX_REGEX =
-  /```|\b(?:function|class|interface|export\s+(?:async\s+)?function|import\s+\{|SELECT\s+.+\s+FROM)\b/;
+  /```[\s\S]*```|\b(?:export\s+(?:async\s+)?function|interface\s+[A-Z]\w*|class\s+[A-Z]\w*|import\s+\{[^}]+\}\s+from\s+|SELECT\s+.+\s+FROM)\b/;
 
 export function classifyTaskComplexity(
   options: {
@@ -564,41 +574,30 @@ export function classifyTaskComplexity(
     hasAttachments?: boolean;
     contradictionActive?: boolean;
     historyLength?: number;
+    developmentTask?: boolean;
   } = {}
 ): TaskComplexityAssessment {
   const prompt = String(options.prompt || '').trim();
   const reasons: string[] = [];
 
-  if (options.specialistId && ['architect', 'researcher', 'critic', 'engineer'].includes(options.specialistId)) {
-    reasons.push(`specialist_mode:${options.specialistId}`);
+  if (options.developmentTask) {
+    reasons.push('explicit_development_task');
   }
-  if (options.contradictionActive) {
-    reasons.push('dialectical_contradiction_active');
+  if (options.specialistId && ['architect', 'engineer'].includes(options.specialistId)) {
+    reasons.push(`developer_specialist:${options.specialistId}`);
   }
-  if (typeof options.toolCount === 'number' && options.toolCount >= 4) {
-    reasons.push(`multi_tool_orchestration:${options.toolCount}`);
-  }
-  if (COMPLEX_REASONING_REGEX.test(prompt)) {
-    reasons.push('complex_reasoning_domain');
+  if (DEVELOPMENT_TASK_REGEX.test(prompt)) {
+    reasons.push('engineering_or_debugging_task');
   }
   if (CODE_SYNTAX_REGEX.test(prompt)) {
-    reasons.push('code_or_structured_syntax');
-  }
-  if (prompt.length >= 450 || prompt.split('\n').filter((l) => l.trim().length > 0).length >= 6) {
-    reasons.push('multi_clause_dense_prompt');
-  }
-  if (
-    options.hasAttachments &&
-    prompt.length >= 120 &&
-    /\b(analy[sz]e|extract|compar|audit|verify|explain|summar)\b/i.test(prompt)
-  ) {
-    reasons.push('complex_multimodal_analysis');
+    reasons.push('source_code_syntax');
   }
 
-  const isComplex = reasons.length > 0;
+  const isDevelopment = reasons.length > 0;
   return {
-    tier: isComplex ? 'complex' : 'standard',
-    recommendedEngine: isComplex ? FALLBACK_CLOUD_MODEL : PRIMARY_CLOUD_MODEL,
+    tier: isDevelopment ? 'complex' : 'standard',
+    taskRole: isDevelopment ? 'development' : 'conversation',
+    recommendedEngine: isDevelopment ? FALLBACK_CLOUD_MODEL : PRIMARY_CLOUD_MODEL,
     reasons
   };
 }
@@ -610,6 +609,7 @@ export function routePromptStrategy(
     specialistId?: string;
     toolCount?: number;
     contradictionActive?: boolean;
+    developmentTask?: boolean;
   } = {}
 ): PromptStrategy {
   const lower = prompt.toLowerCase();
@@ -617,8 +617,7 @@ export function routePromptStrategy(
     prompt,
     hasAttachments,
     specialistId: options.specialistId,
-    toolCount: options.toolCount,
-    contradictionActive: options.contradictionActive
+    developmentTask: options.developmentTask
   });
 
   if (hasAttachments || /image|photo|picture|audio|sound|file|pdf|doc/i.test(lower)) {
@@ -648,6 +647,27 @@ export function routePromptStrategy(
       primaryModel: complexity.recommendedEngine,
       temperature: 0.1,
       systemInstructionMod: 'Report exact system telemetry, memory counts, and operational health.'
+    };
+  }
+
+  if (
+    /\b(reverse[- ]engineer|bottleneck|root cause|deconstruct|work(?:ing)? backwards|invert (?:this|the problem)|why does this keep failing|what(?:'s| is) actually blocking|stuck on|first principles|unconventional|outside the box|out of the box|lateral thinking|rethink (?:this )?from scratch|orthogonal|wild idea|creative angle|challenge my assumption)\b/i.test(
+      lower
+    )
+  ) {
+    const isDivergent = /\b(unconventional|outside the box|out of the box|lateral thinking|wild idea|creative angle|brainstorm|rethink)\b/i.test(
+      lower
+    );
+    return {
+      name: isDivergent
+        ? 'Divergent & Outside-the-Box Reasoning'
+        : 'First-Principles & Reverse Engineering',
+      domain: 'reasoning',
+      primaryModel: complexity.recommendedEngine,
+      temperature: isDivergent ? 0.65 : 0.35,
+      systemInstructionMod: isDivergent
+        ? 'Think beyond the default playbook: (1) name the hidden assumption everyone accepts here, (2) invert the framing or borrow a mechanism from an unrelated domain, (3) present one solid baseline option plus 2 genuinely unconventional alternatives—grounded in reality, with exact tradeoffs and failure modes for each. No buzzwords or cheerleading.'
+        : 'Reverse-engineer the problem from first principles: (1) separate verified constraints from assumed ones, (2) work backwards from the desired outcome or failure state to isolate the single real bottleneck vs. surface symptoms, (3) test whether removing a step/dependency beats adding complexity, and (4) lay out a falsifiable next check with real tradeoffs.'
     };
   }
 

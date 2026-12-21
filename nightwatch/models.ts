@@ -13,7 +13,50 @@ export type NightwatchSignalKind =
   | 'lockdown_triggered'
   | 'quarantine_created'
   | 'rollback_executed'
-  | 'tool_policy_denied';
+  | 'tool_policy_denied'
+  | 'malware_indicator'
+  | 'threat_intel_hit'
+  | 'suspicious_url'
+  | 'apk_risk_detected'
+  | 'vulnerability_found'
+  | 'behavioral_anomaly'
+  | 'approval_requested'
+  | 'remediation_verified'
+  | 'remediation_unverified';
+
+export type NightwatchVerdict =
+  | 'confirmed_threat'
+  | 'suspicious_indicator'
+  | 'inconclusive'
+  | 'false_positive';
+
+export type EvidenceSourceKind =
+  | 'external_av'
+  | 'malware_db'
+  | 'local_signature'
+  | 'ast_behavior'
+  | 'apk_static'
+  | 'url_heuristic'
+  | 'vuln_audit'
+  | 'prompt_injection'
+  | 'behavioral_anomaly'
+  | 'integrity_monitor'
+  | 'ransomware_defense';
+
+export type ThreatIntelProviderId =
+  | 'virustotal'
+  | 'malwarebazaar'
+  | 'urlhaus'
+  | 'abuseipdb'
+  | 'osv';
+
+export type ThreatIntelLookupStatus =
+  | 'hit'
+  | 'clean'
+  | 'unknown'
+  | 'unconfigured'
+  | 'error'
+  | 'skipped_egress';
 
 export type NightwatchCapability =
   | 'file_write'
@@ -38,12 +81,33 @@ export interface NightwatchSignal {
   metadata?: Record<string, unknown>;
 }
 
+export type NightwatchClassification =
+  | 'informational'
+  | 'anomaly'
+  | 'suspicious'
+  | 'high_risk'
+  | 'confirmed_threat'
+  | 'contained'
+  | 'resolved';
+
 export interface NightwatchCase {
   caseId: string;
   title: string;
   kind: NightwatchSignalKind;
   severity: NightwatchSeverity;
   status: NightwatchCaseStatus;
+  classification?: NightwatchClassification;
+  verdict?: NightwatchVerdict;
+  verdictReason?: string;
+  confidence?: 'high' | 'medium' | 'low';
+  evidenceSources?: EvidenceSourceKind[];
+  findingIds?: string[];
+  remediationReportIds?: string[];
+  workingHypotheses?: string[];
+  alternativeExplanations?: string[];
+  remainingQuestions?: string[];
+  provenanceNote?: string;
+  aiSynthesis?: string;
   createdAt: string;
   updatedAt: string;
   resolvedAt?: string;
@@ -191,6 +255,14 @@ export interface PlaybookExecutionRecord {
   quarantinedIds: string[];
 }
 
+export type QuarantineStatus =
+  | 'metadata_only'
+  | 'quarantined'
+  | 'restored'
+  | 'pending_delete'
+  | 'deleted_verified'
+  | 'delete_failed';
+
 export interface QuarantineArtifactRecord {
   quarantineId: string;
   createdAt: string;
@@ -199,6 +271,15 @@ export interface QuarantineArtifactRecord {
   caseId?: string;
   contentPreviewRedacted: string;
   sha256: string;
+  sha1?: string;
+  md5?: string;
+  originalSizeBytes?: number;
+  vaultFilename?: string;
+  movedFromOriginal?: boolean;
+  verdict?: NightwatchVerdict;
+  status?: QuarantineStatus;
+  approvalId?: string;
+  verificationReportId?: string;
   released: boolean;
   releasedAt?: string;
 }
@@ -209,6 +290,96 @@ export interface RollbackSnapshotRecord {
   originalSha256: string;
   contentBase64: string;
   createdAt: string;
+}
+
+export interface ProviderReadinessItem {
+  provider: ThreatIntelProviderId;
+  displayName: string;
+  configured: boolean;
+  requiresKey: boolean;
+  envVarName: string | null;
+  host: string;
+  allowlisted: boolean;
+  statusNote: string;
+  capabilities: string[];
+}
+
+export interface ThreatIntelLookupResult {
+  provider: ThreatIntelProviderId;
+  indicator: string;
+  indicatorType: 'sha256' | 'url' | 'domain' | 'ip' | 'package';
+  status: ThreatIntelLookupStatus;
+  maliciousCount?: number;
+  suspiciousCount?: number;
+  totalEngines?: number;
+  summary: string;
+  rawTags?: string[];
+  referenceUrl?: string;
+  cached?: boolean;
+  checkedAt: string;
+}
+
+export interface ThreatIntelCacheEntry {
+  cacheKey: string;
+  result: ThreatIntelLookupResult;
+  expiresAtMs: number;
+}
+
+export interface InvestigationFindingRecord {
+  findingId: string;
+  caseId?: string;
+  createdAt: string;
+  target: string;
+  artifactType: 'file' | 'script' | 'apk' | 'url' | 'text' | 'workspace_audit' | 'behavioral';
+  evidenceSource: EvidenceSourceKind;
+  verdict: NightwatchVerdict;
+  severity: NightwatchSeverity;
+  confidence: 'high' | 'medium' | 'low';
+  title: string;
+  summary: string;
+  matchedIndicators: string[];
+  digests?: {
+    sha256: string;
+    sha1?: string;
+    md5?: string;
+  };
+  details?: Record<string, unknown>;
+}
+
+export interface PendingApprovalRecord {
+  approvalId: string;
+  createdAt: string;
+  updatedAt: string;
+  actionType: 'permanent_delete_quarantine' | 'permanent_delete_file';
+  target: string;
+  quarantineId?: string;
+  caseId?: string;
+  reason: string;
+  evidenceSummary: string;
+  requestedBy: string;
+  status: 'pending' | 'approved' | 'rejected' | 'executed' | 'failed';
+  decidedBy?: string;
+  decidedAt?: string;
+  decisionNote?: string;
+  verificationReportId?: string;
+}
+
+export interface RemediationVerificationReport {
+  verificationId: string;
+  verifiedAt: string;
+  caseId?: string;
+  quarantineId?: string;
+  approvalId?: string;
+  actionDescription: string;
+  originalPathChecked?: string;
+  originalPathAbsent: boolean;
+  vaultPayloadAbsent?: boolean;
+  baselineIntegrityOk: boolean;
+  canariesIntact: boolean;
+  ledgerChainValid: boolean;
+  verified: boolean;
+  blockers: string[];
+  summary: string;
 }
 
 export interface NightwatchEvidencePackage {
@@ -236,6 +407,9 @@ export interface NightwatchEvidencePackage {
   cases: NightwatchCase[];
   playbookRuns: PlaybookExecutionRecord[];
   quarantine: QuarantineArtifactRecord[];
+  findings?: InvestigationFindingRecord[];
+  approvals?: PendingApprovalRecord[];
+  remediationReports?: RemediationVerificationReport[];
   ledgerEntries: NightwatchLedgerEntry[];
   packageSha256: string;
 }

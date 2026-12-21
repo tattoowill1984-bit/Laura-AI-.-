@@ -62,6 +62,7 @@ export interface UnderstandResult {
 export interface ReconcileOptions {
   supersedesBeliefId?: string;
   confidence?: number;
+  trustState?: 'unverified' | 'provisional' | 'verified' | 'attested' | 'deprecated';
   subjectRef?: string | null;
   revisionReason?: string;
   customBaseDir?: string;
@@ -147,17 +148,28 @@ export class UnifiedMemoryService {
     const createdAt = normalizeCenturyTs(input.createdAt);
     const layer: LayerName = input.layer === 'foundational' ? 'semantic' : (input.layer || 'semantic');
     const origin = input.origin || 'user_interaction';
-    const trustState = input.trustState || 'verified';
+    const trustState = input.trustState || 'unverified';
     const recordId = input.recordId || `rec_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 
     return this.withMem((mem) => {
-      // Ingest canonical record into Century Memory
+      // Ingest canonical record into Century Memory without auto-promoting unverified claims
       mem.ingestRecord(recordId, layer, rawContent, origin, createdAt, trustState, input.subjectRef || null);
 
       let beliefId: string | undefined;
       if (input.topic) {
-        const confidence = typeof input.confidence === 'number' ? input.confidence : 0.95;
-        const revisionReason = input.metadata?.reason ? String(input.metadata.reason) : 'Unified remember assertion';
+        const defaultConf =
+          trustState === 'verified' || trustState === 'attested'
+            ? 0.92
+            : trustState === 'provisional'
+            ? 0.72
+            : 0.6;
+        const confidence = typeof input.confidence === 'number' ? Math.max(0, Math.min(1, input.confidence)) : defaultConf;
+        const existingBelief = mem.latestActiveBelief(input.topic);
+        const revisionReason = input.metadata?.reason
+          ? String(input.metadata.reason)
+          : existingBelief && existingBelief.conclusion !== rawContent
+          ? `Contradicting/updated claim from ${origin} (supersedes ${existingBelief.beliefId})`
+          : 'Unified remember assertion';
         beliefId = mem.upsertBelief(
           input.topic,
           rawContent,
@@ -272,12 +284,21 @@ export class UnifiedMemoryService {
     }
 
     const now = nowUtcIso();
-    const confidence = typeof options.confidence === 'number' ? options.confidence : 0.95;
     const revisionReason = options.revisionReason || 'Unified reconciliation';
 
     return this.withMem((mem) => {
       const existing = mem.latestActiveBelief(cleanTopic);
       const supersedes = existing ? existing.beliefId : null;
+      const evidenceRec = mem.readRecord(evidenceRecordId);
+      const resolvedTrustState =
+        options.trustState ||
+        (evidenceRec?.trustState === 'verified' ? 'verified' : 'provisional');
+      const confidence =
+        typeof options.confidence === 'number'
+          ? Math.max(0, Math.min(1, options.confidence))
+          : resolvedTrustState === 'verified'
+          ? 0.92
+          : 0.78;
 
       const beliefId = mem.upsertBelief(
         cleanTopic,
@@ -288,7 +309,7 @@ export class UnifiedMemoryService {
         {
           txFrom: ts(now),
           validFrom: ts(now),
-          trustState: 'verified'
+          trustState: resolvedTrustState
         }
       );
 
@@ -577,6 +598,314 @@ export function deleteWorkingMemory(scopeKey: string): boolean {
   return getUnifiedMemoryService().deleteWorkingContext(scopeKey);
 }
 
+export interface LosslessConsolidationReport {
+  executedAt: string;
+  sourcesScanned: {
+    unifiedMemory: number;
+    longTermMemory: number;
+    knowledgeBase: number;
+  };
+  recordsIngested: number;
+  recordsAlreadyPresent: number;
+  exactDuplicateClusters: number;
+  preservedAliasesCount: number;
+  duplicateLinksCreated: number;
+  topicLinksCreated: number;
+  divergentTopicPairsDetected: number;
+  originalCharsScanned: number;
+  retainedCharsTotal: number;
+  informationLossChars: number;
+  integrityVerified: boolean;
+  receiptId?: string;
+}
+
+function fingerprintNormalizedContent(text: string): string {
+  const normalized = String(text || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
+}
+
+function normalizeTopicKey(key?: string): string {
+  return String(key || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_.:-]+/g, '_');
+}
+
+export function runLosslessMemoryConsolidation(options: {
+  customBaseDir?: string;
+  recordReceipt?: boolean;
+} = {}): LosslessConsolidationReport {
+  const baseDir = options.customBaseDir
+    ? path.resolve(options.customBaseDir)
+    : path.resolve(process.cwd(), '.sovereign_state');
+
+  interface StagedEntry {
+    recordId: string;
+    sourceFile: 'unified_memory.json' | 'long_term_memory.json' | 'knowledge_base.json';
+    layer: LayerName;
+    rawContent: string;
+    topicKey: string;
+    createdAt: string;
+    contentHash: string;
+    trustState: 'unverified' | 'provisional' | 'verified';
+    confidence: number;
+  }
+
+  const staged: StagedEntry[] = [];
+  const sourcesScanned = { unifiedMemory: 0, longTermMemory: 0, knowledgeBase: 0 };
+
+  // 1. Read unified_memory.json (non-destructive)
+  const uPath = path.join(baseDir, 'unified_memory.json');
+  if (fs.existsSync(uPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(uPath, 'utf8'));
+      const items = Array.isArray(parsed?.items) ? parsed.items : [];
+      for (const item of items) {
+        if (!item?.id || typeof item?.content !== 'string' || !item.content.trim()) continue;
+        sourcesScanned.unifiedMemory += 1;
+        const layer: LayerName = item.type === 'CONVERSATION_CONTEXT' ? 'episodic' : 'semantic';
+        staged.push({
+          recordId: `UMEM-${item.id}`,
+          sourceFile: 'unified_memory.json',
+          layer,
+          rawContent: item.content,
+          topicKey: normalizeTopicKey(item.key),
+          createdAt: normalizeLegacyMigrationTs(item.createdAt),
+          contentHash: fingerprintNormalizedContent(item.content),
+          trustState: item.verified ? 'verified' : 'provisional',
+          confidence: typeof item.confidence === 'number' ? item.confidence : 0.85
+        });
+      }
+    } catch (err) {
+      console.warn('[LosslessConsolidation] Could not read unified_memory.json:', err);
+    }
+  }
+
+  // 2. Read long_term_memory.json (non-destructive)
+  const ltmPath = path.join(baseDir, 'long_term_memory.json');
+  if (fs.existsSync(ltmPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(ltmPath, 'utf8'));
+      const items = Array.isArray(parsed) ? parsed : [];
+      for (const item of items) {
+        if (!item?.id || typeof item?.content !== 'string' || !item.content.trim()) continue;
+        sourcesScanned.longTermMemory += 1;
+        staged.push({
+          recordId: `LTM-${item.id}`,
+          sourceFile: 'long_term_memory.json',
+          layer: 'semantic',
+          rawContent: item.content,
+          topicKey: normalizeTopicKey(item.key),
+          createdAt: normalizeLegacyMigrationTs(item.createdAt),
+          contentHash: fingerprintNormalizedContent(item.content),
+          trustState: 'verified',
+          confidence: typeof item.confidence === 'number' ? item.confidence : 0.92
+        });
+      }
+    } catch (err) {
+      console.warn('[LosslessConsolidation] Could not read long_term_memory.json:', err);
+    }
+  }
+
+  // 3. Read knowledge_base.json (non-destructive)
+  const kbPath = path.join(baseDir, 'knowledge_base.json');
+  if (fs.existsSync(kbPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(kbPath, 'utf8'));
+      const items = Array.isArray(parsed?.items) ? parsed.items : [];
+      for (const item of items) {
+        const rawText = typeof item?.statement === 'string' ? item.statement : item?.content;
+        if (!item?.id || typeof rawText !== 'string' || !rawText.trim()) continue;
+        sourcesScanned.knowledgeBase += 1;
+        const layer: LayerName =
+          item.category === 'procedure'
+            ? 'procedural'
+            : item.category === 'experience'
+            ? 'episodic'
+            : 'semantic';
+        staged.push({
+          recordId: `KB-${item.id}`,
+          sourceFile: 'knowledge_base.json',
+          layer,
+          rawContent: rawText,
+          topicKey: normalizeTopicKey(item.key || item.subject),
+          createdAt: normalizeLegacyMigrationTs(item.createdAt),
+          contentHash: fingerprintNormalizedContent(rawText),
+          trustState: 'verified',
+          confidence: typeof item.confidence === 'number' ? item.confidence : 0.9
+        });
+      }
+    } catch (err) {
+      console.warn('[LosslessConsolidation] Could not read knowledge_base.json:', err);
+    }
+  }
+
+  let recordsIngested = 0;
+  let recordsAlreadyPresent = 0;
+  let duplicateLinksCreated = 0;
+  let topicLinksCreated = 0;
+  let divergentTopicPairsDetected = 0;
+  let exactDuplicateClusters = 0;
+  let preservedAliasesCount = 0;
+  let originalCharsScanned = 0;
+  let retainedCharsTotal = 0;
+
+  const result = withCenturyMemory(options.customBaseDir, (mem) => {
+    const hasEdge = (sourceId: string, targetId: string, relation: string): boolean => {
+      const edges = mem.getEdges(sourceId, 'source');
+      return edges.some((e) => e.targetId === targetId && e.relation === relation);
+    };
+
+    // Pass A: Ingest EVERY source record verbatim (zero truncation, zero deletion)
+    for (const entry of staged) {
+      originalCharsScanned += entry.rawContent.length;
+      const existing = mem.readRecord(entry.recordId);
+      if (!existing) {
+        mem.ingestRecord(
+          entry.recordId,
+          entry.layer,
+          entry.rawContent,
+          `consolidation:${entry.sourceFile}`,
+          entry.createdAt,
+          entry.trustState,
+          entry.topicKey || null
+        );
+        recordsIngested += 1;
+      } else {
+        recordsAlreadyPresent += 1;
+      }
+      const verifiedRec = mem.readRecord(entry.recordId);
+      if (verifiedRec && typeof verifiedRec.content === 'string') {
+        retainedCharsTotal += verifiedRec.content.length;
+      }
+    }
+
+    // Pass B: Group EXACT content duplicates via SHA-256 while preserving every alias record
+    const byHash = new Map<string, StagedEntry[]>();
+    for (const entry of staged) {
+      const list = byHash.get(entry.contentHash) || [];
+      list.push(entry);
+      byHash.set(entry.contentHash, list);
+    }
+    for (const group of byHash.values()) {
+      if (group.length < 2) continue;
+      exactDuplicateClusters += 1;
+      const canonical = group[0];
+      for (let i = 1; i < group.length; i++) {
+        const alias = group[i];
+        preservedAliasesCount += 1;
+        if (!hasEdge(alias.recordId, canonical.recordId, 'same_content_as')) {
+          mem.addEdge({
+            sourceId: alias.recordId,
+            targetId: canonical.recordId,
+            relation: 'same_content_as',
+            weight: 1.0,
+            evidenceRecordId: alias.recordId,
+            createdAt: alias.createdAt
+          });
+          duplicateLinksCreated += 1;
+        }
+      }
+    }
+
+    // Pass C: Cross-link records sharing a topic key — preserving divergent claims side-by-side
+    const byTopic = new Map<string, StagedEntry[]>();
+    for (const entry of staged) {
+      if (!entry.topicKey) continue;
+      const list = byTopic.get(entry.topicKey) || [];
+      list.push(entry);
+      byTopic.set(entry.topicKey, list);
+    }
+    for (const group of byTopic.values()) {
+      if (group.length < 2) continue;
+      const anchor = group[0];
+      for (let i = 1; i < group.length; i++) {
+        const other = group[i];
+        if (other.contentHash === anchor.contentHash) {
+          if (!hasEdge(other.recordId, anchor.recordId, 'shares_topic_with')) {
+            mem.addEdge({
+              sourceId: other.recordId,
+              targetId: anchor.recordId,
+              relation: 'shares_topic_with',
+              weight: 0.9,
+              evidenceRecordId: other.recordId,
+              createdAt: other.createdAt
+            });
+            topicLinksCreated += 1;
+          }
+        } else {
+          divergentTopicPairsDetected += 1;
+          if (!hasEdge(other.recordId, anchor.recordId, 'divergent_claim_same_topic')) {
+            mem.addEdge({
+              sourceId: other.recordId,
+              targetId: anchor.recordId,
+              relation: 'divergent_claim_same_topic',
+              weight: 1.0,
+              evidenceRecordId: other.recordId,
+              createdAt: other.createdAt
+            });
+            topicLinksCreated += 1;
+          }
+        }
+      }
+    }
+
+    const informationLossChars = Math.max(0, originalCharsScanned - retainedCharsTotal);
+    return {
+      informationLossChars,
+      integrityVerified: informationLossChars === 0
+    };
+  });
+
+  let receiptId: string | undefined;
+  if (options.recordReceipt !== false) {
+    try {
+      const receipt = recordActionReceipt({
+        actionType: 'memory_write',
+        actor: 'unified_memory_service',
+        capabilityUsed: 'unified_memory.consolidateLosslessly',
+        riskLevel: 'low',
+        reversible: true,
+        rawInput: {
+          sourcesScanned,
+          recordsIngested,
+          exactDuplicateClusters,
+          divergentTopicPairsDetected
+        },
+        summary: `Lossless consolidation: ${recordsIngested} ingested, ${exactDuplicateClusters} exact duplicate cluster(s) linked (${preservedAliasesCount} alias(es) preserved), ${divergentTopicPairsDetected} divergent topic pair(s) cross-linked, ${result.informationLossChars} chars lost.`,
+        outcome: 'executed',
+        changedTarget: options.customBaseDir
+          ? path.join(path.resolve(options.customBaseDir), 'century_memory.db')
+          : '.sovereign_state/century_memory.db',
+        provenance: 'Lossless Memory Consolidation',
+        receiptCategory: 'internal_diagnostic',
+        customBaseDir: options.customBaseDir
+      });
+      receiptId = receipt.id;
+    } catch {
+      // non-fatal
+    }
+  }
+
+  return {
+    executedAt: new Date().toISOString(),
+    sourcesScanned,
+    recordsIngested,
+    recordsAlreadyPresent,
+    exactDuplicateClusters,
+    preservedAliasesCount,
+    duplicateLinksCreated,
+    topicLinksCreated,
+    divergentTopicPairsDetected,
+    originalCharsScanned,
+    retainedCharsTotal,
+    informationLossChars: result.informationLossChars,
+    integrityVerified: result.integrityVerified,
+    ...(receiptId ? { receiptId } : {})
+  };
+}
+
 export function listWorkingMemory(prefix?: string): WorkingContextEntry[] {
   return getUnifiedMemoryService().listWorkingContexts(prefix);
 }
+

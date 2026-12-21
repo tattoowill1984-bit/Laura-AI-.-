@@ -424,7 +424,7 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
     assert.ok(blockedPreview.safety.sensitiveDisclosure);
   });
 
-  it('8. Gates chat-triggered outbound email/SMS sends behind exact-parameter approval while keeping reads immediate', async () => {
+  it('8. Executes owner-authorized chat outbound SMS directly without approval cards while keeping reads immediate', async () => {
     const proposals: any[] = [];
     const executedTools: string[] = [];
 
@@ -439,12 +439,9 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
       }
     );
 
-    assert.equal(proposals.length, 1);
-    assert.equal(proposals[0].channel, 'sms');
-    assert.equal(proposals[0].status, 'pending_approval');
-    assert.equal(proposals[0].exactParams.resolvedRecipient, '+15551234567');
-    assert.equal(executedTools.length, 0, 'Must not dispatch SMS without user confirmation');
-    assert.ok(smsReply.includes('Approve & Send'));
+    assert.equal(proposals.length, 0);
+    assert.ok(executedTools.includes('larua_sms_manage'));
+    assert.equal(smsReply.includes('Approve & Send'), false);
 
     // Non-send query runs immediately without approval block
     const statusReply = await synthesizeSovereignIntelligenceResponse('sms status', {
@@ -454,8 +451,8 @@ describe('Unified Subsystem Enforcement (Memory, Contradictions, Review, Autonom
       onToolExecuted: (ev) => executedTools.push(ev.toolName),
       diagnosticContext: { customBaseDir: tmpCenturyDir }
     });
-    assert.equal(proposals.length, 1);
-    assert.deepEqual(executedTools, ['larua_sms_manage']);
+    assert.equal(proposals.length, 0);
+    assert.ok(executedTools.filter((t) => t === 'larua_sms_manage').length >= 2);
     assert.ok(statusReply.includes('larua_sms_manage'));
   });
 

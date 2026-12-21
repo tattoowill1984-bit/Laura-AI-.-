@@ -390,7 +390,8 @@ export async function executeCoordinatedGoal(
           layer: 'semantic',
           origin: context.source || 'assistant_coordinator',
           topic: memKey,
-          trustState: 'verified'
+          confidence: 0.82,
+          trustState: 'provisional'
         });
       } catch {
         // ignore

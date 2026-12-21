@@ -9,3 +9,12 @@ export * from './playbooks.js';
 export * from './evidence.js';
 export * from './core.js';
 export * from './integration.js';
+export * from './threat_intel.js';
+export * from './analyzers.js';
+export * from './vault.js';
+export * from './investigator.js';
+export * from './self_protect.js';
+export * from './rate_limit.js';
+export * from './circuit_breaker.js';
+export * from './checkpoint.js';
+

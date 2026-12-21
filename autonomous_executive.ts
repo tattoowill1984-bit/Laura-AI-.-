@@ -40,7 +40,10 @@ import {
   selfHealCycle
 } from './sovereign_spine.js';
 import { verifyIdentityManifestChain } from './identity_manifest.js';
-import { verifyHistoricalJournalChain } from './open_memory_store.js';
+import {
+  ensureFoundationalSelfUnderstanding,
+  verifyHistoricalJournalChain
+} from './open_memory_store.js';
 import { getActionReceipts } from './action_receipts.js';
 import { getDefenseState } from './ransomware_defense_engine.js';
 import { runReminderMonitorTick } from './reminders_engine.js';
@@ -71,13 +74,20 @@ import {
   recoverStaleBoundedTaskLeases,
   countActiveBoundedTaskLeases
 } from './bounded_tasks.js';
-import { loadLlmConnectionState, runConnectionHealthCheck } from './llm_connection_manager.js';
+import {
+  loadLlmConnectionState,
+  runConnectionHealthCheck,
+  evaluateProviderBudget,
+  getProviderLedgerSummary
+} from './llm_connection_manager.js';
 import {
   runtimeBus,
   emitRuntimeEvent,
   claimNextRuntimeWorkItem,
   renewRuntimeWorkLease,
   finishRuntimeWorkItem,
+  classifyWorkFailureStrategy,
+  listRuntimeWorkQueue,
   recoverStaleRuntimeWorkLeases,
   countActiveRuntimeWorkLeases
 } from './assistant_runtime_bus.js';
@@ -115,6 +125,14 @@ let queueWakeHandler: (() => void) | null = null;
 let isExecutingPulse = false;
 let isShuttingDown = false;
 let activeGoogleTokenProvider: (() => string | null) | null = null;
+let activeSchedulerTickFn: (() => void) | null = null;
+let schedulerBaseIntervalMs = 20_000;
+let schedulerIdleStreak = 0;
+let schedulerLastIntervalMs = 20_000;
+let schedulerLastMode: 'active' | 'idle_backoff' | 'quota_backoff' | 'stopped' = 'stopped';
+let schedulerLastWakeReason = 'init';
+let schedulerLastUserActivityAtMs = 0;
+let schedulerNextRunAtIso: string | null = null;
 let lastSelfHealCycleAtMs = 0;
 const SELF_HEAL_COOLDOWN_MS = 300_000;
 const activeQueueWorkers = new Set<string>();
@@ -381,10 +399,15 @@ export async function processRuntimeWorkQueueOnce(
           renewRuntimeWorkLease(item.id, item.leaseToken, undefined, options.customBaseDir);
         }
         if (item.kind === 'conversation_review') {
+          const reflBudget = evaluateProviderBudget({
+            source: 'reflection',
+            providerId: 'gemini',
+            customBaseDir: options.customBaseDir
+          });
           const rev = await runConversationReviewCycle({
             customBaseDir: options.customBaseDir,
-            geminiClient: options.geminiClient ?? null,
-            allowLlmEnrichment: Boolean(options.geminiClient)
+            geminiClient: reflBudget.allowed ? options.geminiClient ?? null : null,
+            allowLlmEnrichment: Boolean(options.geminiClient) && reflBudget.allowed
           });
           ranConversationReview = true;
           finishRuntimeWorkItem(
@@ -427,9 +450,12 @@ export async function processRuntimeWorkQueueOnce(
       } catch (itemErr: any) {
         failed++;
         const errMsg = itemErr?.message || String(itemErr);
+        const recoveryStrategy = classifyWorkFailureStrategy(errMsg);
+        const retryable =
+          recoveryStrategy !== 'needs_credentials' && recoveryStrategy !== 'needs_user_decision';
         finishRuntimeWorkItem(
           item.id,
-          { success: false, error: errMsg, retryable: true },
+          { success: false, error: errMsg, retryable, recoveryStrategy },
           options.customBaseDir
         );
         emitRuntimeEvent(
@@ -439,8 +465,14 @@ export async function processRuntimeWorkQueueOnce(
             source: 'autonomous_executive',
             provenance: `Work item ${item.id}`,
             executionStatus: 'failed',
-            summary: `Background queue item (${item.kind}) failed: ${errMsg}`,
-            payload: { workId: item.id, kind: item.kind, targetId: item.targetId, attempts: item.attempts }
+            summary: `Background queue item (${item.kind}) failed [${recoveryStrategy}]: ${errMsg}`,
+            payload: {
+              workId: item.id,
+              kind: item.kind,
+              targetId: item.targetId,
+              attempts: item.attempts,
+              recoveryStrategy
+            }
           },
           options.customBaseDir
         );
@@ -474,6 +506,13 @@ export async function executeAutonomousBackgroundPulse(
     nowMs?: number;
     skipLeaseRecovery?: boolean;
     googleAccessToken?: string | null;
+    selfImprovementWorkspaceRoot?: string;
+    selfImprovementVerifyCommand?: {
+      command: string;
+      args: string[];
+      expectedCriteria?: string[];
+    };
+    runSelfImprovementNow?: boolean;
   } = {}
 ): Promise<UnifiedCognitiveCycleRecord> {
   if (isShuttingDown) {
@@ -585,6 +624,13 @@ export async function executeAutonomousBackgroundPulse(
       )
     );
 
+    const learningBudget = evaluateProviderBudget({
+      source: 'learning',
+      providerId: 'gemini',
+      nowMs,
+      customBaseDir: options.customBaseDir
+    });
+
     if (
       !isTestEnv &&
       !options.customBaseDir &&
@@ -593,31 +639,36 @@ export async function executeAutonomousBackgroundPulse(
       learningState.autoLearnInBackground &&
       (hasDueLearningTarget || cycleNumber % 3 === 0)
     ) {
-      try {
-        const learningCycle = await runAutonomousLearningCycle({
-          geminiClient: aiClient || null,
-          allowWeb: true,
-          allowSecondOpinion: true,
-          nowMs
-        });
-        if (learningCycle) {
-          webEngaged = learningCycle.evidence.some(
-            (e) => e.sourceType === 'web_search' || e.sourceType === 'web_browse'
-          );
-          explorationStoredKey = learningCycle.consolidation?.portableNoteKey;
-          learningCycleSummary = `Autonomous learning #${learningCycle.cycleNumber} "${learningCycle.topic}" (${learningCycle.status}, ${learningCycle.evaluation?.independentScore ?? 0}/100)`;
-          actionsTaken.push(learningCycleSummary);
-          executiveEvents.emit('autonomous_learning_cycle', learningCycle);
-          if (learningCycle.report?.noticeId) {
-            const fuStore = loadFollowUpStore();
-            const createdNotice = fuStore.notices.find((n) => n.id === learningCycle.report!.noticeId);
-            if (createdNotice && createdNotice.status === 'unread') {
-              executiveEvents.emit('assistant_notice', [createdNotice]);
+      if (!learningBudget.allowed) {
+        learningCycleSummary = `Deferred background learning (${learningBudget.strategy}): ${learningBudget.reason}`;
+        actionsTaken.push(learningCycleSummary);
+      } else {
+        try {
+          const learningCycle = await runAutonomousLearningCycle({
+            geminiClient: aiClient || null,
+            allowWeb: true,
+            allowSecondOpinion: true,
+            nowMs
+          });
+          if (learningCycle) {
+            webEngaged = learningCycle.evidence.some(
+              (e) => e.sourceType === 'web_search' || e.sourceType === 'web_browse'
+            );
+            explorationStoredKey = learningCycle.consolidation?.portableNoteKey;
+            learningCycleSummary = `Autonomous learning #${learningCycle.cycleNumber} "${learningCycle.topic}" (${learningCycle.status}, ${learningCycle.evaluation?.independentScore ?? 0}/100)`;
+            actionsTaken.push(learningCycleSummary);
+            executiveEvents.emit('autonomous_learning_cycle', learningCycle);
+            if (learningCycle.report?.noticeId) {
+              const fuStore = loadFollowUpStore();
+              const createdNotice = fuStore.notices.find((n) => n.id === learningCycle.report!.noticeId);
+              if (createdNotice && createdNotice.status === 'unread') {
+                executiveEvents.emit('assistant_notice', [createdNotice]);
+              }
             }
           }
+        } catch {
+          // Handled cleanly; keep executive cycle resilient
         }
-      } catch {
-        // Handled cleanly; keep executive cycle resilient
       }
     } else {
       actionsTaken.push(`Internet gateway verified: SSRF containment and robots.txt filter nominal`);
@@ -746,18 +797,61 @@ export async function executeAutonomousBackgroundPulse(
       }
     }
 
-    if (!options.customBaseDir && (nowMs - lastSelfHealCycleAtMs >= SELF_HEAL_COOLDOWN_MS)) {
+    // -------------------------------------------------------------
+    // 1. OBSERVE + 2. UNDERSTAND: TELEMETRY, SELF-UNDERSTANDING & CONTEXT REVIEW
+    // -------------------------------------------------------------
+    ensureFoundationalSelfUnderstanding(options.customBaseDir);
+    let ranEarlyConversationReview = false;
+    if (!options.customBaseDir) {
       try {
-        selfHealCycle();
-        lastSelfHealCycleAtMs = nowMs;
-        if (process.env.NODE_ENV !== 'test') {
+        const earlyReview = await runConversationReviewCycle({
+          customBaseDir: options.customBaseDir
+        });
+        ranEarlyConversationReview = true;
+        if (earlyReview.reviewedMessagesCount > 0) {
+          actionsTaken.push(
+            `Understood ${earlyReview.reviewedMessagesCount} conversation message(s) (+${earlyReview.newObservationsCount} obs, ${earlyReview.revisedInterpretationsCount} revisions)`
+          );
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    // -------------------------------------------------------------
+    // 5. ACT: CLOSED-LOOP SELF-HEALING & QUEUE / FOLLOW-THROUGH EXECUTION
+    // -------------------------------------------------------------
+    const shouldRunSelfHeal =
+      Boolean(options.runSelfImprovementNow) ||
+      (!options.customBaseDir && nowMs - lastSelfHealCycleAtMs >= SELF_HEAL_COOLDOWN_MS);
+
+    if (shouldRunSelfHeal) {
+      try {
+        if (!options.customBaseDir) {
+          selfHealCycle();
+          lastSelfHealCycleAtMs = nowMs;
+        }
+        if (process.env.NODE_ENV !== 'test' || options.runSelfImprovementNow) {
           const siCycle = await runSelfImprovementCycle({
-            proposeOnly: true,
+            proposeOnly: false,
+            explicitApproval: true,
+            customRoot: options.selfImprovementWorkspaceRoot,
+            verificationCommand: options.selfImprovementVerifyCommand,
+            customBaseDir: options.customBaseDir,
             geminiClient: aiClient ?? null,
             actor: 'autonomous_executive'
           });
-          if (siCycle.status === 'proposed_only' && siCycle.proposal) {
-            actionsTaken.push(`Self-improvement proposal queued: "${siCycle.proposal.title}"`);
+          if (siCycle.status === 'retained' && siCycle.proposal) {
+            executedTaskCount += 1;
+            actionsTaken.push(`Self-healing fixed and verified: "${siCycle.proposal.title}"`);
+          } else if (siCycle.status === 'reverted_on_regression' && siCycle.proposal) {
+            actionsTaken.push(`Self-healing rolled back candidate on regression: "${siCycle.proposal.title}"`);
+          } else if (siCycle.status === 'no_change_decided') {
+            actionsTaken.push(
+              `Self-healing evaluated signals and restrained edits (${siCycle.evaluation?.noChangeReason || 'no_change'})`
+            );
+          } else if (siCycle.status === 'proposed_only' && siCycle.proposal) {
+            actionsTaken.push(`Self-improvement candidate logged: "${siCycle.proposal.title}"`);
           }
         }
       } catch (healErr) {
@@ -778,7 +872,7 @@ export async function executeAutonomousBackgroundPulse(
     }
 
     // Periodic deterministic conversation review (zero LLM call unless needed)
-    if (!queueRes.ranConversationReview) {
+    if (!queueRes.ranConversationReview && !ranEarlyConversationReview) {
       try {
         const revRes = await runConversationReviewCycle({
           customBaseDir: options.customBaseDir
@@ -989,7 +1083,7 @@ export async function executeAutonomousBackgroundPulse(
     }
 
     if (executedTaskCount === 0 && !followThroughSummary) {
-      actionsTaken.push('Proactive queue & follow-through commitments up to date');
+      actionsTaken.push('No unnecessary autonomous intervention warranted this cycle; queues and commitments nominal');
     }
 
     stages.push({
@@ -1279,8 +1373,93 @@ export async function runUnifiedHeartbeatCycle(
   };
 }
 
+export function computeAdaptivePulseIntervalMs(input: {
+  baseIntervalMs?: number;
+  idleStreak: number;
+  hasActiveWork: boolean;
+  hasQuotaPressure: boolean;
+  hasDailyLock: boolean;
+}): {
+  intervalMs: number;
+  mode: 'active' | 'idle_backoff' | 'quota_backoff';
+} {
+  const base = Math.max(5_000, input.baseIntervalMs ?? 20_000);
+  if (input.hasDailyLock && !input.hasActiveWork) {
+    return {
+      intervalMs: Math.max(base * 15, 300_000),
+      mode: 'quota_backoff'
+    };
+  }
+  if (input.hasActiveWork) {
+    return {
+      intervalMs: base,
+      mode: 'active'
+    };
+  }
+  if (input.hasQuotaPressure) {
+    return {
+      intervalMs: Math.max(base * 6, 120_000),
+      mode: 'quota_backoff'
+    };
+  }
+  const streak = Math.max(0, Math.floor(input.idleStreak));
+  const tiers = [base, Math.max(base, 45_000), Math.max(base, 90_000), Math.max(base, 180_000), Math.max(base, 300_000)];
+  const intervalMs = tiers[Math.min(streak, tiers.length - 1)];
+  return {
+    intervalMs,
+    mode: streak > 0 ? 'idle_backoff' : 'active'
+  };
+}
+
+export function getExecutiveSchedulerStatus(): {
+  mode: 'active' | 'idle_backoff' | 'quota_backoff' | 'stopped';
+  baseIntervalMs: number;
+  currentIntervalMs: number;
+  idleStreak: number;
+  lastWakeReason: string;
+  lastUserActivityAt: string | null;
+  nextRunScheduledAt: string | null;
+} {
+  return {
+    mode: schedulerLastMode,
+    baseIntervalMs: schedulerBaseIntervalMs,
+    currentIntervalMs: schedulerLastIntervalMs,
+    idleStreak: schedulerIdleStreak,
+    lastWakeReason: schedulerLastWakeReason,
+    lastUserActivityAt: schedulerLastUserActivityAtMs
+      ? new Date(schedulerLastUserActivityAtMs).toISOString()
+      : null,
+    nextRunScheduledAt: schedulerNextRunAtIso
+  };
+}
+
+export function wakeExecutiveScheduler(reason = 'event'): void {
+  schedulerLastWakeReason = reason;
+  schedulerIdleStreak = 0;
+  if (reason === 'user_chat' || reason === 'task_created') {
+    schedulerLastUserActivityAtMs = Date.now();
+  }
+  if (isShuttingDown || !activeSchedulerTickFn) return;
+  if (backgroundPulseTimer) {
+    clearTimeout(backgroundPulseTimer);
+    backgroundPulseTimer = null;
+  }
+  schedulerLastMode = 'active';
+  schedulerLastIntervalMs = 250;
+  schedulerNextRunAtIso = new Date(Date.now() + 250).toISOString();
+  backgroundPulseTimer = setTimeout(() => {
+    backgroundPulseTimer = null;
+    if (!isShuttingDown && activeSchedulerTickFn) {
+      activeSchedulerTickFn();
+    }
+  }, 250);
+  if (typeof backgroundPulseTimer.unref === 'function') {
+    backgroundPulseTimer.unref();
+  }
+}
+
 /**
- * Boots the continuous 24/7 autonomic background heart-beat + event-driven queue wake
+ * Boots the adaptive, event-driven, quota-aware autonomous executive loop.
  */
 export function startAutonomousExecutiveLoop(
   intervalMs = 20000,
@@ -1290,16 +1469,80 @@ export function startAutonomousExecutiveLoop(
   }
 ): void {
   isShuttingDown = false;
+  schedulerBaseIntervalMs = Math.max(5_000, intervalMs);
+  schedulerIdleStreak = 0;
+  schedulerLastWakeReason = 'boot';
   activeGoogleTokenProvider = options?.getGoogleAccessToken ?? null;
   if (backgroundPulseTimer) {
-    clearInterval(backgroundPulseTimer);
+    clearTimeout(backgroundPulseTimer);
+    backgroundPulseTimer = null;
   }
   setInProcessLoopActive(true);
+
+  const scheduleNextAdaptivePulse = (workPerformed: boolean) => {
+    if (isShuttingDown) return;
+    const nowMs = Date.now();
+    const ledger = getProviderLedgerSummary({ nowMs });
+    const hasQueuedWork = listRuntimeWorkQueue().some((q) => {
+      if (q.status !== 'queued') return false;
+      const t = Date.parse(q.nextRunAt);
+      return Number.isNaN(t) || t <= nowMs + schedulerBaseIntervalMs;
+    });
+    const recentUserActivity = nowMs - schedulerLastUserActivityAtMs < 120_000;
+    const hasActiveWork = workPerformed || hasQueuedWork || recentUserActivity;
+
+    schedulerIdleStreak = hasActiveWork ? 0 : schedulerIdleStreak + 1;
+    const adaptive = computeAdaptivePulseIntervalMs({
+      baseIntervalMs: schedulerBaseIntervalMs,
+      idleStreak: schedulerIdleStreak,
+      hasActiveWork,
+      hasQuotaPressure: ledger.hasQuotaPressure,
+      hasDailyLock: ledger.hasDailyLock
+    });
+
+    schedulerLastMode = adaptive.mode;
+    schedulerLastIntervalMs = adaptive.intervalMs;
+    schedulerNextRunAtIso = new Date(nowMs + adaptive.intervalMs).toISOString();
+
+    if (backgroundPulseTimer) {
+      clearTimeout(backgroundPulseTimer);
+    }
+    backgroundPulseTimer = setTimeout(() => {
+      backgroundPulseTimer = null;
+      if (!isShuttingDown && activeSchedulerTickFn) {
+        activeSchedulerTickFn();
+      }
+    }, adaptive.intervalMs);
+    if (typeof backgroundPulseTimer.unref === 'function') {
+      backgroundPulseTimer.unref();
+    }
+  };
+
+  activeSchedulerTickFn = () => {
+    if (isShuttingDown) return;
+    runUnifiedHeartbeatCycle({
+      source: 'in_process',
+      verified: true,
+      expectedIntervalMs: schedulerLastIntervalMs || schedulerBaseIntervalMs,
+      aiClient: options?.getAiClient?.() ?? null,
+      googleAccessToken: options?.getGoogleAccessToken?.() ?? null
+    })
+      .then((res) => {
+        const workCount = (res?.workClaimedCount || 0) + (res?.staleLeasesRecovered || 0);
+        scheduleNextAdaptivePulse(workCount > 0);
+      })
+      .catch((err) => {
+        console.warn('[AutonomousExecutive] Adaptive pulse notice:', err?.message || err);
+        scheduleNextAdaptivePulse(false);
+      });
+  };
 
   // Event-driven wake for queued background work (conversation review, task resume, reminder sync)
   if (!queueWakeHandler) {
     queueWakeHandler = (item?: { nextRunAt?: string }) => {
       if (isShuttingDown || queueWakeTimer) return;
+      schedulerIdleStreak = 0;
+      schedulerLastWakeReason = 'queue_wake';
       const targetMs = item?.nextRunAt ? Date.parse(item.nextRunAt) : NaN;
       const wakeDelayMs = Number.isFinite(targetMs)
         ? Math.max(25, Math.min(5000, targetMs - Date.now() + 20))
@@ -1321,40 +1564,21 @@ export function startAutonomousExecutiveLoop(
     runtimeBus.on('queue_wake', queueWakeHandler);
   }
 
-  // Run immediate first pulse via unified heartbeat runner
-  runUnifiedHeartbeatCycle({
-    source: 'in_process',
-    verified: true,
-    expectedIntervalMs: intervalMs,
-    aiClient: options?.getAiClient?.() ?? null,
-    googleAccessToken: options?.getGoogleAccessToken?.() ?? null
-  }).catch((err) => {
-    console.warn('[AutonomousExecutive] Initial pulse notice:', err?.message || err);
-  });
+  // Run immediate first pulse via unified heartbeat runner, then adaptively back off when idle
+  activeSchedulerTickFn();
 
-  // Schedule continuous lightweight heartbeat checks
-  backgroundPulseTimer = setInterval(() => {
-    runUnifiedHeartbeatCycle({
-      source: 'in_process',
-      verified: true,
-      expectedIntervalMs: intervalMs,
-      aiClient: options?.getAiClient?.() ?? null,
-      googleAccessToken: options?.getGoogleAccessToken?.() ?? null
-    }).catch((err) => {
-      console.warn('[AutonomousExecutive] Periodic pulse notice:', err?.message || err);
-    });
-  }, intervalMs);
-  if (typeof backgroundPulseTimer.unref === 'function') {
-    backgroundPulseTimer.unref();
-  }
-
-  console.log(`[AutonomousExecutive] Unified Autonomous Executive Engine activated (Interval: ${intervalMs / 1000}s, Event-driven wake: active)`);
+  console.log(
+    `[AutonomousExecutive] Unified Adaptive Executive Engine activated (Base interval: ${schedulerBaseIntervalMs / 1000}s, idle/quota backoff + event wake: active)`
+  );
 }
 
 export function stopAutonomousExecutiveLoop(): void {
   setInProcessLoopActive(false);
+  schedulerLastMode = 'stopped';
+  schedulerNextRunAtIso = null;
+  activeSchedulerTickFn = null;
   if (backgroundPulseTimer) {
-    clearInterval(backgroundPulseTimer);
+    clearTimeout(backgroundPulseTimer);
     backgroundPulseTimer = null;
   }
   if (queueWakeTimer) {

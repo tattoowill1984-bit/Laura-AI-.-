@@ -323,6 +323,7 @@ function runDeterministicManifestSynthesis(
 export interface SwappableTurnInput {
   prompt: string;
   engineId?: ReasoningEngineId;
+  taskRole?: 'conversation' | 'development';
   customBaseDir?: string;
   manifestPaths?: { jsonPath?: string; mdPath?: string };
   geminiClient?: GoogleGenAI | null;
@@ -354,6 +355,7 @@ export function resolveGeminiCandidateModels(options: {
   discoveredModels?: string[];
   prompt?: string;
   complexReasoning?: boolean;
+  developmentTask?: boolean;
   specialistId?: string;
   toolCount?: number;
   contradictionActive?: boolean;
@@ -375,17 +377,17 @@ export function resolveGeminiCandidateModels(options: {
 
   const normalizedRequested = normalizeLegacyEngineId(options.requestedEngineId);
   const normalizedActiveModel = normalizeLegacyModelName(options.activeModelName);
-  const inferredComplexity =
-    typeof options.complexReasoning === 'boolean'
+  const isDevelopmentTurn =
+    typeof options.developmentTask === 'boolean'
+      ? options.developmentTask
+      : typeof options.complexReasoning === 'boolean'
       ? options.complexReasoning
       : options.prompt
       ? classifyTaskComplexity({
           prompt: options.prompt,
           specialistId: options.specialistId,
-          toolCount: options.toolCount,
-          contradictionActive: options.contradictionActive,
           hasAttachments: options.hasAttachments
-        }).tier === 'complex'
+        }).taskRole === 'development'
       : false;
 
   const primaryList: string[] = [];
@@ -395,7 +397,7 @@ export function resolveGeminiCandidateModels(options: {
   ) {
     primaryList.push(normalizedRequested);
   } else if (
-    inferredComplexity &&
+    isDevelopmentTurn &&
     options.autoFallbackEnabled !== false &&
     (options.activeEngineProfile === 'gemini-3.5-flash-lite' ||
       options.activeEngineProfile === 'gemini-4-hydrogen')
@@ -442,6 +444,40 @@ function cloneGeminiContents(contents: any[]): any[] {
     ...item,
     parts: Array.isArray(item?.parts) ? item.parts.map((p: any) => ({ ...p })) : []
   }));
+}
+
+function contentsHaveInlineData(contents: any[]): boolean {
+  return contents.some(
+    (item) => Array.isArray(item?.parts) && item.parts.some((p: any) => Boolean(p?.inlineData?.data))
+  );
+}
+
+function stripInlineDataFromContents(contents: any[]): any[] {
+  return contents.map((item) => {
+    const parts = Array.isArray(item?.parts) ? item.parts : [];
+    const filtered = parts.filter((p: any) => !p?.inlineData);
+    if (filtered.length === parts.length) {
+      return { ...item, parts: filtered.map((p: any) => ({ ...p })) };
+    }
+    const strippedLabels = parts
+      .filter((p: any) => p?.inlineData)
+      .map((p: any) => String(p.inlineData?.mimeType || 'binary media'))
+      .join(', ');
+    if (filtered.length === 0) {
+      filtered.push({
+        text: `[Attachment Note]: Raw inline media (${strippedLabels}) could not be parsed directly by the model; rely on any extracted text context provided.`
+      });
+    }
+    return { ...item, parts: filtered.map((p: any) => ({ ...p })) };
+  });
+}
+
+function isInlineMediaRejectionError(classified: ClassifiedProviderError, rawErr: unknown): boolean {
+  const msg = `${classified.summary || ''} ${String((rawErr as any)?.message || rawErr || '')}`.toLowerCase();
+  const status = classified.httpStatus || (rawErr as any)?.status;
+  const is400 = status === 400 || msg.includes('http 400') || msg.includes('invalid_argument') || msg.includes('code":400') || msg.includes('"code": 400');
+  if (!is400) return false;
+  return /unable to process input|empty, corrupted, or malformed|document has no pages|invalid.*(?:pdf|media|file|image|audio|video)|unsupported.*mime/i.test(msg);
 }
 
 export interface GeminiStreamingTurnOptions {
@@ -528,6 +564,8 @@ export async function executeGeminiStreamingTurn(
     }
   }
   const modelsToRun = activeCandidates.length > 0 ? activeCandidates : cooledOut;
+  let effectiveBaseContents = cloneGeminiContents(baseContents);
+  let inlineMediaFallbackApplied = false;
 
   for (let i = 0; i < modelsToRun.length; i++) {
     if (isClientDisconnected?.() || streamedSuccessfully) break;
@@ -547,13 +585,22 @@ export async function executeGeminiStreamingTurn(
       Array.isArray(t?.functionDeclarations) ? t.functionDeclarations : []
     );
     const hasActionTools = fnDecls.some(
-      (d: any) => d?.name && !['larua_web_search', 'web_search', 'larua_web_browse'].includes(d.name)
+      (d: any) =>
+        d?.name &&
+        ![
+          'larua_web_search',
+          'web_search',
+          'larua_web_browse',
+          'larua_web_research',
+          'larua_analyze_image',
+          'larua_analyze_page_media'
+        ].includes(d.name)
     );
     if (isSearchInquiry && !hasActionTools) {
       try {
         const responseStream = await ai.models.generateContentStream({
           model,
-          contents: cloneGeminiContents(baseContents),
+          contents: cloneGeminiContents(effectiveBaseContents),
           config: {
             systemInstruction,
             ...useModelConfig,
@@ -606,6 +653,12 @@ export async function executeGeminiStreamingTurn(
         const classified = classifyProviderError(searchErr, 'Google Gemini', model);
         failures.push(classified);
 
+        if (!inlineMediaFallbackApplied && contentsHaveInlineData(effectiveBaseContents) && isInlineMediaRejectionError(classified, searchErr)) {
+          inlineMediaFallbackApplied = true;
+          effectiveBaseContents = stripInlineDataFromContents(effectiveBaseContents);
+          turnBlocked.push(`Gemini (${model}) rejected raw inline attachment bytes; retrying with extracted text context.`);
+        }
+
         if (classified.category === 'quota_exhausted') {
           skipDirectAttempt = true;
           quotaFailedModels.add(model);
@@ -653,7 +706,7 @@ export async function executeGeminiStreamingTurn(
     try {
       const MAX_AUTONOMOUS_CYCLES = 10;
       let cycleCount = 0;
-      const attemptContents = cloneGeminiContents(baseContents);
+      const attemptContents = cloneGeminiContents(effectiveBaseContents);
 
       while (cycleCount < MAX_AUTONOMOUS_CYCLES && !isClientDisconnected?.()) {
         cycleCount++;
@@ -784,6 +837,66 @@ export async function executeGeminiStreamingTurn(
       const classified = classifyProviderError(directErr, 'Google Gemini', model);
       failures.push(classified);
 
+      // If Gemini rejected raw inline PDF/media bytes with HTTP 400 INVALID_ARGUMENT, strip inlineData
+      // and retry the SAME model immediately using the already-extracted text isolation blocks.
+      if (!inlineMediaFallbackApplied && contentsHaveInlineData(effectiveBaseContents) && isInlineMediaRejectionError(classified, directErr)) {
+        inlineMediaFallbackApplied = true;
+        effectiveBaseContents = stripInlineDataFromContents(effectiveBaseContents);
+        turnBlocked.push(`Gemini (${model}) rejected raw inline attachment bytes; retrying with extracted text context.`);
+        try {
+          if (!isClientDisconnected?.()) {
+            const textRetryStream = await ai.models.generateContentStream({
+              model,
+              contents: cloneGeminiContents(effectiveBaseContents),
+              config: {
+                systemInstruction,
+                ...useModelConfig,
+                ...(tools.length > 0 ? { tools } : {}),
+                abortSignal: AbortSignal.timeout(35000)
+              }
+            });
+            for await (const chunk of textRetryStream) {
+              if (isClientDisconnected?.()) break;
+              const textChunk = chunk.text;
+              if (textChunk) {
+                const modeLabel = specialistName !== 'Larua Core' ? specialistName : promptStrategyName;
+                const keepGoing = onText?.(textChunk, { engine: model, mode: modeLabel });
+                if (keepGoing === false) break;
+                accumulatedResponseText += textChunk;
+                streamedSuccessfully = true;
+                successfulEngine = model;
+              }
+            }
+            if (streamedSuccessfully) {
+              recordGeminiProviderStatus(true, model);
+              onModelSuccess?.({
+                model,
+                latencyMs: Date.now() - stepStart,
+                mode: 'Extracted-Text Fallback'
+              });
+              break;
+            }
+          }
+        } catch (retryErr: any) {
+          recordGeminiProviderStatus(false, model, retryErr);
+          const retryClassified = classifyProviderError(retryErr, 'Google Gemini', model);
+          failures.push(retryClassified);
+          if (retryClassified.category === 'quota_exhausted') {
+            quotaFailedModels.add(model);
+            lastQuotaErr = retryErr;
+            turnBlocked.push(`Gemini (${model}) quota rate-limit: ${retryClassified.summary}`);
+          } else {
+            turnBlocked.push(`Gemini (${model}) error: ${retryClassified.summary}`);
+          }
+          onFailover?.({
+            from: model,
+            to: nextFallbackTarget,
+            reason: retryClassified.summary.slice(0, 80) || 'Engine failover'
+          });
+          continue;
+        }
+      }
+
       const hasMoreCapableFallback = i + 1 < modelsToRun.length;
       const canRetryToolFree =
         classified.category !== 'quota_exhausted' &&
@@ -803,7 +916,7 @@ export async function executeGeminiStreamingTurn(
           if (isClientDisconnected?.()) break;
           const plainStream = await ai.models.generateContentStream({
             model,
-            contents: cloneGeminiContents(baseContents),
+            contents: cloneGeminiContents(effectiveBaseContents),
             config: {
               systemInstruction,
               ...useModelConfig,
@@ -1114,7 +1227,7 @@ export async function executeSwappableReasoningTurn(
     !input.engineId &&
     allowFallback &&
     targetEngine === 'gemini-3.5-flash-lite' &&
-    turnComplexity.tier === 'complex';
+    turnComplexity.taskRole === 'development';
   const candidateSequence: ReasoningEngineId[] = allowFallback
     ? Array.from(
         new Set<ReasoningEngineId>(
@@ -1240,4 +1353,35 @@ export async function executeSwappableReasoningTurn(
     failureCategory,
     diagnosticFailures: diagnosticFailures.length > 0 ? diagnosticFailures : undefined
   };
+}
+
+/**
+ * Dedicated Gemini 4 Hydrogen development & engineering execution boundary.
+ * Used for source-code investigation, root-cause diagnosis, concrete patching, and self-repair
+ * without altering the primary Gemini 3.5 conversational engine assignment.
+ */
+export async function executeHydrogenDevelopmentTurn(input: {
+  prompt: string;
+  systemInstruction?: string;
+  geminiClient?: GoogleGenAI | null;
+  history?: Array<{ role: 'user' | 'model'; content: string }>;
+  customBaseDir?: string;
+  manifestPaths?: { jsonPath?: string; mdPath?: string };
+}): Promise<SwappableTurnOutput> {
+  return executeSwappableReasoningTurn({
+    prompt: input.prompt,
+    engineId: 'gemini-4-hydrogen',
+    allowFallback: true,
+    customBaseDir: input.customBaseDir,
+    manifestPaths: input.manifestPaths,
+    geminiClient: input.geminiClient,
+    history: input.history,
+    systemInstructionOverride:
+      input.systemInstruction ||
+      [
+        'You are Gemini 4 Hydrogen acting strictly as LARUA’s builder, debugger, and software engineering engine.',
+        'Investigate concrete files, identify root causes precisely, and produce verified minimal code patches.',
+        'Do not fabricate test passes, receipts, or file mutations.'
+      ].join('\n')
+  });
 }

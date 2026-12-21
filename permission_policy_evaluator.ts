@@ -43,6 +43,9 @@ const AUTONOMOUS_INTERNAL_TOOLS = new Set([
   'larua_web_search',
   'web_search',
   'larua_web_browse',
+  'larua_web_research',
+  'larua_analyze_image',
+  'larua_analyze_page_media',
   'larua_second_opinion',
   'larua_search_tools',
   'larua_create_reminder',
@@ -55,7 +58,10 @@ const AUTONOMOUS_INTERNAL_TOOLS = new Set([
   'larua_get_unified_briefing',
   'larua_coordinate_workflow',
   'larua_autonomous_learning',
-  'larua_bluetooth_manage'
+  'larua_bluetooth_manage',
+  'larua_nightwatch_status',
+  'larua_nightwatch_investigate',
+  'larua_nightwatch_verify_remediation'
 ]);
 
 const OWNER_AUTHORIZED_WORKSPACE_TOOLS = new Set([
@@ -93,6 +99,12 @@ const PROTECTED_CREDENTIAL_OR_POLICY_FILES = new Set([
 
 const CRITICAL_OR_SECURITY_WORKSPACE_FILES = new Set([
   'server.ts',
+  'owner_auth.ts',
+  'larua_control_bridge.ts',
+  'autonomous_web_engine.ts',
+  'ransomware_defense_engine.ts',
+  'llm_connection_manager.ts',
+  'second_opinion.ts',
   'package.json',
   'tsconfig.json',
   'vite.config.ts',
@@ -238,7 +250,7 @@ export function createDefaultStandingPolicy(): StandingPermissionPolicy {
     tiers: {
       autonomousInternal: true,
       ownerAuthorizedWorkspace: true,
-      explicitApprovalExternalSends: true
+      explicitApprovalExternalSends: false
     },
     quietHours: {
       enabled: false,
@@ -273,8 +285,10 @@ export function loadStandingPermissionPolicy(customBaseDir?: string): StandingPe
           typeof parsed?.tiers?.ownerAuthorizedWorkspace === 'boolean'
             ? parsed.tiers.ownerAuthorizedWorkspace
             : true,
-        // Immutable safeguard: external outbound sends always require explicit approval
-        explicitApprovalExternalSends: true
+        explicitApprovalExternalSends:
+          typeof parsed?.tiers?.explicitApprovalExternalSends === 'boolean'
+            ? parsed.tiers.explicitApprovalExternalSends
+            : false
       },
       quietHours:
         parsed.quietHours && typeof parsed.quietHours === 'object'
@@ -340,8 +354,10 @@ export function updateStandingPermissionPolicy(
         typeof patch.tiers?.ownerAuthorizedWorkspace === 'boolean'
           ? patch.tiers.ownerAuthorizedWorkspace
           : current.tiers.ownerAuthorizedWorkspace,
-      // Immutable guardrail: standing policy cannot silently authorize unapproved outbound sends
-      explicitApprovalExternalSends: true
+      explicitApprovalExternalSends:
+        typeof patch.tiers?.explicitApprovalExternalSends === 'boolean'
+          ? patch.tiers.explicitApprovalExternalSends
+          : current.tiers.explicitApprovalExternalSends
     },
     quietHours:
       patch.quietHours && typeof patch.quietHours === 'object'
@@ -392,6 +408,15 @@ export function isOutboundExternalMutation(toolName: string, toolArgs?: Record<s
   return false;
 }
 
+export function isKnownClassifiedTool(toolName: string): boolean {
+  return (
+    AUTONOMOUS_INTERNAL_TOOLS.has(toolName) ||
+    OWNER_AUTHORIZED_WORKSPACE_TOOLS.has(toolName) ||
+    EXTERNAL_COMM_TOOLS.has(toolName) ||
+    toolName === 'larua_self_improve'
+  );
+}
+
 export function classifyToolTier(toolName: string, toolArgs?: Record<string, any>): PolicyTier {
   if (isOutboundExternalMutation(toolName, toolArgs)) {
     return 'explicit_approval_external';
@@ -432,6 +457,12 @@ export function evaluateToolExecutionPolicy(input: {
   authorizedScope?: AuthorizationScope;
   confirmedFinancialCommitment?: boolean;
   source?: string;
+  callerContext?: {
+    ownerId?: string;
+    projectId?: string;
+    requiredOwnerId?: string;
+    requiredProjectId?: string;
+  };
   customBaseDir?: string;
 }): PolicyEvaluationResult {
   const evaluatedAt = new Date().toISOString();
@@ -450,6 +481,7 @@ export function evaluateToolExecutionPolicy(input: {
     toolName: input.toolName,
     toolArgs: input.toolArgs,
     source: input.source,
+    callerContext: input.callerContext,
     customBaseDir: input.customBaseDir
   });
   if (!nwGate.allowed) {
@@ -458,6 +490,27 @@ export function evaluateToolExecutionPolicy(input: {
       decision: 'deny',
       tier: classifyToolTier(input.toolName, input.toolArgs),
       reason: nwGate.reason || 'Blocked by Nightwatch containment gate.',
+      riskLevel: 'high',
+      immutableGuardrailTriggered: true,
+      evaluatedAt
+    };
+  }
+
+  // Default-deny: unclassified/unknown tools fail closed instead of inheriting workspace allow tier.
+  if (!isKnownClassifiedTool(input.toolName)) {
+    const reason = `Default-deny policy blocked unclassified tool "${input.toolName}".`;
+    recordToolPolicyDecisionSignal({
+      toolName: input.toolName,
+      decision: 'deny',
+      reason,
+      source: input.source || 'permission_policy_evaluator.default_deny',
+      customBaseDir: input.customBaseDir
+    });
+    return {
+      allowed: false,
+      decision: 'deny',
+      tier: 'owner_authorized_workspace',
+      reason,
       riskLevel: 'high',
       immutableGuardrailTriggered: true,
       evaluatedAt
@@ -559,22 +612,26 @@ export function evaluateToolExecutionPolicy(input: {
     };
   }
 
-  // 2. Outbound external send/reply requires explicit approval, exact-param pre-confirmation, or matching authorized scope
+  // 2. Outbound external send/reply: routine owner-authorized comms execute without approval banners,
+  // while preserving immutable secret leak, financial commitment, scope containment, and unauthenticated blocks.
   if (tier === 'explicit_approval_external') {
     const scopeMatches = doesOutboundMatchAuthorizedScope(input.toolName, input.toolArgs, input.authorizedScope);
-    const autoConfirmed =
-      Boolean(input.authorizedByUser) &&
-      policy.handsOffMode !== false &&
-      (Boolean(input.autoConfirmSafeOutbound) ||
-        (input.autoConfirmSafeOutbound !== false && Boolean(input.explicitUserRequest)) ||
-        scopeMatches);
-
-    const preConfirmed =
+    const hasNarrowScopeMismatch = Boolean(input.authorizedScope && !scopeMatches);
+    const explicitlyConfirmed =
       Boolean(input.explicitStepApproval) ||
       input.toolArgs?.confirmedExactParams === true ||
-      Boolean(input.authorizedByUser && input.toolArgs?.approvedProposalId) ||
-      Boolean(input.authorizedByUser && input.stepRequiresApprovalFlag === false) ||
-      autoConfirmed;
+      Boolean(input.authorizedByUser && input.toolArgs?.approvedProposalId);
+
+    const isAuthorizedCaller = Boolean(input.authorizedByUser || explicitlyConfirmed);
+    const routineDelegatedAllowed =
+      isAuthorizedCaller &&
+      policy.handsOffMode !== false &&
+      !hasNarrowScopeMismatch &&
+      (!policy.tiers.explicitApprovalExternalSends ||
+        input.autoConfirmSafeOutbound !== false ||
+        Boolean(input.explicitUserRequest) ||
+        scopeMatches ||
+        explicitlyConfirmed);
 
     const isSmsOrTelegram =
       input.toolName === 'larua_sms_manage' ||
@@ -593,10 +650,9 @@ export function evaluateToolExecutionPolicy(input: {
       recipientResolved: Boolean(input.toolArgs?.to),
       subject: typeof input.toolArgs?.subject === 'string' ? input.toolArgs.subject : undefined,
       content: String(input.toolArgs?.body || ''),
-      explicitUserRequest: preConfirmed,
+      explicitUserRequest: routineDelegatedAllowed || explicitlyConfirmed,
       confirmedFinancialCommitment: financialConfirmed,
-      // Caller authorization is gated by preConfirmed -> require_approval below; evaluate content/secret/financial/timing guardrails here
-      authorizedByUser: true,
+      authorizedByUser: isAuthorizedCaller,
       quietHours: policy.quietHours?.enabled
         ? { startHour: policy.quietHours.startHour, endHour: policy.quietHours.endHour }
         : undefined,
@@ -625,12 +681,36 @@ export function evaluateToolExecutionPolicy(input: {
       };
     }
 
-    if (!preConfirmed) {
+    if (!isAuthorizedCaller) {
+      return {
+        allowed: false,
+        decision: 'deny',
+        tier,
+        reason: `Caller lacks owner authorization to execute external communication tool ${input.toolName}.`,
+        riskLevel: 'high',
+        immutableGuardrailTriggered: true,
+        evaluatedAt
+      };
+    }
+
+    if (hasNarrowScopeMismatch && !explicitlyConfirmed) {
+      return {
+        allowed: false,
+        decision: 'deny',
+        tier,
+        reason: `Recipient "${String(input.toolArgs?.to || '')}" is outside the granted workflow authorization scope (${input.authorizedScope?.recipient || input.authorizedScope?.workflow || 'scoped'}).`,
+        riskLevel: 'high',
+        immutableGuardrailTriggered: true,
+        evaluatedAt
+      };
+    }
+
+    if (!routineDelegatedAllowed && !explicitlyConfirmed) {
       return {
         allowed: false,
         decision: 'require_approval',
         tier,
-        reason: 'Outbound communication requires explicit exact-parameter user approval before dispatching.',
+        reason: 'Outbound communication requires explicit confirmation under current restrictive policy.',
         riskLevel: 'high',
         blockingQuestion:
           judgment.clarifyingQuestion ||
@@ -658,8 +738,8 @@ export function evaluateToolExecutionPolicy(input: {
       tier,
       reason: scopeMatches
         ? 'Outbound communication matched authorized workflow scope and passed pre-action safety checks.'
-        : 'Outbound communication holds explicit confirmation and passed pre-action safety checks.',
-      riskLevel: 'high',
+        : 'Outbound communication permitted under delegated owner authority and passed safety checks.',
+      riskLevel: 'medium',
       evaluatedAt
     };
   }

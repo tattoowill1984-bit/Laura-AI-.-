@@ -1,12 +1,17 @@
 import type {
   HardeningState,
   NightwatchCase,
+  NightwatchClassification,
   NightwatchSignal,
   NightwatchSignalKind,
   PlaybookExecutionRecord
 } from './models.js';
 import { createCaseId, createSignalId } from './ids.js';
-import { appendLedgerEvent, verifyPersistedLedgerChain } from './integrity.js';
+import {
+  appendLedgerEvent,
+  verifyPersistedLedgerChain,
+  verifySelfProtectionBaselines
+} from './integrity.js';
 import { loadCases, loadHardeningState, loadPlaybookRuns, saveCases } from './storage.js';
 import {
   ensureCanarySentinels,
@@ -16,6 +21,9 @@ import {
 } from './hardening.js';
 import { runDefensiveEnvironmentScan, type DefenseScanReport } from './defense.js';
 import { evaluateAndTriggerPlaybooks } from './playbooks.js';
+import { verifyEvidenceCheckpoints } from './checkpoint.js';
+import { hasNonClosedBreaker } from './circuit_breaker.js';
+import { getGatedFetchDnsPinningMode } from './integration.js';
 
 export interface ReportSignalInput {
   kind: NightwatchSignalKind;
@@ -32,6 +40,64 @@ export interface ReportSignalOutcome {
   signal: NightwatchSignal;
   caseRecord: NightwatchCase;
   playbookRun: PlaybookExecutionRecord | null;
+}
+
+function defaultClassification(kind: NightwatchSignalKind, severity: NightwatchSignal['severity']): NightwatchClassification {
+  if (kind === 'canary_tamper' || kind === 'secret_exfil') {
+    return severity === 'critical' ? 'confirmed_threat' : 'high_risk';
+  }
+  if (kind === 'integrity_compromise') {
+    return severity === 'critical' ? 'high_risk' : 'anomaly';
+  }
+  if (severity === 'critical' || severity === 'high') return 'high_risk';
+  if (severity === 'medium') return 'suspicious';
+  if (kind === 'egress_blocked' || kind === 'tool_policy_denied') return 'anomaly';
+  return 'informational';
+}
+
+function defaultReasoning(kind: NightwatchSignalKind): {
+  workingHypotheses: string[];
+  alternativeExplanations: string[];
+  remainingQuestions: string[];
+  provenanceNote: string;
+} {
+  switch (kind) {
+    case 'prompt_injection_detected':
+      return {
+        workingHypotheses: ['External text contains instruction-like directives attempting to steer assistant behavior.'],
+        alternativeExplanations: ['Quoted security example, documentation text, or benign testing.'],
+        remainingQuestions: ['Did this come from an untrusted web, document, or email source?'],
+        provenanceNote: 'Observed by Nightwatch untrusted-content boundary scanner (zero execution).'
+      };
+    case 'integrity_compromise':
+      return {
+        workingHypotheses: ['A protected file changed relative to its known-good SHA-256 baseline.'],
+        alternativeExplanations: ['Intentional owner edit or routine maintenance update.'],
+        remainingQuestions: ['Does the change match expected owner activity?'],
+        provenanceNote: 'Observed by Nightwatch baseline hash verifier.'
+      };
+    case 'egress_blocked':
+      return {
+        workingHypotheses: ['An outbound request targeted a host outside the approved allowlist or a private network address.'],
+        alternativeExplanations: ['Legitimate service whose hostname has not been added to the allowlist yet.'],
+        remainingQuestions: ['Should this destination stay blocked or be approved?'],
+        provenanceNote: 'Observed by Nightwatch egress gate.'
+      };
+    case 'secret_exfil':
+      return {
+        workingHypotheses: ['An outbound payload contained credential-shaped material.'],
+        alternativeExplanations: ['Placeholder example string or accidental paste.'],
+        remainingQuestions: ['Was the matched string a live credential that needs rotation?'],
+        provenanceNote: 'Observed by Nightwatch secret scanner before transmission.'
+      };
+    default:
+      return {
+        workingHypotheses: [`Recorded "${kind.replace(/_/g, ' ')}" event for quiet correlation.`],
+        alternativeExplanations: ['Benign operational edge case or transient retry.'],
+        remainingQuestions: ['Does this correlate with any other recent events?'],
+        provenanceNote: 'Observed by Nightwatch defensive runtime monitor.'
+      };
+  }
 }
 
 export function reportNightwatchSignal(
@@ -60,12 +126,18 @@ export function reportNightwatchSignal(
 
   const now = new Date().toISOString();
   if (!targetCase) {
+    const reasoning = defaultReasoning(signal.kind);
     targetCase = {
       caseId: createCaseId(),
       title: `${signal.kind.replace(/_/g, ' ')}: ${signal.summary.slice(0, 90)}`,
       kind: signal.kind,
       severity: signal.severity,
       status: 'open',
+      classification: defaultClassification(signal.kind, signal.severity),
+      workingHypotheses: reasoning.workingHypotheses,
+      alternativeExplanations: reasoning.alternativeExplanations,
+      remainingQuestions: reasoning.remainingQuestions,
+      provenanceNote: reasoning.provenanceNote,
       createdAt: now,
       updatedAt: now,
       signals: [signal],
@@ -79,6 +151,9 @@ export function reportNightwatchSignal(
     targetCase.updatedAt = now;
     if (signal.severity === 'critical') {
       targetCase.severity = 'critical';
+      if (targetCase.status !== 'contained') {
+        targetCase.classification = defaultClassification(signal.kind, 'critical');
+      }
     }
   }
 
@@ -111,6 +186,7 @@ export function reportNightwatchSignal(
       const idx = updatedCases.findIndex((c) => c.caseId === targetCase!.caseId);
       if (idx !== -1) {
         updatedCases[idx].status = 'contained';
+        updatedCases[idx].classification = 'contained';
         updatedCases[idx].updatedAt = new Date().toISOString();
         updatedCases[idx].containmentActions.push(...playbookRun.actionsTaken);
         updatedCases[idx].playbookRuns.push(playbookRun.runId);
@@ -146,6 +222,7 @@ export function resolveNightwatchCase(
   cases[idx] = {
     ...cases[idx],
     status: 'resolved',
+    classification: 'resolved',
     updatedAt: now,
     resolvedAt: now,
     resolutionNote
@@ -166,11 +243,13 @@ export function resolveNightwatchCase(
   return cases[idx];
 }
 
-export function getNightwatchStatus(customBaseDir?: string): {
+export function getNightwatchStatus(customBaseDir?: string, workspaceRoot?: string): {
+  healthy: boolean;
   lockdownActive: boolean;
   lockdownReason: string | null;
   frozenCapabilities: string[];
   egressMode: HardeningState['egress']['mode'];
+  dnsPinningMode: ReturnType<typeof getGatedFetchDnsPinningMode>;
   allowlistHostCount: number;
   baselineCount: number;
   canaryCount: number;
@@ -178,24 +257,43 @@ export function getNightwatchStatus(customBaseDir?: string): {
   totalCasesCount: number;
   playbookRunsCount: number;
   chainIntegrity: ReturnType<typeof verifyPersistedLedgerChain>;
+  selfProtectionIntegrity: ReturnType<typeof verifySelfProtectionBaselines>;
+  checkpoints: ReturnType<typeof verifyEvidenceCheckpoints>;
+  openCircuitBreakers: string[];
 } {
   const hardening = loadHardeningState(customBaseDir);
   const cases = loadCases(customBaseDir);
   const runs = loadPlaybookRuns(customBaseDir);
   const chainIntegrity = verifyPersistedLedgerChain(customBaseDir);
+  const selfProtectionIntegrity = verifySelfProtectionBaselines(hardening.baselines, workspaceRoot);
+  const checkpoints = verifyEvidenceCheckpoints(customBaseDir);
+  const openCircuitBreakers = hasNonClosedBreaker(['integrity_verifier'], customBaseDir).subsystems;
+  const dnsPinningMode = getGatedFetchDnsPinningMode();
+
+  const healthy =
+    chainIntegrity.valid &&
+    selfProtectionIntegrity.ok &&
+    checkpoints.ok &&
+    hardening.egress.mode !== 'open' &&
+    openCircuitBreakers.length === 0;
 
   return {
+    healthy,
     lockdownActive: hardening.lockdown.active,
     lockdownReason: hardening.lockdown.reason,
     frozenCapabilities: Object.keys(hardening.frozenCapabilities),
     egressMode: hardening.egress.mode,
+    dnsPinningMode,
     allowlistHostCount: hardening.egress.allowlistHosts.length,
     baselineCount: Object.keys(hardening.baselines).length,
     canaryCount: Object.keys(hardening.canaries).length,
     openCasesCount: cases.filter((c) => c.status !== 'resolved').length,
     totalCasesCount: cases.length,
     playbookRunsCount: runs.length,
-    chainIntegrity
+    chainIntegrity,
+    selfProtectionIntegrity,
+    checkpoints,
+    openCircuitBreakers
   };
 }
 

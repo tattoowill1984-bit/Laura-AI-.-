@@ -8,9 +8,32 @@ import type {
   NightwatchLedgerEntry
 } from './models.js';
 import { createEventId } from './ids.js';
-import { loadLedgerChain, saveLedgerChain } from './storage.js';
+import { loadLedgerChain, saveLedgerChain, withNightwatchFileLock } from './storage.js';
 
 export const GENESIS_CHAIN_HASH = '0'.repeat(64);
+
+export const REQUIRED_NIGHTWATCH_SELF_PROTECTION_FILES: string[] = [
+  'nightwatch/analyzers.ts',
+  'nightwatch/checkpoint.ts',
+  'nightwatch/circuit_breaker.ts',
+  'nightwatch/core.ts',
+  'nightwatch/defense.ts',
+  'nightwatch/evidence.ts',
+  'nightwatch/hardening.ts',
+  'nightwatch/ids.ts',
+  'nightwatch/index.ts',
+  'nightwatch/integration.ts',
+  'nightwatch/integrity.ts',
+  'nightwatch/investigator.ts',
+  'nightwatch/isolation.ts',
+  'nightwatch/models.ts',
+  'nightwatch/playbooks.ts',
+  'nightwatch/rate_limit.ts',
+  'nightwatch/self_protect.ts',
+  'nightwatch/storage.ts',
+  'nightwatch/threat_intel.ts',
+  'nightwatch/vault.ts'
+];
 
 export const DEFAULT_CRITICAL_WORKSPACE_FILES: string[] = [
   'server.ts',
@@ -21,7 +44,8 @@ export const DEFAULT_CRITICAL_WORKSPACE_FILES: string[] = [
   'ransomware_defense_engine.ts',
   'llm_connection_manager.ts',
   'second_opinion.ts',
-  'package.json'
+  'package.json',
+  ...REQUIRED_NIGHTWATCH_SELF_PROTECTION_FILES
 ];
 
 export function computeSha256(content: string | Buffer): string {
@@ -53,31 +77,37 @@ export function appendLedgerEvent(
   },
   customBaseDir?: string
 ): NightwatchLedgerEntry {
-  const chain = loadLedgerChain(customBaseDir);
-  const prev = chain.length > 0 ? chain[chain.length - 1] : null;
-  const seq = prev ? prev.seq + 1 : 1;
-  const prevHash = prev ? prev.entryHash : GENESIS_CHAIN_HASH;
+  return withNightwatchFileLock(
+    'ledger_chain',
+    () => {
+      const chain = loadLedgerChain(customBaseDir);
+      const prev = chain.length > 0 ? chain[chain.length - 1] : null;
+      const seq = prev ? prev.seq + 1 : 1;
+      const prevHash = prev ? prev.entryHash : GENESIS_CHAIN_HASH;
 
-  const unsigned: Omit<NightwatchLedgerEntry, 'entryHash'> = {
-    seq,
-    eventId: createEventId(),
-    timestamp: new Date().toISOString(),
-    eventType: input.eventType,
-    actor: input.actor,
-    ...(input.caseId ? { caseId: input.caseId } : {}),
-    summary: input.summary,
-    ...(input.details ? { details: input.details } : {}),
-    prevHash
-  };
+      const unsigned: Omit<NightwatchLedgerEntry, 'entryHash'> = {
+        seq,
+        eventId: createEventId(),
+        timestamp: new Date().toISOString(),
+        eventType: input.eventType,
+        actor: input.actor,
+        ...(input.caseId ? { caseId: input.caseId } : {}),
+        summary: input.summary,
+        ...(input.details ? { details: input.details } : {}),
+        prevHash
+      };
 
-  const entry: NightwatchLedgerEntry = {
-    ...unsigned,
-    entryHash: computeLedgerEntryHash(unsigned)
-  };
+      const entry: NightwatchLedgerEntry = {
+        ...unsigned,
+        entryHash: computeLedgerEntryHash(unsigned)
+      };
 
-  chain.push(entry);
-  saveLedgerChain(chain, customBaseDir);
-  return entry;
+      chain.push(entry);
+      saveLedgerChain(chain, customBaseDir);
+      return entry;
+    },
+    { customBaseDir }
+  );
 }
 
 export function verifyLedgerChainEntries(entries: NightwatchLedgerEntry[]): {
@@ -231,3 +261,61 @@ export function checkWorkspaceBaselines(
     drifts
   };
 }
+
+export interface SelfProtectionBaselineStatus {
+  ok: boolean;
+  requiredCount: number;
+  baselinedCount: number;
+  verifiedCount: number;
+  missingFromBaseline: string[];
+  driftedFiles: string[];
+}
+
+/**
+ * Verifies that every Nightwatch enforcement file is actively tracked in baselines AND unmodified.
+ * Prevents Nightwatch from silently dropping its own protections from baseline monitoring.
+ */
+export function verifySelfProtectionBaselines(
+  baselines: Record<string, IntegrityBaselineRecord>,
+  workspaceRoot?: string
+): SelfProtectionBaselineStatus {
+  const root = path.resolve(workspaceRoot || process.cwd());
+  const missingFromBaseline: string[] = [];
+  const driftedFiles: string[] = [];
+  let baselinedCount = 0;
+  let verifiedCount = 0;
+
+  for (const rel of REQUIRED_NIGHTWATCH_SELF_PROTECTION_FILES) {
+    const rec = baselines?.[rel];
+    if (!rec) {
+      missingFromBaseline.push(rel);
+      continue;
+    }
+    baselinedCount++;
+    const full = path.resolve(root, rel);
+    if (!full.startsWith(root + path.sep) || !fs.existsSync(full)) {
+      driftedFiles.push(rel);
+      continue;
+    }
+    try {
+      const actual = computeSha256(fs.readFileSync(full));
+      if (actual !== rec.sha256) {
+        driftedFiles.push(rel);
+      } else {
+        verifiedCount++;
+      }
+    } catch {
+      driftedFiles.push(rel);
+    }
+  }
+
+  return {
+    ok: missingFromBaseline.length === 0 && driftedFiles.length === 0,
+    requiredCount: REQUIRED_NIGHTWATCH_SELF_PROTECTION_FILES.length,
+    baselinedCount,
+    verifiedCount,
+    missingFromBaseline,
+    driftedFiles
+  };
+}
+

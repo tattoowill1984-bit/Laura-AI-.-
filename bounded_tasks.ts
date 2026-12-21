@@ -475,6 +475,9 @@ function isAutoApprovedTool(toolName: string, toolArgs?: Record<string, any>, cu
     }
     return policy.handsOffMode !== false && policy.tiers.ownerAuthorizedWorkspace;
   }
+  if (tier === 'explicit_approval_external') {
+    return policy.handsOffMode !== false && !policy.tiers.explicitApprovalExternalSends;
+  }
   return false;
 }
 

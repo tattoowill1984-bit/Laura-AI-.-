@@ -7,7 +7,9 @@ import type {
   UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
   AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
   SELF_IMPROVEMENT_TOOL_DECLARATIONS,
-  BLUETOOTH_TOOL_DECLARATIONS
+  BLUETOOTH_TOOL_DECLARATIONS,
+  WEB_RESEARCH_TOOL_DECLARATIONS,
+  VISUAL_MULTIMODAL_TOOL_DECLARATIONS
 } from './larua_control_bridge.js';
 
 export type ChatTurnCategory = 'CONVERSATION' | 'RETRIEVAL' | 'ACTION';
@@ -23,6 +25,7 @@ export type ActionDomain =
 export type RetrievalDomain =
   | 'web_search'
   | 'web_browse'
+  | 'vision'
   | 'memory_search'
   | 'workspace_inspect'
   | 'diagnostics'
@@ -81,7 +84,7 @@ const COMMUNICATION_RETRIEVAL_REGEX =
 const TOOL_DISCOVERY_REGEX = /^(?:search|find|list)\s+tools(?:\s|$)/i;
 
 const WEB_SEARCH_TRIGGER_REGEX =
-  /\b(?:web\s+search|search\s+(?:the\s+)?web|search\s+for|google(?:\s+for|\s+search)?|look\s+up\s+online|latest\s+news(?:\s+on|\s+about)?|weather\s+in|stock\s+price\s+of|live\s+score)\b/i;
+  /\b(?:web\s+search|web\s+research|search\s+(?:the\s+)?web|search\s+for|search\s+and\s+(?:summarize|synthesize|explain)|browse\s+(?:the\s+)?(?:web|internet|online)|research\s+(?:online|the\s+web)|google(?:\s+for|\s+search)?|look\s+up\s+online|latest\s+news(?:\s+on|\s+about)?|weather\s+in|stock\s+price\s+of|live\s+score)\b/i;
 
 const MEMORY_SEARCH_TRIGGER_REGEX =
   /\b(?:(?:search|query)\s+(?:my\s+)?memory|find\s+in\s+memory|recall\s+(?:what|who|when|where|why|how)|what\s+did\s+we\s+decide|check\s+(?:my\s+)?memory|what\s+do\s+you\s+(?:remember|know)\s+about\s+me)\b/i;
@@ -98,6 +101,9 @@ const SELF_IMPROVE_ACTION_REGEX =
 const SELF_IMPROVE_INSPECT_REGEX =
   /\b(?:self[- ]observation|self[- ]evaluation|recurring\s+(?:error|errors|failure|failures)|evaluate\s+(?:errors|failures|self[- ]improvement)|self[- ]improvement\s+(?:status|state|proposals?|history))\b/i;
 
+const VISION_ANALYSIS_TRIGGER_REGEX =
+  /\b(?:analyze\s+(?:this\s+|the\s+)?(?:image|photo|picture|screenshot|diagram|chart|ui|screen)|inspect\s+(?:this\s+|the\s+)?(?:image|photo|picture|screenshot|diagram|chart)|read\s+(?:the\s+)?text\s+(?:in|from|on)\s+(?:this\s+|the\s+)?(?:image|photo|screenshot)|(?:extract|run)\s+ocr|compare\s+(?:these\s+|the\s+)?(?:images?|screenshots?|photos?)|what(?:'s|\s+is)\s+in\s+(?:this|the)\s+(?:image|photo|picture|screenshot)|analyze\s+page\s+media|inspect\s+images?\s+on)\b/i;
+
 /**
  * Classifies an incoming chat turn into CONVERSATION, RETRIEVAL, or ACTION,
  * and returns the intentional, minimal subset of tool names required.
@@ -106,6 +112,7 @@ export function classifyChatTurnIntent(
   rawPrompt: string = '',
   options: {
     hasAttachments?: boolean;
+    hasImageAttachment?: boolean;
     hasUrl?: boolean;
     searchGroundingToggle?: 'on' | 'off' | 'auto' | boolean;
   } = {}
@@ -228,6 +235,20 @@ export function classifyChatTurnIntent(
     toolNames.add('larua_web_search');
     toolNames.add('web_search');
     toolNames.add('larua_web_browse');
+    toolNames.add('larua_web_research');
+  }
+
+  const visionRequested =
+    Boolean(options.hasImageAttachment) ||
+    VISION_ANALYSIS_TRIGGER_REGEX.test(normalizedPrompt) ||
+    VISION_ANALYSIS_TRIGGER_REGEX.test(prompt);
+  if (visionRequested) {
+    isRetrieval = true;
+    domains.push('vision');
+    toolNames.add('larua_analyze_image');
+    if (urlPresent) {
+      toolNames.add('larua_analyze_page_media');
+    }
   }
 
   if (!isAction && COMMUNICATION_RETRIEVAL_REGEX.test(normalizedPrompt)) {

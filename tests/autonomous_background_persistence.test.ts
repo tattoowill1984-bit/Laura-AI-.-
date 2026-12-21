@@ -100,19 +100,19 @@ describe('Autonomous Background Execution & Persistent Assistant Continuity (Pil
       ]
     });
     const gated = createBoundedTask({
-      objective: 'External send requires approval',
+      objective: 'Critical security file modification requires boundary',
       maxSteps: 2,
       customBaseDir: dir,
       steps: [
         {
-          title: 'Safe prep check before send',
+          title: 'Safe prep check before edit',
           toolName: 'larua_get_health',
           requiresApproval: false
         },
         {
-          title: 'Send external email',
-          toolName: 'larua_email_manage',
-          toolArgs: { action: 'send', to: 'owner@example.com', subject: 'Report', body: 'Done' },
+          title: 'Modify critical server entry',
+          toolName: 'larua_write_file',
+          toolArgs: { path: 'server.ts', content: '// test boundary' },
           requiresApproval: true
         }
       ]

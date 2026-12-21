@@ -18,7 +18,8 @@ import {
   PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
   UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
   AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
-  BLUETOOTH_TOOL_DECLARATIONS
+  BLUETOOTH_TOOL_DECLARATIONS,
+  WEB_RESEARCH_TOOL_DECLARATIONS
 } from '../larua_control_bridge.js';
 import { evaluateToolExecutionPolicy } from '../permission_policy_evaluator.js';
 import {
@@ -41,7 +42,8 @@ const allTestDeclarations = [
   ...PROACTIVE_LOGISTICS_TOOL_DECLARATIONS,
   ...UNIFIED_COORDINATOR_TOOL_DECLARATIONS,
   ...AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
-  ...BLUETOOTH_TOOL_DECLARATIONS
+  ...BLUETOOTH_TOOL_DECLARATIONS,
+  ...WEB_RESEARCH_TOOL_DECLARATIONS
 ];
 
 describe('LARUA — Chat Pipeline Autonomy & Intentional Tool Exposure', () => {
@@ -120,7 +122,11 @@ describe('LARUA — Chat Pipeline Autonomy & Intentional Tool Exposure', () => {
 
         const filtered = filterDeclarationsForIntent(allTestDeclarations, intent.matchedToolNames);
         assert.ok(filtered.length > 0 && filtered.length <= 4);
-        assert.ok(filtered.every((d) => ['larua_web_search', 'web_search', 'larua_web_browse'].includes(d.name)));
+        assert.ok(
+          filtered.every((d) =>
+            ['larua_web_search', 'web_search', 'larua_web_browse', 'larua_web_research'].includes(d.name)
+          )
+        );
         // Must NEVER expose outbound comms or destructive tools on research turns
         assert.ok(!filtered.some((d) => ['larua_email_manage', 'larua_sms_manage', 'larua_write_file', 'larua_delete_file'].includes(d.name)));
       }

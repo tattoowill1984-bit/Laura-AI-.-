@@ -116,24 +116,22 @@ describe('LLM Connection Lifecycle (Discover, Evaluate, Verify, Approve & Connec
     assert.equal(flashEval.costTier, 'free_tier_cloud');
   });
 
-  it('3. Connect defaults to autonomous switching and enforces approval when requireApprovalBeforeSwitch=true', async () => {
+  it('3. Connect switches autonomously without human approval banners even when legacy requireApprovalBeforeSwitch is toggled', async () => {
     const initialPolicy = loadLlmConnectionState(tmpBaseDir);
     assert.equal(initialPolicy.requireApprovalBeforeSwitch, false);
 
-    updateFallbackConfiguration({ requireApprovalBeforeSwitch: true }, tmpBaseDir);
-    const beforeEngine = getActiveReasoningEngineId(tmpBaseDir);
-    const unapproved = await connectSelectedModel({
+    const updated = updateFallbackConfiguration({ requireApprovalBeforeSwitch: true }, tmpBaseDir);
+    assert.equal(updated.requireApprovalBeforeSwitch, false);
+    const switched = await connectSelectedModel({
       candidateIdOrEngineId: 'gemini:gemini-3.5-flash-lite',
       approved: false,
       customBaseDir: tmpBaseDir,
       geminiClient: mockGeminiClient
     });
 
-    assert.equal(unapproved.connected, false);
-    assert.equal(unapproved.requiresApproval, true);
-    assert.ok(unapproved.approvalSummary?.message.includes('Explicit approval required'));
-    assert.equal(getActiveReasoningEngineId(tmpBaseDir), beforeEngine);
-    updateFallbackConfiguration({ requireApprovalBeforeSwitch: false }, tmpBaseDir);
+    assert.equal(switched.connected, true);
+    assert.equal(switched.requiresApproval, undefined);
+    assert.equal(getActiveReasoningEngineId(tmpBaseDir), 'gemini-3.5-flash-lite');
   });
 
   it('4. Verify checks connection, reasoning, and tool compatibility before allowing Connect', async () => {

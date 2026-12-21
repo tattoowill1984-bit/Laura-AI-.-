@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
+  EpistemicCategory,
   MemoryType,
   MemoryProvenance,
   MemoryRevision,
@@ -424,12 +425,26 @@ const STOP_WORDS = new Set([
   'help', 'are', 'was', 'not', 'but', 'out', 'all', 'any'
 ]);
 
+function normalizeStem(token: string): string {
+  const lower = token.toLowerCase();
+  if (lower.length <= 4) return lower;
+  return lower.replace(/(?:ing|ed|es|ies|s)$/i, (m) => (m.toLowerCase() === 'ies' ? 'y' : ''));
+}
+
 function matchesTokenLexically(fullText: string, token: string): boolean {
   if (token.includes('_') || token.includes('-') || token.length >= 9) {
-    return fullText.includes(token);
+    if (fullText.includes(token)) return true;
   }
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(fullText);
+  if (new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(fullText)) {
+    return true;
+  }
+  const stem = normalizeStem(token);
+  if (stem.length >= 4 && stem !== token.toLowerCase()) {
+    const escapedStem = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:^|[^a-z0-9])${escapedStem}[a-z]*`, 'i').test(fullText);
+  }
+  return false;
 }
 
 export function tokenizeText(text: string): string[] {
@@ -828,12 +843,17 @@ export function syncUnifiedItemToCentury(
         : item.type === 'INFERENCE' || item.type === 'UNCERTAIN'
         ? 'working'
         : 'episodic';
+    const hasVerificationEvidence = Boolean(
+      item.provenance?.verifiedAt || item.provenance?.verifiedBy
+    );
     const trustState =
-      item.type === 'VERIFIED_FACT'
+      item.type === 'VERIFIED_FACT' && hasVerificationEvidence
         ? 'verified'
         : item.type === 'INFERENCE' || item.type === 'UNCERTAIN'
         ? 'unverified'
-        : 'corroborated';
+        : item.type === 'PROJECT_DECISION' || item.type === 'USER_STATEMENT'
+        ? 'corroborated'
+        : 'unverified';
     const isPrivate = item.tags.some((t) => /^(private|confidential|secret)$/i.test(t));
     const recordId = `UMEM-${cleanTopic}-v${item.version || 1}-${crypto.randomBytes(3).toString('hex')}`;
 
@@ -1004,11 +1024,73 @@ export function searchUnifiedAndCenturyMemories(options: {
   };
 }
 
+function resolveEpistemicCategory(
+  type: MemoryType,
+  provenance: MemoryProvenance,
+  explicit?: EpistemicCategory
+): EpistemicCategory {
+  if (explicit) return explicit;
+  const isVerified = Boolean(provenance?.verifiedAt || provenance?.verifiedBy);
+  if (type === 'VERIFIED_FACT' && isVerified) return 'verified_fact';
+  if (type === 'USER_STATEMENT' || provenance.sourceType === 'user') return 'user_statement';
+  if (type === 'PROJECT_DECISION') return 'belief';
+  if (type === 'INFERENCE' || type === 'UNCERTAIN' || provenance.sourceType === 'inference') return 'inference';
+  if (provenance.sourceType === 'tool') return 'observation';
+  return 'information';
+}
+
+function calibrateDefaultConfidence(
+  type: MemoryType,
+  epistemic: EpistemicCategory,
+  provided?: number
+): number {
+  const raw = typeof provided === 'number' && Number.isFinite(provided) ? Math.max(0, Math.min(1, provided)) : undefined;
+  if (type === 'VERIFIED_FACT' && epistemic === 'verified_fact') {
+    return 1.0;
+  }
+  if (type === 'UNCERTAIN') {
+    return raw !== undefined ? Math.min(raw, 0.59) : 0.45;
+  }
+  if (type === 'INFERENCE' || epistemic === 'inference') {
+    return raw !== undefined ? Math.min(raw, 0.78) : 0.6;
+  }
+  if (type === 'VERIFIED_FACT') {
+    // Missing verification evidence: do not automatically classify as 1.0 certainty
+    return raw !== undefined ? Math.min(raw, 0.78) : 0.72;
+  }
+  if (raw !== undefined) return raw;
+  if (type === 'PROJECT_DECISION') return 0.85;
+  if (type === 'USER_STATEMENT') return 0.82;
+  if (type === 'UNFINISHED_TASK') return 0.75;
+  return 0.68;
+}
+
+function areStatementsContradictory(contentA: string, contentB: string): boolean {
+  const a = contentA.trim().toLowerCase();
+  const b = contentB.trim().toLowerCase();
+  if (!a || !b || a === b) return false;
+  const sim = computeJaccardSimilarity(a, b);
+  if (sim < 0.35 || sim >= 0.92) return false;
+
+  const negA = /\b(not|never|no longer|stopped|disabled|disable|removed|false|instead|cannot|won't)\b/i.test(a);
+  const negB = /\b(not|never|no longer|stopped|disabled|disable|removed|false|instead|cannot|won't)\b/i.test(b);
+  if (negA !== negB) return true;
+
+  const numsA = Array.from(a.matchAll(/\b\d+(?:\.\d+)?\b/g)).map((m) => m[0]);
+  const numsB = Array.from(b.matchAll(/\b\d+(?:\.\d+)?\b/g)).map((m) => m[0]);
+  if (numsA.length > 0 && numsB.length > 0 && numsA.join(',') !== numsB.join(',')) {
+    return true;
+  }
+
+  return false;
+}
+
 // ==========================================
 // 6. RECORDING, CONSOLIDATION & DEDUPLICATION
 // ==========================================
 export interface RecordMemoryInput {
   type: MemoryType;
+  epistemicStatus?: EpistemicCategory;
   key: string;
   content: string;
   confidence?: number;
@@ -1024,19 +1106,15 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
   item: UnifiedMemoryItem;
   action: 'created' | 'updated' | 'consolidated';
   previousItem?: UnifiedMemoryItem;
+  contradictionsDetected?: string[];
 } {
   const store = loadUnifiedMemoryStore(input.customBaseDir);
   const cleanKey = input.key.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
   const cleanContent = sanitizeMemoryContent(input.content.trim());
   const now = new Date().toISOString();
 
-  // Validate calibration of confidence
-  let confidence = typeof input.confidence === 'number' ? Math.max(0, Math.min(1.0, input.confidence)) : 0.95;
-  if (input.type === 'VERIFIED_FACT') {
-    confidence = 1.0;
-  } else if (input.type === 'UNCERTAIN') {
-    confidence = Math.min(confidence, 0.59);
-  }
+  const epistemicStatus = resolveEpistemicCategory(input.type, input.provenance, input.epistemicStatus);
+  const confidence = calibrateDefaultConfidence(input.type, epistemicStatus, input.confidence);
 
   // 1. Check for exact key match
   const existingKeyIndex = store.items.findIndex(
@@ -1064,10 +1142,12 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
 
     existing.content = cleanContent;
     existing.type = input.type;
+    existing.epistemicStatus = epistemicStatus;
     existing.confidence = confidence;
     existing.updatedAt = now;
     existing.version = (existing.version || 1) + 1;
     existing.provenance = input.provenance;
+    existing.outdated = false;
     if (input.tags) {
       existing.tags = Array.from(new Set([...existing.tags, ...input.tags]));
     }
@@ -1077,7 +1157,7 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
     existing.history = [...(existing.history || []), revision];
 
     saveUnifiedMemoryStore(store, input.customBaseDir);
-    logMemoryAudit('MEMORY_UPDATED', { key: cleanKey, version: existing.version }, input.customBaseDir);
+    logMemoryAudit('MEMORY_UPDATED', { key: cleanKey, version: existing.version, epistemicStatus }, input.customBaseDir);
     try {
       syncUnifiedItemToCentury(existing, 'update', {
         customBaseDir: input.customBaseDir,
@@ -1102,8 +1182,8 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
     if (candidate.status !== 'active') continue;
 
     const sim = computeJaccardSimilarity(candidate.content, cleanContent);
-    if (sim >= 0.88) {
-      // Near-duplicate found! Consolidate with existing entry
+    if (sim >= 0.88 && !areStatementsContradictory(candidate.content, cleanContent)) {
+      // Near-duplicate found! Consolidate with existing entry carefully
       const previousCopy = { ...candidate };
       candidate.accessCount = (candidate.accessCount || 0) + 1;
       candidate.updatedAt = now;
@@ -1111,9 +1191,13 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
         candidate.tags = Array.from(new Set([...candidate.tags, ...input.tags]));
       }
 
-      // If incoming is higher authority, promote
-      if (input.type === 'USER_STATEMENT' && candidate.type === 'INFERENCE') {
-        candidate.type = 'USER_STATEMENT';
+      // If incoming has higher epistemic authority, promote carefully preserving history
+      if (
+        (input.type === 'USER_STATEMENT' || (input.type === 'VERIFIED_FACT' && epistemicStatus === 'verified_fact')) &&
+        (candidate.type === 'INFERENCE' || candidate.type === 'UNCERTAIN')
+      ) {
+        candidate.type = input.type;
+        candidate.epistemicStatus = epistemicStatus;
         candidate.content = cleanContent;
         candidate.confidence = confidence;
         candidate.provenance = input.provenance;
@@ -1124,7 +1208,7 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
             timestamp: now,
             action: 'verified',
             previousContent: previousCopy.content,
-            note: 'Promoted from INFERENCE to USER_STATEMENT via consolidation'
+            note: `Promoted from ${previousCopy.type} to ${input.type} via consolidation`
           }
         ];
       }
@@ -1134,12 +1218,12 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
         key: candidate.key,
         similarity: Math.round(sim * 100)
       }, input.customBaseDir);
-      if (input.type === 'USER_STATEMENT' && previousCopy.type === 'INFERENCE') {
+      if (input.type !== candidate.type || previousCopy.content !== candidate.content) {
         try {
           syncUnifiedItemToCentury(candidate, 'update', {
             customBaseDir: input.customBaseDir,
             syncCentury: input.syncCentury,
-            reason: 'Promoted from INFERENCE to USER_STATEMENT via consolidation'
+            reason: `Promoted from ${previousCopy.type} via consolidation`
           });
         } catch {
           // non-fatal
@@ -1155,16 +1239,72 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
     }
   }
 
-  // 3. Create fresh memory item
+  // 3. Create fresh memory item and check for cross-key contradictions without erasing history
+  const newItemId = 'mem_' + Math.random().toString(36).substr(2, 9);
+  const contradictionsDetected: string[] = [];
+  const supersedesIds: string[] = [];
+  const authorityRank: Record<MemoryType, number> = {
+    VERIFIED_FACT: 5,
+    USER_STATEMENT: 4,
+    PROJECT_DECISION: 3,
+    UNFINISHED_TASK: 2,
+    INFERENCE: 1,
+    UNCERTAIN: 0
+  };
+
+  for (const other of store.items) {
+    if (other.status !== 'active') continue;
+    if (!areStatementsContradictory(other.content, cleanContent)) continue;
+
+    contradictionsDetected.push(other.id);
+    const incomingOutranks =
+      authorityRank[input.type] > authorityRank[other.type] ||
+      (authorityRank[input.type] === authorityRank[other.type] && epistemicStatus === 'verified_fact');
+
+    if (incomingOutranks) {
+      other.status = 'superseded';
+      other.supersededBy = newItemId;
+      other.outdated = true;
+      other.updatedAt = now;
+      other.history = [
+        ...(other.history || []),
+        {
+          timestamp: now,
+          action: 'updated',
+          previousContent: other.content,
+          note: `Reconciled/superseded by ${cleanKey} (${newItemId}) without erasing prior record`
+        }
+      ];
+      supersedesIds.push(other.id);
+      logMemoryAudit(
+        'MEMORY_CONTRADICTION_RECONCILED',
+        { oldKey: other.key, oldId: other.id, newKey: cleanKey, newId: newItemId },
+        input.customBaseDir
+      );
+    } else {
+      other.contradictsIds = Array.from(new Set([...(other.contradictsIds || []), newItemId]));
+      logMemoryAudit(
+        'MEMORY_CONTRADICTION_DETECTED',
+        { itemA: other.key, itemB: cleanKey },
+        input.customBaseDir
+      );
+    }
+  }
+
   const newItem: UnifiedMemoryItem = {
-    id: 'mem_' + Math.random().toString(36).substr(2, 9),
+    id: newItemId,
     type: input.type,
+    epistemicStatus,
     key: cleanKey,
     content: cleanContent,
     confidence,
     provenance: input.provenance,
     tags: input.tags || ['general'],
     version: 1,
+    ...(supersedesIds.length > 0 ? { supersedes: supersedesIds } : {}),
+    ...(contradictionsDetected.length > 0 && supersedesIds.length === 0
+      ? { contradictsIds: contradictionsDetected }
+      : {}),
     status: 'active',
     pinned: Boolean(input.pinned),
     createdAt: now,
@@ -1174,19 +1314,19 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
       {
         timestamp: now,
         action: 'created',
-        note: `Initial recording from ${input.provenance.source}`
+        note: `Initial recording (${epistemicStatus}) from ${input.provenance.source}`
       }
     ]
   };
 
   store.items.push(newItem);
   saveUnifiedMemoryStore(store, input.customBaseDir);
-  logMemoryAudit('MEMORY_CREATED', { id: newItem.id, key: cleanKey, type: newItem.type }, input.customBaseDir);
+  logMemoryAudit('MEMORY_CREATED', { id: newItem.id, key: cleanKey, type: newItem.type, epistemicStatus }, input.customBaseDir);
   try {
     syncUnifiedItemToCentury(newItem, 'create', {
       customBaseDir: input.customBaseDir,
       syncCentury: input.syncCentury,
-      reason: `Initial recording from ${input.provenance.source}`
+      reason: `Initial recording (${epistemicStatus}) from ${input.provenance.source}`
     });
   } catch {
     // non-fatal
@@ -1195,7 +1335,8 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
   return {
     success: true,
     item: newItem,
-    action: 'created'
+    action: 'created',
+    ...(contradictionsDetected.length > 0 ? { contradictionsDetected } : {})
   };
 }
 
@@ -1634,9 +1775,10 @@ export function autoConsolidateTurnMemories(userText: string, modelReply: string
       const keyCandidate = 'user_pref_' + Math.random().toString(36).substr(2, 6);
       recordUnifiedMemory({
         type: 'USER_STATEMENT',
+        epistemicStatus: 'user_statement',
         key: keyCandidate,
         content: rawStatement,
-        confidence: 1.0,
+        confidence: 0.84,
         provenance: {
           source: 'User conversation turn',
           sourceType: 'user',
@@ -1655,9 +1797,10 @@ export function autoConsolidateTurnMemories(userText: string, modelReply: string
     if (taskContent.length > 8 && taskContent.length < 200 && !isDeveloperOrAssistantNoise(taskContent)) {
       recordUnifiedMemory({
         type: 'UNFINISHED_TASK',
+        epistemicStatus: 'belief',
         key: 'task_' + Math.random().toString(36).substr(2, 6),
         content: taskContent,
-        confidence: 0.90,
+        confidence: 0.72,
         provenance: {
           source: 'Assistant conversation commitments',
           sourceType: 'inference',

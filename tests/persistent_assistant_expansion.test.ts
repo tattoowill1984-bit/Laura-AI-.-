@@ -432,9 +432,9 @@ describe('LARUA Persistent Assistant Architecture Expansion Verification', () =>
           requiresApproval: false
         },
         {
-          title: 'Privileged external mutation',
-          toolName: 'larua_email_manage',
-          toolArgs: { action: 'send', to: 'external@example.com', subject: 'Hi', body: 'Test' },
+          title: 'Modify security policy evaluator',
+          toolName: 'larua_write_file',
+          toolArgs: { path: 'permission_policy_evaluator.ts', content: '// blocked' },
           requiresApproval: true
         }
       ],

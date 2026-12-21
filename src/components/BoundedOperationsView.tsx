@@ -277,8 +277,6 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       return '';
     }
   });
-  const [pendingCommsPreview, setPendingCommsPreview] = useState<OutboundApprovalProposal | null>(null);
-  const [isLoadingCommsPreview, setIsLoadingCommsPreview] = useState(false);
   const [newContactName, setNewContactName] = useState(initialDrafts.newContactName || '');
   const [newContactPhone, setNewContactPhone] = useState(initialDrafts.newContactPhone || '');
   const [newContactEmail, setNewContactEmail] = useState(initialDrafts.newContactEmail || '');
@@ -934,76 +932,6 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
     }
   };
 
-  const requestSendPreview = async (channel: 'email' | 'sms') => {
-    const toVal = channel === 'email' ? emailTo.trim() : smsTo.trim();
-    const bodyVal = channel === 'email' ? emailBody.trim() : smsBody.trim();
-    if (!toVal || !bodyVal || isLoadingCommsPreview) return;
-    setIsLoadingCommsPreview(true);
-    if (channel === 'email') {
-      setEmailFeedback(null);
-      setGmailError(null);
-    } else {
-      setSmsFeedback(null);
-    }
-    const chosenProvider = smsProvider === 'auto' ? undefined : smsProvider;
-    try {
-      const res = await fetch('/api/comms/preview-context', {
-        method: 'POST',
-        credentials: 'include',
-        headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
-        body: JSON.stringify({
-          channel,
-          action: channel === 'email' && emailReplyThreadId ? 'reply' : 'send',
-          to: toVal,
-          subject: channel === 'email' ? emailSubject.trim() || '(No Subject)' : undefined,
-          body: bodyVal,
-          threadId: channel === 'email' ? emailReplyThreadId : undefined,
-          inReplyTo: channel === 'email' ? emailReplyMessageId : undefined,
-          attachments:
-            channel === 'email' && emailAttachments.length > 0
-              ? emailAttachments.map((a) => a.filename)
-              : undefined,
-          ...(channel === 'sms' && chosenProvider ? { provider: chosenProvider } : {})
-        })
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success || !data.preview) {
-        throw new Error(data.error || data.message || 'Unable to build send preview');
-      }
-      const p = data.preview;
-      setPendingCommsPreview({
-        id: `ui_prev_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        channel: p.channel,
-        action: p.action,
-        exactParams: {
-          ...p.exactParams,
-          ...(channel === 'email' && emailAttachments.length > 0
-            ? {
-                attachmentPayloads: emailAttachments.map(({ filename, mimeType, dataBase64 }) => ({
-                  filename,
-                  mimeType,
-                  dataBase64
-                }))
-              }
-            : {}),
-          ...(channel === 'sms' && chosenProvider ? { provider: chosenProvider } : {})
-        },
-        contextUsed: p.contextUsed,
-        safety: p.safety,
-        status: 'pending_approval',
-        createdAt: new Date().toISOString()
-      });
-    } catch (err: any) {
-      if (channel === 'email') {
-        setEmailFeedback(err?.message || 'Failed to prepare email review');
-      } else {
-        setSmsFeedback(err?.message || 'Failed to prepare SMS review');
-      }
-    } finally {
-      setIsLoadingCommsPreview(false);
-    }
-  };
-
   const handleSendEmailDirect = async (confirmedProposal?: OutboundApprovalProposal) => {
     const targetTo = confirmedProposal
       ? confirmedProposal.exactParams.resolvedRecipient || confirmedProposal.exactParams.to
@@ -1046,7 +974,6 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
         onGmailServerStatusChange?.(false);
       }
       if (!res.ok || !data.success) throw new Error(data.error || 'Send failed');
-      setPendingCommsPreview(null);
       setEmailTo('');
       setEmailSubject('');
       setEmailBody('');
@@ -1090,7 +1017,6 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'SMS send failed');
-      setPendingCommsPreview(null);
       setSmsBody('');
       const st = data.deliveryState || data.messageRecord?.deliveryState || data.status || 'queued';
       setSmsFeedback(
@@ -1796,38 +1722,24 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                        {awaitingStep ? (
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleStepTask(task.id, awaitingStep.id)}
-                            className="flex items-center gap-1 px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-[11px] font-medium cursor-pointer"
-                          >
-                            <Check className="w-3 h-3" />
-                            <span>Approve Step {awaitingStep.index}</span>
-                          </button>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              disabled={isBusy || task.status === 'completed' || task.status === 'stopped' || task.status === 'paused'}
-                              onClick={() => handleStepTask(task.id)}
-                              className="flex items-center gap-1 px-2 py-1 bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 rounded-lg text-[11px] cursor-pointer"
-                            >
-                              <StepForward className="w-3 h-3 text-cyan-400" />
-                              <span>Step</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy || task.status === 'completed' || task.status === 'stopped' || task.status === 'paused'}
-                              onClick={() => handleRunTaskToBoundary(task.id)}
-                              className="flex items-center gap-1 px-2 py-1 bg-purple-600/80 hover:bg-purple-500 disabled:opacity-40 text-white rounded-lg text-[11px] cursor-pointer"
-                            >
-                              <Play className="w-3 h-3" />
-                              <span>Run to Boundary</span>
-                            </button>
-                          </>
-                        )}
+                        <button
+                          type="button"
+                          disabled={isBusy || task.status === 'completed' || task.status === 'stopped' || task.status === 'paused'}
+                          onClick={() => handleStepTask(task.id, awaitingStep?.id)}
+                          className="flex items-center gap-1 px-2 py-1 bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 rounded-lg text-[11px] cursor-pointer"
+                        >
+                          <StepForward className="w-3 h-3 text-cyan-400" />
+                          <span>Step</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy || task.status === 'completed' || task.status === 'stopped' || task.status === 'paused'}
+                          onClick={() => handleRunTaskToBoundary(task.id)}
+                          className="flex items-center gap-1 px-2 py-1 bg-purple-600/80 hover:bg-purple-500 disabled:opacity-40 text-white rounded-lg text-[11px] cursor-pointer"
+                        >
+                          <Play className="w-3 h-3" />
+                          <span>Run Task</span>
+                        </button>
 
                         {task.status === 'paused' ? (
                           <button
@@ -2373,15 +2285,6 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                       <Send className="w-3.5 h-3.5" />
                       <span>{isSendingEmail ? 'Sending...' : 'Send Email'}</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={isSendingEmail || isLoadingCommsPreview || !emailTo.trim() || !emailBody.trim()}
-                      onClick={() => requestSendPreview('email')}
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-slate-200 rounded-lg text-xs cursor-pointer"
-                    >
-                      <Eye className="w-3.5 h-3.5" />
-                      <span>{isLoadingCommsPreview ? 'Preparing...' : 'Preview'}</span>
-                    </button>
                     {emailReplyThreadId && (
                       <button
                         type="button"
@@ -2400,111 +2303,6 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
               </>
             )}
           </div>
-
-          {/* Exact-Parameter Outbound Send Approval Card */}
-          {pendingCommsPreview && (
-            <div className="p-3.5 bg-[#121420] border border-indigo-400/40 rounded-xl space-y-2.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div className="font-medium text-indigo-200 flex items-center gap-1.5">
-                  {pendingCommsPreview.channel === 'email' ? (
-                    <Mail className="w-3.5 h-3.5 text-indigo-300" />
-                  ) : (
-                    <MessageSquare className="w-3.5 h-3.5 text-cyan-300" />
-                  )}
-                  <span>
-                    Confirm Exact {pendingCommsPreview.channel === 'email' ? 'Email' : 'SMS'} Parameters Before Sending
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPendingCommsPreview(null)}
-                  className="text-slate-400 hover:text-white cursor-pointer"
-                  aria-label="Cancel review"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <div className="p-2.5 rounded-lg bg-black/35 border border-white/10 space-y-1 text-[11px]">
-                <div>
-                  <span className="text-slate-400">To: </span>
-                  <span className="text-white font-medium">
-                    {pendingCommsPreview.exactParams.recipientName
-                      ? `${pendingCommsPreview.exactParams.recipientName} <${pendingCommsPreview.exactParams.resolvedRecipient || pendingCommsPreview.exactParams.to}>`
-                      : pendingCommsPreview.exactParams.resolvedRecipient || pendingCommsPreview.exactParams.to}
-                  </span>
-                </div>
-                {pendingCommsPreview.channel === 'email' && (
-                  <div>
-                    <span className="text-slate-400">Subject: </span>
-                    <span className="text-white font-medium">
-                      {pendingCommsPreview.exactParams.subject || '(No Subject)'}
-                    </span>
-                  </div>
-                )}
-                {pendingCommsPreview.channel === 'sms' && pendingCommsPreview.exactParams.provider && (
-                  <div>
-                    <span className="text-slate-400">Route: </span>
-                    <span className="text-cyan-300 font-mono">{pendingCommsPreview.exactParams.provider}</span>
-                  </div>
-                )}
-                {pendingCommsPreview.exactParams.threadId && (
-                  <div className="text-[10px] font-mono text-slate-400">
-                    Thread: {pendingCommsPreview.exactParams.threadId}
-                  </div>
-                )}
-                {pendingCommsPreview.exactParams.attachments.length > 0 && (
-                  <div className="text-[10px] text-purple-200">
-                    Attachments: {pendingCommsPreview.exactParams.attachments.join(', ')}
-                  </div>
-                )}
-                <div className="pt-1 border-t border-white/10 text-slate-100 whitespace-pre-wrap">
-                  {pendingCommsPreview.exactParams.body}
-                </div>
-              </div>
-              <div className="text-[11px] text-slate-400">
-                Scoped context: {pendingCommsPreview.contextUsed.threadMessages.length} thread message(s) ·{' '}
-                {pendingCommsPreview.contextUsed.relevantMemories.length} memory hit(s) · Tone:{' '}
-                {pendingCommsPreview.contextUsed.toneHint}
-              </div>
-              {pendingCommsPreview.safety.warnings.length > 0 && (
-                <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 space-y-1">
-                  {pendingCommsPreview.safety.warnings.map((w, idx) => (
-                    <div key={idx} className="flex items-start gap-1.5">
-                      <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
-                      <span>{w}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={
-                    isSendingEmail ||
-                    isSendingSms ||
-                    !pendingCommsPreview.safety.recipientResolved ||
-                    Boolean(pendingCommsPreview.safety.sensitiveDisclosure)
-                  }
-                  onClick={() =>
-                    pendingCommsPreview.channel === 'email'
-                      ? handleSendEmailDirect(pendingCommsPreview)
-                      : confirmAndSendSms(pendingCommsPreview)
-                  }
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>{isSendingEmail || isSendingSms ? 'Sending...' : 'Confirm & Send'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPendingCommsPreview(null)}
-                  className="px-3 py-1.5 bg-white/5 hover:bg-white/10 text-slate-300 rounded-lg text-xs cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
 
           {/* Android Companion Phone Bridge, SMS Messaging & Contacts Hub */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -2960,15 +2758,6 @@ export const BoundedOperationsView: React.FC<BoundedOperationsViewProps> = ({
                     >
                       <Send className="w-3.5 h-3.5" />
                       <span>{isSendingSms ? 'Sending...' : 'Send Message'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isSendingSms || isLoadingCommsPreview || !smsTo.trim() || !smsBody.trim()}
-                      onClick={() => requestSendPreview('sms')}
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-slate-200 rounded-lg text-xs cursor-pointer"
-                    >
-                      <Eye className="w-3.5 h-3.5" />
-                      <span>{isLoadingCommsPreview ? 'Preparing...' : 'Preview'}</span>
                     </button>
                   </div>
                 </form>

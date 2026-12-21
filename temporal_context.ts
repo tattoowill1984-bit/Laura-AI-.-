@@ -115,6 +115,32 @@ export interface SituationalDecisionContext {
   situationalSummary: string;
 }
 
+export type TemporalGapKind =
+  | 'first_contact'
+  | 'continuous'
+  | 'short_break'
+  | 'same_day_gap'
+  | 'overnight'
+  | 'multi_day_gap'
+  | 'extended_absence';
+
+export interface PassageOfTimeContext {
+  weekdayName: string;
+  isWeekend: boolean;
+  calendarDateLocal: string;
+  partOfMonth: 'early_month' | 'mid_month' | 'late_month';
+  gapKind: TemporalGapKind;
+  gapInterpretation: string;
+  temporalShiftDetected: boolean;
+  lastTurnCalendarDateLocal: string | null;
+  agedThreads: Array<{
+    id: string;
+    status: string;
+    objective: string;
+    elapsedLabel: string;
+  }>;
+}
+
 export interface TemporalSnapshot {
   nowIso: string;
   nowEpochMs: number;
@@ -134,6 +160,7 @@ export interface TemporalSnapshot {
   resolvedReferences?: ResolvedTemporalReference[];
   continuationMatches?: ConversationContinuityMatch[];
   situationalContext?: SituationalDecisionContext;
+  passageOfTime?: PassageOfTimeContext;
 }
 
 const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
@@ -1400,6 +1427,15 @@ export function buildTemporalSnapshot(options: {
         })
       : undefined;
 
+  const passageOfTime = computePassageOfTimeContext({
+    nowMs,
+    timezone,
+    utcOffsetMinutes,
+    lastTurnTimestamp,
+    elapsedSinceLastTurnMs,
+    taskDurations
+  });
+
   return {
     nowIso: new Date(nowMs).toISOString(),
     nowEpochMs: nowMs,
@@ -1418,7 +1454,119 @@ export function buildTemporalSnapshot(options: {
     taskDurations,
     ...(resolvedReferences && resolvedReferences.length > 0 ? { resolvedReferences } : {}),
     ...(continuationMatches && continuationMatches.length > 0 ? { continuationMatches } : {}),
-    ...(situationalContext ? { situationalContext } : {})
+    ...(situationalContext ? { situationalContext } : {}),
+    passageOfTime
+  };
+}
+
+const CALENDAR_WEEKDAY_LABELS = [
+  'Sunday',
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday'
+] as const;
+
+const CALENDAR_MONTH_LABELS = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December'
+] as const;
+
+export function computePassageOfTimeContext(input: {
+  nowMs: number;
+  timezone: string;
+  utcOffsetMinutes?: number;
+  lastTurnTimestamp: string | null;
+  elapsedSinceLastTurnMs: number | null;
+  taskDurations?: TaskDurationInfo[];
+}): PassageOfTimeContext {
+  const nowParts = getLocalDateParts(input.nowMs, input.timezone, input.utcOffsetMinutes);
+  const weekdayName = CALENDAR_WEEKDAY_LABELS[nowParts.weekdayIndex] || 'Day';
+  const isWeekend = nowParts.weekdayIndex === 0 || nowParts.weekdayIndex === 6;
+  const calendarDateLocal = `${CALENDAR_MONTH_LABELS[nowParts.month - 1] || nowParts.month} ${nowParts.day}, ${nowParts.year}`;
+  const partOfMonth: PassageOfTimeContext['partOfMonth'] =
+    nowParts.day <= 10 ? 'early_month' : nowParts.day <= 20 ? 'mid_month' : 'late_month';
+
+  let lastTurnCalendarDateLocal: string | null = null;
+  let temporalShiftDetected = false;
+  if (input.lastTurnTimestamp) {
+    const lastMs = Date.parse(input.lastTurnTimestamp);
+    if (Number.isFinite(lastMs)) {
+      const lastParts = getLocalDateParts(lastMs, input.timezone, input.utcOffsetMinutes);
+      lastTurnCalendarDateLocal = `${CALENDAR_MONTH_LABELS[lastParts.month - 1] || lastParts.month} ${lastParts.day}, ${lastParts.year}`;
+      temporalShiftDetected =
+        lastParts.year !== nowParts.year ||
+        lastParts.month !== nowParts.month ||
+        lastParts.day !== nowParts.day;
+    }
+  }
+
+  let gapKind: TemporalGapKind = 'first_contact';
+  let gapInterpretation = 'First recorded turn; establish current context directly.';
+  const elapsed = input.elapsedSinceLastTurnMs;
+  if (elapsed !== null && Number.isFinite(elapsed)) {
+    const minutes = elapsed / 60_000;
+    const hours = elapsed / 3_600_000;
+    const days = elapsed / 86_400_000;
+    if (minutes < 10 && !temporalShiftDetected) {
+      gapKind = 'continuous';
+      gapInterpretation = 'Active continuous exchange; carry immediate thread context directly.';
+    } else if (minutes < 90 && !temporalShiftDetected) {
+      gapKind = 'short_break';
+      gapInterpretation = 'Brief pause within the same window; no heavy re-orientation needed.';
+    } else if (!temporalShiftDetected && hours < 16) {
+      gapKind = 'same_day_gap';
+      gapInterpretation = 'Later in the same day; verify whether earlier time-sensitive steps already happened.';
+    } else if (days < 1.5) {
+      gapKind = 'overnight';
+      gapInterpretation =
+        'Calendar day changed since the last turn; treat prior "today/tonight" statements as yesterday, not now.';
+    } else if (days < 7) {
+      gapKind = 'multi_day_gap';
+      gapInterpretation =
+        'Several days have passed; re-check deadlines, external replies, and stale assumptions before acting.';
+    } else {
+      gapKind = 'extended_absence';
+      gapInterpretation =
+        'Extended gap (>7 days); re-anchor on what actually changed since the last exchange rather than assuming old state is fresh.';
+    }
+  }
+
+  const agedThreads = (input.taskDurations || [])
+    .filter((t) => {
+      const active = t.status === 'pending' || t.status === 'running' || t.status === 'paused' || t.status === 'awaiting_approval';
+      return active && t.elapsedMs >= 24 * 3_600_000;
+    })
+    .slice(0, 4)
+    .map((t) => ({
+      id: t.id,
+      status: t.status,
+      objective: t.objective,
+      elapsedLabel: t.elapsedLabel
+    }));
+
+  return {
+    weekdayName,
+    isWeekend,
+    calendarDateLocal,
+    partOfMonth,
+    gapKind,
+    gapInterpretation,
+    temporalShiftDetected,
+    lastTurnCalendarDateLocal,
+    agedThreads
   };
 }
 
@@ -1441,6 +1589,22 @@ export function buildTemporalPromptBlock(options: {
       ? `- Elapsed Since Previous Conversation Turn: ${snap.elapsedSinceLastTurnLabel} (at ${snap.lastTurnTimestamp})`
       : '- Elapsed Since Previous Conversation Turn: First recorded turn in current journal'
   ];
+
+  if (snap.passageOfTime) {
+    const pot = snap.passageOfTime;
+    lines.push(
+      `- Real-World Calendar Context: ${pot.weekdayName}, ${pot.calendarDateLocal} (${pot.isWeekend ? 'weekend' : 'weekday'}, ${pot.partOfMonth.replace('_', ' ')})`
+    );
+    lines.push(
+      `- Passage of Time: [${pot.gapKind}]${pot.temporalShiftDetected && pot.lastTurnCalendarDateLocal ? ` (date shifted from ${pot.lastTurnCalendarDateLocal} -> ${pot.calendarDateLocal})` : ''} — ${pot.gapInterpretation}`
+    );
+    if (pot.agedThreads.length > 0) {
+      lines.push('- Aged Open Threads (>24h):');
+      for (const t of pot.agedThreads) {
+        lines.push(`  • [${t.id}] (${t.status}, open ${t.elapsedLabel}) "${t.objective}"`);
+      }
+    }
+  }
 
   if (options.currentActionSummary) {
     lines.push(`- Happening NOW (This Turn): ${options.currentActionSummary}`);

@@ -37,3 +37,15 @@ export function createPackageId(): string {
 export function createCanaryId(): string {
   return generateSuffixedId('nw_can');
 }
+
+export function createFindingId(): string {
+  return generateSuffixedId('nw_fnd');
+}
+
+export function createApprovalId(): string {
+  return generateSuffixedId('nw_apr');
+}
+
+export function createVerificationId(): string {
+  return generateSuffixedId('nw_ver');
+}

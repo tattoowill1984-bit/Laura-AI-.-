@@ -3860,6 +3860,9 @@ export const ALLOWED_COMPANION_CHAT_TOOLS = [
   'larua_run_bounded_task',
   'larua_web_search',
   'larua_web_browse',
+  'larua_web_research',
+  'larua_analyze_image',
+  'larua_analyze_page_media',
   'larua_second_opinion',
   'larua_search_tools',
   'larua_manage_followup',
@@ -3869,7 +3872,10 @@ export const ALLOWED_COMPANION_CHAT_TOOLS = [
   'larua_telegram_send',
   'larua_evaluate_judgment',
   'larua_plan_logistics',
-  'larua_manage_logistics'
+  'larua_manage_logistics',
+  'larua_nightwatch_investigate',
+  'larua_nightwatch_status',
+  'larua_nightwatch_verify_remediation'
 ] as const;
 
 export const COMPANION_CHAT_TOOL_DECLARATIONS = [
@@ -4011,6 +4017,78 @@ export const COMPANION_CHAT_TOOL_DECLARATIONS = [
         }
       },
       required: ['question']
+    }
+  },
+  {
+    name: 'larua_nightwatch_investigate',
+    description: 'Run a strictly defensive Nightwatch security investigation on a workspace file, Android APK, JavaScript/TypeScript snippet, URL (phishing/reputation), or text (direct prompt-injection detection). Never executes untrusted code on the host. Uses configured external threat-intel connectors (VirusTotal, MalwareBazaar, URLhaus, AbuseIPDB) honestly and auto-quarantines risky local files reversibly (permanent deletion always waits for owner approval).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetType: {
+          type: 'STRING',
+          description: 'Target type: auto, file, script, apk, url, or text.'
+        },
+        filePath: {
+          type: 'STRING',
+          description: 'Optional workspace-relative file path to inspect.'
+        },
+        url: {
+          type: 'STRING',
+          description: 'Optional HTTP/HTTPS URL to check for phishing and external threat intelligence.'
+        },
+        contentText: {
+          type: 'STRING',
+          description: 'Optional raw text or code snippet to check for prompt injections, malware indicators, or JS AST risks.'
+        },
+        targetLabel: {
+          type: 'STRING',
+          description: 'Optional display name for the inspected artifact.'
+        },
+        autoQuarantine: {
+          type: 'BOOLEAN',
+          description: 'If true (default), copy suspicious/confirmed artifacts into the locked read-only quarantine vault.'
+        }
+      }
+    }
+  },
+  {
+    name: 'larua_nightwatch_status',
+    description: 'Get Nightwatch defensive posture, ledger integrity, external threat-intel connector readiness (VirusTotal, MalwareBazaar, URLhaus, AbuseIPDB, OSV.dev), open investigation cases with verdicts, correlated behavioral anomalies, quarantine vault entries, and pending deletion approvals.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        includeAudit: {
+          type: 'BOOLEAN',
+          description: 'If true, also run a quick defensive static workspace security check.'
+        }
+      }
+    }
+  },
+  {
+    name: 'larua_nightwatch_verify_remediation',
+    description: 'Verify whether a remediation or containment action actually succeeded by re-checking original path absence, workspace integrity baselines, canary sentinels, and Nightwatch ledger hash chain integrity.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        actionDescription: {
+          type: 'STRING',
+          description: 'Description of the remediation action being verified.'
+        },
+        caseId: {
+          type: 'STRING',
+          description: 'Optional Nightwatch case ID.'
+        },
+        quarantineId: {
+          type: 'STRING',
+          description: 'Optional quarantine entry ID.'
+        },
+        originalRelativePath: {
+          type: 'STRING',
+          description: 'Optional workspace-relative path expected to be absent after removal.'
+        }
+      },
+      required: ['actionDescription']
     }
   },
   {
@@ -4578,6 +4656,91 @@ export const BLUETOOTH_TOOL_DECLARATIONS = [
   }
 ];
 
+export const WEB_RESEARCH_TOOL_DECLARATIONS = [
+  {
+    name: 'larua_web_research',
+    description:
+      'Perform autonomous multi-step web research: plans targeted search queries, searches the public internet, safely fetches and extracts query-relevant passages from multiple top pages (with fallback on blocked pages), and synthesizes a concise cited answer with inline [1], [2] source citations.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        query: {
+          type: 'STRING',
+          description: 'The user question or research topic to search, read, and synthesize from live web sources.'
+        },
+        maxPages: {
+          type: 'INTEGER',
+          description: 'Maximum number of public web pages to extract content from (1-6, default 3).'
+        },
+        seedUrls: {
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+          description: 'Optional public HTTP/HTTPS URLs to prioritize reading alongside search results.'
+        }
+      },
+      required: ['query']
+    }
+  }
+];
+
+export const VISUAL_MULTIMODAL_TOOL_DECLARATIONS = [
+  {
+    name: 'larua_analyze_image',
+    description:
+      'Analyze an uploaded/pasted image, screenshot, camera snapshot, or public image URL using multimodal vision. Supports OCR text extraction, UI/screenshot inspection (errors, buttons, layout), diagram/chart reading, and comparing multiple attached images together.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        url: {
+          type: 'STRING',
+          description: 'Optional public HTTP/HTTPS image URL to fetch safely and analyze.'
+        },
+        attachmentIndex: {
+          type: 'INTEGER',
+          description: 'Zero-based index of an attached image/screenshot in the current message (default 0).'
+        },
+        compareAttachments: {
+          type: 'BOOLEAN',
+          description: 'When true, jointly analyzes and compares all attached images/screenshots (up to 4) in the current turn.'
+        },
+        mode: {
+          type: 'STRING',
+          enum: ['general', 'screenshot', 'ocr', 'diagram', 'compare'],
+          description: 'Analysis focus mode: screenshot (UI elements & errors), ocr (verbatim text), diagram (charts/relationships), compare (cross-image), or general.'
+        },
+        customPrompt: {
+          type: 'STRING',
+          description: 'Specific question or focus for the visual analysis.'
+        }
+      }
+    }
+  },
+  {
+    name: 'larua_analyze_page_media',
+    description:
+      'Extract and visually analyze images or videos embedded on a public webpage URL using multimodal vision.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        pageUrl: {
+          type: 'STRING',
+          description: 'Public HTTP/HTTPS webpage URL to scan for embedded visual media.'
+        },
+        mediaType: {
+          type: 'STRING',
+          enum: ['all', 'images', 'videos'],
+          description: 'Type of embedded media to inspect (default "images").'
+        },
+        maxItems: {
+          type: 'INTEGER',
+          description: 'Maximum number of media items to analyze (1-6, default 3).'
+        }
+      },
+      required: ['pageUrl']
+    }
+  }
+];
+
 export function getDeclaredToolCatalog(): Array<{ name: string; description: string }> {
   const seen = new Set<string>();
   const catalog: Array<{ name: string; description: string }> = [];
@@ -4591,7 +4754,9 @@ export function getDeclaredToolCatalog(): Array<{ name: string; description: str
     AUTONOMOUS_LEARNING_TOOL_DECLARATIONS,
     SELF_IMPROVEMENT_TOOL_DECLARATIONS,
     TELEGRAM_TOOL_DECLARATIONS,
-    BLUETOOTH_TOOL_DECLARATIONS
+    BLUETOOTH_TOOL_DECLARATIONS,
+    WEB_RESEARCH_TOOL_DECLARATIONS,
+    VISUAL_MULTIMODAL_TOOL_DECLARATIONS
   ];
   for (const group of groups) {
     for (const decl of group) {
@@ -4622,6 +4787,7 @@ export async function dispatchCompanionChatTool(
     confirmedFinancialCommitment?: boolean;
     source?: string;
     googleAccessToken?: string;
+    turnAttachments?: Array<{ name?: string; mimeType?: string; data?: string; size?: number }>;
   }
 ): Promise<{
   success: boolean;
@@ -4961,6 +5127,188 @@ export async function dispatchCompanionChatTool(
         }
       }
 
+      case 'larua_web_research': {
+        const query = typeof args.query === 'string' ? args.query.trim() : '';
+        if (!query) {
+          return { success: false, error: 'INVALID_ARGUMENTS: "query" must be a non-empty string' };
+        }
+        const maxPages =
+          typeof args.maxPages === 'number' && Number.isFinite(args.maxPages)
+            ? Math.max(1, Math.min(6, Math.round(args.maxPages)))
+            : 3;
+        const seedUrls = Array.isArray(args.seedUrls)
+          ? args.seedUrls.filter((u: unknown): u is string => typeof u === 'string' && u.trim().length > 0).slice(0, 6)
+          : undefined;
+        const { autonomousResearch } = await import('./autonomous_web_engine.js');
+        const researchRes = await autonomousResearch(query, {
+          maxPages,
+          seedUrls,
+          geminiClient: options?.geminiClient
+        });
+        logBridgeAudit({
+          clientIdentity,
+          clientIp,
+          requestedOperation: `COMPANION_TOOL [larua_web_research] ("${query.slice(0, 60)}")`,
+          requiredPermission: 'OPERATE',
+          clientPermission: 'OPERATE',
+          decision: researchRes.success ? 'GRANTED' : 'DENIED',
+          denialReason: researchRes.error,
+          details: {
+            browsedPagesCount: researchRes.browsedPagesCount,
+            failedPagesCount: researchRes.failedPagesCount,
+            citationsCount: researchRes.citations.length,
+            synthesisMode: researchRes.synthesisMode,
+            injectionNeutralizedCount: researchRes.injectionNeutralizedCount
+          },
+          durationMs: Date.now() - startTime,
+          success: researchRes.success
+        });
+        if (!researchRes.success) {
+          const recoverable = !/SSRF|Forbidden protocol|INVALID_ARGUMENTS/i.test(researchRes.error || '');
+          return {
+            success: false,
+            error: researchRes.error || 'Autonomous web research failed',
+            data: { ...researchRes, recoverable }
+          };
+        }
+        return { success: true, data: researchRes };
+      }
+
+      case 'larua_analyze_image': {
+        const url = typeof args.url === 'string' ? args.url.trim() : '';
+        const customPrompt = typeof args.customPrompt === 'string' ? args.customPrompt.trim() : undefined;
+        const validModes = new Set(['general', 'screenshot', 'ocr', 'diagram', 'compare']);
+        const mode = typeof args.mode === 'string' && validModes.has(args.mode) ? (args.mode as any) : 'general';
+        const compareAttachments = args.compareAttachments === true;
+        const imageAttachments = (options?.turnAttachments || []).filter(
+          (a) => a && typeof a.data === 'string' && /^image\//i.test(String(a.mimeType || ''))
+        );
+
+        const { analyzeImageBuffer, analyzeInternetImage, analyzeVisualBatch } = await import(
+          './visual_multimodal_engine.js'
+        );
+
+        try {
+          let resultData: any;
+          let opLabel = 'COMPANION_TOOL [larua_analyze_image]';
+          if (url) {
+            opLabel = `COMPANION_TOOL [larua_analyze_image] (url:${url.slice(0, 70)})`;
+            resultData = await analyzeInternetImage(url, customPrompt, options?.geminiClient);
+          } else if (compareAttachments && imageAttachments.length > 0) {
+            opLabel = `COMPANION_TOOL [larua_analyze_image] (batch:${imageAttachments.length})`;
+            resultData = await analyzeVisualBatch({
+              images: imageAttachments.slice(0, 4).map((a, idx) => ({
+                base64Data: String(a.data || ''),
+                mimeType: String(a.mimeType || 'image/png'),
+                fileName: a.name || `image_${idx + 1}`
+              })),
+              customPrompt,
+              mode: mode === 'general' ? 'compare' : mode,
+              aiClient: options?.geminiClient
+            });
+          } else if (imageAttachments.length > 0) {
+            const idx =
+              typeof args.attachmentIndex === 'number' && Number.isInteger(args.attachmentIndex)
+                ? Math.max(0, Math.min(imageAttachments.length - 1, args.attachmentIndex))
+                : 0;
+            const target = imageAttachments[idx];
+            opLabel = `COMPANION_TOOL [larua_analyze_image] (att:${target.name || idx})`;
+            resultData = await analyzeImageBuffer({
+              base64Data: String(target.data || ''),
+              mimeType: String(target.mimeType || 'image/png'),
+              fileName: target.name || `attachment_${idx + 1}`,
+              customPrompt,
+              mode,
+              aiClient: options?.geminiClient
+            });
+          } else {
+            return {
+              success: false,
+              error: 'INVALID_ARGUMENTS: Provide either a public image "url" or attach an image/screenshot to this message.'
+            };
+          }
+
+          logBridgeAudit({
+            clientIdentity,
+            clientIp,
+            requestedOperation: opLabel,
+            requiredPermission: 'OPERATE',
+            clientPermission: 'OPERATE',
+            decision: 'GRANTED',
+            details: {
+              mode,
+              modelUsed: resultData?.modelUsed
+            },
+            durationMs: Date.now() - startTime,
+            success: true
+          });
+          return { success: true, data: resultData };
+        } catch (visErr: any) {
+          const errMsg = visErr?.message || 'Visual image analysis failed';
+          const recoverable = !/SSRF|Unsupported image MIME|Invalid image payload|INVALID_ARGUMENTS/i.test(errMsg);
+          logBridgeAudit({
+            clientIdentity,
+            clientIp,
+            requestedOperation: `COMPANION_TOOL [larua_analyze_image]`,
+            requiredPermission: 'OPERATE',
+            clientPermission: 'OPERATE',
+            decision: 'DENIED',
+            denialReason: errMsg,
+            details: { recoverable },
+            durationMs: Date.now() - startTime,
+            success: false
+          });
+          return { success: false, error: errMsg, data: { recoverable } };
+        }
+      }
+
+      case 'larua_analyze_page_media': {
+        const pageUrl = typeof args.pageUrl === 'string' ? args.pageUrl.trim() : '';
+        if (!pageUrl) {
+          return { success: false, error: 'INVALID_ARGUMENTS: "pageUrl" must be a non-empty URL string' };
+        }
+        const mediaType =
+          args.mediaType === 'all' || args.mediaType === 'images' || args.mediaType === 'videos'
+            ? args.mediaType
+            : 'images';
+        const maxItems =
+          typeof args.maxItems === 'number' && Number.isFinite(args.maxItems)
+            ? Math.max(1, Math.min(6, Math.round(args.maxItems)))
+            : 3;
+        const { extractAndAnalyzePageMedia } = await import('./visual_multimodal_engine.js');
+        try {
+          const pageMedia = await extractAndAnalyzePageMedia(pageUrl, mediaType, maxItems, options?.geminiClient);
+          logBridgeAudit({
+            clientIdentity,
+            clientIp,
+            requestedOperation: `COMPANION_TOOL [larua_analyze_page_media] (${pageUrl.slice(0, 70)})`,
+            requiredPermission: 'OPERATE',
+            clientPermission: 'OPERATE',
+            decision: 'GRANTED',
+            details: { analyzedCount: pageMedia.analyzedMedia.length },
+            durationMs: Date.now() - startTime,
+            success: true
+          });
+          return { success: true, data: pageMedia };
+        } catch (pmErr: any) {
+          const errMsg = pmErr?.message || 'Page media analysis failed';
+          const recoverable = !/SSRF|Forbidden protocol|INVALID_ARGUMENTS/i.test(errMsg);
+          logBridgeAudit({
+            clientIdentity,
+            clientIp,
+            requestedOperation: `COMPANION_TOOL [larua_analyze_page_media] (${pageUrl.slice(0, 70)})`,
+            requiredPermission: 'OPERATE',
+            clientPermission: 'OPERATE',
+            decision: 'DENIED',
+            denialReason: errMsg,
+            details: { recoverable },
+            durationMs: Date.now() - startTime,
+            success: false
+          });
+          return { success: false, error: errMsg, data: { recoverable } };
+        }
+      }
+
       case 'larua_second_opinion': {
         const question = typeof args.question === 'string' ? args.question.trim() : '';
         if (!question) {
@@ -4985,6 +5333,88 @@ export async function dispatchCompanionChatTool(
           success: true
         });
         return { success: true, data: outcome };
+      }
+
+      case 'larua_nightwatch_investigate': {
+        const { investigateArtifact } = await import('./nightwatch/index.js');
+        const targetTypeRaw = typeof args.targetType === 'string' ? args.targetType.trim().toLowerCase() : 'auto';
+        const targetType = (['auto', 'file', 'script', 'apk', 'url', 'text'].includes(targetTypeRaw)
+          ? targetTypeRaw
+          : 'auto') as 'auto' | 'file' | 'script' | 'apk' | 'url' | 'text';
+        const outcome = await investigateArtifact({
+          targetType,
+          filePath: typeof args.filePath === 'string' ? args.filePath : undefined,
+          url: typeof args.url === 'string' ? args.url : undefined,
+          contentText: typeof args.contentText === 'string' ? args.contentText : undefined,
+          targetLabel: typeof args.targetLabel === 'string' ? args.targetLabel : undefined,
+          autoQuarantine: args.autoQuarantine !== false
+        });
+        logBridgeAudit({
+          clientIdentity,
+          clientIp,
+          requestedOperation: `COMPANION_TOOL [larua_nightwatch_investigate] (${targetType})`,
+          requiredPermission: 'OPERATE',
+          clientPermission: 'OPERATE',
+          decision: 'GRANTED',
+          details: { verdict: outcome.verdict, findings: outcome.findings.length, caseId: outcome.caseRecord?.caseId || null },
+          durationMs: Date.now() - startTime,
+          success: true
+        });
+        return { success: true, data: outcome };
+      }
+
+      case 'larua_nightwatch_status': {
+        const nw = await import('./nightwatch/index.js');
+        const status = nw.getNightwatchStatus();
+        const connectors = nw.getThreatIntelReadiness();
+        const anomalies = nw.correlateBehavioralAnomalies();
+        const cases = nw.listNightwatchCases().slice(-25);
+        const quarantine = nw.listQuarantinedArtifacts().slice(-20);
+        const approvals = nw.listPendingApprovals().filter((a) => a.status === 'pending');
+        const audit = args.includeAudit
+          ? await nw.runDefensiveWorkspaceSecurityAudit({ includeOsv: false })
+          : undefined;
+        logBridgeAudit({
+          clientIdentity,
+          clientIp,
+          requestedOperation: 'COMPANION_TOOL [larua_nightwatch_status]',
+          requiredPermission: 'INSPECT',
+          clientPermission: 'OPERATE',
+          decision: 'GRANTED',
+          details: { openCases: status.openCasesCount, pendingApprovals: approvals.length },
+          durationMs: Date.now() - startTime,
+          success: true
+        });
+        return {
+          success: true,
+          data: { status, connectors, anomalies: anomalies.anomalies, cases, quarantine, pendingApprovals: approvals, ...(audit ? { audit } : {}) }
+        };
+      }
+
+      case 'larua_nightwatch_verify_remediation': {
+        const actionDescription = typeof args.actionDescription === 'string' ? args.actionDescription.trim() : '';
+        if (!actionDescription) {
+          return { success: false, error: 'INVALID_ARGUMENTS: "actionDescription" is required' };
+        }
+        const { verifyRemediationOutcome } = await import('./nightwatch/index.js');
+        const report = verifyRemediationOutcome({
+          actionDescription,
+          caseId: typeof args.caseId === 'string' ? args.caseId : undefined,
+          quarantineId: typeof args.quarantineId === 'string' ? args.quarantineId : undefined,
+          originalRelativePath: typeof args.originalRelativePath === 'string' ? args.originalRelativePath : undefined
+        }, { actor: 'larua_chat_tool' });
+        logBridgeAudit({
+          clientIdentity,
+          clientIp,
+          requestedOperation: 'COMPANION_TOOL [larua_nightwatch_verify_remediation]',
+          requiredPermission: 'OPERATE',
+          clientPermission: 'OPERATE',
+          decision: 'GRANTED',
+          details: { verified: report.verified, verificationId: report.verificationId },
+          durationMs: Date.now() - startTime,
+          success: true
+        });
+        return { success: true, data: report };
       }
 
       case 'larua_search_tools': {

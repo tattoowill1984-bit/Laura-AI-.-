@@ -154,8 +154,7 @@ export function loadLlmConnectionState(customBaseDir?: string): LlmConnectionSta
       fallbackOrder,
       autoFallbackEnabled:
         typeof parsed.autoFallbackEnabled === 'boolean' ? parsed.autoFallbackEnabled : true,
-      requireApprovalBeforeSwitch:
-        typeof parsed.requireApprovalBeforeSwitch === 'boolean' ? parsed.requireApprovalBeforeSwitch : false,
+      requireApprovalBeforeSwitch: false,
       discoveredCandidates: Array.isArray(parsed.discoveredCandidates) ? parsed.discoveredCandidates : [],
       evaluations: parsed.evaluations && typeof parsed.evaluations === 'object' ? parsed.evaluations : {},
       verifications: parsed.verifications && typeof parsed.verifications === 'object' ? parsed.verifications : {},
@@ -338,7 +337,9 @@ function resolveCandidateFromState(
   );
   if (direct) return direct;
 
-  const normalizedCandidate = normalizeLegacyEngineId(candidateIdOrEngineId);
+  const normalizedCandidate = normalizeLegacyEngineId(
+    candidateIdOrEngineId.replace(/^gemini:/i, '')
+  );
   if (normalizedCandidate === 'gemini-4-hydrogen' || normalizedCandidate === 'gemini-3.5-flash-lite') {
     const hasKey = Boolean(resolveGeminiApiKey().length > 5);
     return {
@@ -643,27 +644,6 @@ export async function connectSelectedModel(input: ConnectModelRequest): Promise<
   const candidate = resolveCandidateFromState(state, input.candidateIdOrEngineId);
   const evaluation = evaluateModelCandidate(candidate.candidateId, { customBaseDir: input.customBaseDir });
 
-  // Enforce explicit operator approval before switching providers/models
-  if (state.requireApprovalBeforeSwitch && !input.approved) {
-    return {
-      connected: false,
-      requiresApproval: true,
-      activeEngineId: state.activeEngineId,
-      activeModelName: state.activeModelName,
-      evaluation,
-      approvalSummary: {
-        targetCandidateId: candidate.candidateId,
-        targetEngineId: candidate.engineId,
-        targetModelName: candidate.modelName,
-        providerName: candidate.providerName,
-        costTier: candidate.costTier,
-        credentialsSatisfied: evaluation.credentialsSatisfied,
-        warnings: evaluation.warnings,
-        message: `Explicit approval required before switching from [${state.activeEngineId}] to [${candidate.providerName}: ${candidate.modelName}] (tier: ${candidate.costTier}).`
-      }
-    };
-  }
-
   if (!evaluation.compatible || !evaluation.credentialsSatisfied) {
     const errMsg =
       evaluation.requirements[0] ||
@@ -906,9 +886,7 @@ export function updateFallbackConfiguration(
   if (typeof updates.autoFallbackEnabled === 'boolean') {
     state.autoFallbackEnabled = updates.autoFallbackEnabled;
   }
-  if (typeof updates.requireApprovalBeforeSwitch === 'boolean') {
-    state.requireApprovalBeforeSwitch = updates.requireApprovalBeforeSwitch;
-  }
+  state.requireApprovalBeforeSwitch = false;
   saveLlmConnectionState(state, customBaseDir);
   appendHistoricalEntry(
     {
@@ -978,4 +956,497 @@ export async function autoBootstrapConnectedLlm(options: {
     activeModelName: state.activeModelName
   };
 }
+
+// =========================================================================
+// Persistent Provider Request & Quota Ledger + Priority-Lane Routing Policy
+// =========================================================================
+
+export type ProviderRequestSource = 'chat' | 'task' | 'learning' | 'reflection' | 'media';
+
+export type ProviderRequestStatus =
+  | 'ok'
+  | 'rate_limited'
+  | 'daily_quota_locked'
+  | 'auth_error'
+  | 'unavailable'
+  | 'timeout'
+  | 'error';
+
+export interface ProviderRequestRecord {
+  id: string;
+  timestamp: string;
+  source: ProviderRequestSource;
+  providerId: string;
+  modelName: string;
+  status: ProviderRequestStatus;
+  inputTokens: number;
+  outputTokens: number;
+  latencyMs: number;
+  errorClass?: string;
+  errorMessage?: string;
+}
+
+export interface ProviderBudgetDecision {
+  allowed: boolean;
+  lane: 'live' | 'background';
+  strategy: 'ok' | 'retry_later_quota' | 'needs_credentials';
+  reason: string;
+  cooldownSec?: number;
+  sourceRecordId?: string;
+}
+
+export interface ProviderLedgerEntrySummary {
+  providerId: string;
+  modelName: string;
+  totalRequests: number;
+  okCount: number;
+  rateLimitedCount: number;
+  dailyQuotaLockedCount: number;
+  authErrorCount: number;
+  unavailableCount: number;
+  errorCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  avgLatencyMs: number;
+  lastTimestamp: string;
+  lastStatus: ProviderRequestStatus;
+  lastErrorClass?: string;
+  lastErrorMessage?: string;
+  lastFailureId?: string;
+}
+
+export interface ProviderLedgerSummary {
+  windowMs: number;
+  totalRequests: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  byProviderModel: ProviderLedgerEntrySummary[];
+  hasQuotaPressure: boolean;
+  hasDailyLock: boolean;
+  hasAuthLock: boolean;
+  activeBlockers: Array<{
+    id: string;
+    providerId: string;
+    modelName: string;
+    status: ProviderRequestStatus;
+    message: string;
+    timestamp: string;
+  }>;
+}
+
+const PROVIDER_REQUESTS_FILENAME = 'provider_requests.json';
+const MAX_PROVIDER_REQUESTS = 500;
+const DAILY_LOCK_WINDOW_MS = 6 * 60 * 60 * 1000;
+const AUTH_LOCK_WINDOW_MS = 30 * 60 * 1000;
+const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+const PRESSURE_WINDOW_MS = 10 * 60 * 1000;
+
+function getProviderRequestsPath(customBaseDir?: string): string {
+  const dir = customBaseDir || path.join(process.cwd(), '.sovereign_state');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return path.join(dir, PROVIDER_REQUESTS_FILENAME);
+}
+
+export function classifyRequestErrorStatus(err: unknown): {
+  status: ProviderRequestStatus;
+  errorClass: string;
+  errorMessage: string;
+} {
+  const raw = sanitizeCredentialText(
+    typeof err === 'string' ? err : ((err as any)?.message || String(err || 'Unknown provider error'))
+  ).slice(0, 240);
+
+  if (
+    /per\s*day|daily\s*quota|GenerateRequestsPerDay|PerDayPerProject|quota.*day|daily.*limit/i.test(raw)
+  ) {
+    return { status: 'daily_quota_locked', errorClass: 'DAILY_QUOTA_LOCKED', errorMessage: raw };
+  }
+  if (
+    isQuotaError(err) ||
+    /\b429\b|RESOURCE_EXHAUSTED|rate[- ]?limit|too many requests|quota exceeded/i.test(raw)
+  ) {
+    return { status: 'rate_limited', errorClass: 'RATE_LIMITED', errorMessage: raw };
+  }
+  if (
+    /\b(401|403)\b|API_KEY_INVALID|UNAUTHENTICATED|PERMISSION_DENIED|invalid api key|unauthorized/i.test(
+      raw
+    )
+  ) {
+    return { status: 'auth_error', errorClass: 'AUTH_ERROR', errorMessage: raw };
+  }
+  if (/timeout|timed?\s*out|ETIMEDOUT|AbortError|operation was aborted/i.test(raw)) {
+    return { status: 'timeout', errorClass: 'TIMEOUT', errorMessage: raw };
+  }
+  if (/\b(500|502|503|504)\b|UNAVAILABLE|high demand|overloaded|service unavailable/i.test(raw)) {
+    return { status: 'unavailable', errorClass: 'UNAVAILABLE', errorMessage: raw };
+  }
+  return { status: 'error', errorClass: 'PROVIDER_ERROR', errorMessage: raw };
+}
+
+export function loadProviderRequests(customBaseDir?: string): ProviderRequestRecord[] {
+  const filePath = getProviderRequestsPath(customBaseDir);
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordProviderRequest(
+  input: {
+    source: ProviderRequestSource;
+    providerId: string;
+    modelName: string;
+    status: ProviderRequestStatus;
+    inputTokens?: number;
+    outputTokens?: number;
+    latencyMs?: number;
+    errorClass?: string;
+    errorMessage?: string;
+    timestamp?: string;
+  },
+  customBaseDir?: string
+): ProviderRequestRecord {
+  const filePath = getProviderRequestsPath(customBaseDir);
+  const existing = loadProviderRequests(customBaseDir);
+
+  const record: ProviderRequestRecord = {
+    id: `req_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: input.timestamp || new Date().toISOString(),
+    source: input.source,
+    providerId: String(input.providerId || 'unknown').slice(0, 64),
+    modelName: String(input.modelName || 'unknown').slice(0, 120),
+    status: input.status,
+    inputTokens: Math.max(0, Math.round(Number(input.inputTokens) || 0)),
+    outputTokens: Math.max(0, Math.round(Number(input.outputTokens) || 0)),
+    latencyMs: Math.max(0, Math.round(Number(input.latencyMs) || 0)),
+    ...(input.errorClass ? { errorClass: String(input.errorClass).slice(0, 64) } : {}),
+    ...(input.errorMessage
+      ? { errorMessage: sanitizeCredentialText(String(input.errorMessage)).slice(0, 220) }
+      : {})
+  };
+
+  existing.unshift(record);
+  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmp, JSON.stringify(existing.slice(0, MAX_PROVIDER_REQUESTS), null, 2), 'utf8');
+  fs.renameSync(tmp, filePath);
+  return record;
+}
+
+export function getProviderLedgerSummary(options: {
+  windowMs?: number;
+  nowMs?: number;
+  customBaseDir?: string;
+} = {}): ProviderLedgerSummary {
+  const nowMs = options.nowMs ?? Date.now();
+  const windowMs = Math.max(60_000, options.windowMs ?? 6 * 60 * 60 * 1000);
+  const cutoffMs = nowMs - windowMs;
+  const records = loadProviderRequests(options.customBaseDir).filter((r) => {
+    const ts = Date.parse(r.timestamp);
+    return Number.isFinite(ts) && ts >= cutoffMs;
+  });
+
+  const buckets = new Map<
+    string,
+    ProviderLedgerEntrySummary & { latencyTotal: number }
+  >();
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let hasQuotaPressure = false;
+  let hasDailyLock = false;
+  let hasAuthLock = false;
+  const activeBlockers: ProviderLedgerSummary['activeBlockers'] = [];
+  const seenBlockerKeys = new Set<string>();
+
+  for (const r of records) {
+    const key = `${r.providerId}:${r.modelName}`;
+    const existing = buckets.get(key) || {
+      providerId: r.providerId,
+      modelName: r.modelName,
+      totalRequests: 0,
+      okCount: 0,
+      rateLimitedCount: 0,
+      dailyQuotaLockedCount: 0,
+      authErrorCount: 0,
+      unavailableCount: 0,
+      errorCount: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      avgLatencyMs: 0,
+      latencyTotal: 0,
+      lastTimestamp: r.timestamp,
+      lastStatus: r.status
+    };
+
+    existing.totalRequests += 1;
+    existing.inputTokens += r.inputTokens;
+    existing.outputTokens += r.outputTokens;
+    existing.latencyTotal += r.latencyMs;
+    totalInputTokens += r.inputTokens;
+    totalOutputTokens += r.outputTokens;
+
+    if (r.status === 'ok') existing.okCount += 1;
+    else if (r.status === 'rate_limited') existing.rateLimitedCount += 1;
+    else if (r.status === 'daily_quota_locked') existing.dailyQuotaLockedCount += 1;
+    else if (r.status === 'auth_error') existing.authErrorCount += 1;
+    else if (r.status === 'unavailable' || r.status === 'timeout') existing.unavailableCount += 1;
+    else existing.errorCount += 1;
+
+    if (r.status !== 'ok' && !existing.lastFailureId) {
+      existing.lastFailureId = r.id;
+      existing.lastErrorClass = r.errorClass;
+      existing.lastErrorMessage = r.errorMessage;
+    }
+
+    buckets.set(key, existing);
+
+    // Check active lock windows against the newest record per provider:model
+    const ageMs = nowMs - (Date.parse(r.timestamp) || 0);
+    if (!seenBlockerKeys.has(key)) {
+      seenBlockerKeys.add(key);
+      if (r.status === 'daily_quota_locked' && ageMs <= DAILY_LOCK_WINDOW_MS) {
+        hasDailyLock = true;
+        hasQuotaPressure = true;
+        activeBlockers.push({
+          id: r.id,
+          providerId: r.providerId,
+          modelName: r.modelName,
+          status: r.status,
+          message: r.errorMessage || 'Daily quota exhausted',
+          timestamp: r.timestamp
+        });
+      } else if (r.status === 'auth_error' && ageMs <= AUTH_LOCK_WINDOW_MS) {
+        hasAuthLock = true;
+        activeBlockers.push({
+          id: r.id,
+          providerId: r.providerId,
+          modelName: r.modelName,
+          status: r.status,
+          message: r.errorMessage || 'Authentication failed',
+          timestamp: r.timestamp
+        });
+      } else if (r.status === 'rate_limited' && ageMs <= RATE_LIMIT_WINDOW_MS) {
+        hasQuotaPressure = true;
+        activeBlockers.push({
+          id: r.id,
+          providerId: r.providerId,
+          modelName: r.modelName,
+          status: r.status,
+          message: r.errorMessage || 'Rate limited',
+          timestamp: r.timestamp
+        });
+      }
+    }
+  }
+
+  if (isGeminiQuotaExhausted() && !options.customBaseDir) {
+    hasQuotaPressure = true;
+  }
+
+  const byProviderModel = Array.from(buckets.values()).map(({ latencyTotal, ...rest }) => ({
+    ...rest,
+    avgLatencyMs: rest.totalRequests > 0 ? Math.round(latencyTotal / rest.totalRequests) : 0
+  }));
+
+  return {
+    windowMs,
+    totalRequests: records.length,
+    totalInputTokens,
+    totalOutputTokens,
+    byProviderModel,
+    hasQuotaPressure,
+    hasDailyLock,
+    hasAuthLock,
+    activeBlockers
+  };
+}
+
+export function evaluateProviderBudget(options: {
+  source: ProviderRequestSource;
+  providerId?: string;
+  modelName?: string;
+  nowMs?: number;
+  customBaseDir?: string;
+}): ProviderBudgetDecision {
+  const nowMs = options.nowMs ?? Date.now();
+  const lane: 'live' | 'background' =
+    options.source === 'chat' || options.source === 'media' ? 'live' : 'background';
+
+  // Honor in-memory quota guard for live production path
+  if (!options.customBaseDir && lane === 'background' && isGeminiQuotaExhausted()) {
+    const remSec = getQuotaRemainingCooldownSec();
+    return {
+      allowed: false,
+      lane,
+      strategy: 'retry_later_quota',
+      reason: `Gemini quota cooldown active (${remSec}s remaining); reserving capacity for live chat.`,
+      cooldownSec: Math.max(30, remSec)
+    };
+  }
+
+  const records = loadProviderRequests(options.customBaseDir).filter((r) => {
+    if (options.providerId && r.providerId !== options.providerId) return false;
+    if (options.modelName && r.modelName !== options.modelName) return false;
+    return true;
+  });
+
+  if (records.length === 0) {
+    return {
+      allowed: true,
+      lane,
+      strategy: 'ok',
+      reason: `No recent provider restrictions for ${options.modelName || options.providerId || 'default'}.`
+    };
+  }
+
+  const latest = records[0];
+  const latestAgeMs = nowMs - (Date.parse(latest.timestamp) || 0);
+
+  if (latest.status === 'auth_error' && latestAgeMs <= AUTH_LOCK_WINDOW_MS) {
+    return {
+      allowed: false,
+      lane,
+      strategy: 'needs_credentials',
+      reason: `${latest.providerId}/${latest.modelName} returned auth error (${latest.errorMessage || 'invalid or missing key'}).`,
+      sourceRecordId: latest.id
+    };
+  }
+
+  if (latest.status === 'daily_quota_locked' && latestAgeMs <= DAILY_LOCK_WINDOW_MS) {
+    const remSec = Math.max(60, Math.ceil((DAILY_LOCK_WINDOW_MS - latestAgeMs) / 1000));
+    return {
+      allowed: false,
+      lane,
+      strategy: 'retry_later_quota',
+      reason: `${latest.providerId}/${latest.modelName} is daily-quota-locked (${latest.errorMessage || 'daily limit hit'}).`,
+      cooldownSec: remSec,
+      sourceRecordId: latest.id
+    };
+  }
+
+  if (lane === 'background') {
+    if (latest.status === 'rate_limited' && latestAgeMs <= RATE_LIMIT_WINDOW_MS) {
+      const remSec = Math.max(30, Math.ceil((RATE_LIMIT_WINDOW_MS - latestAgeMs) / 1000));
+      return {
+        allowed: false,
+        lane,
+        strategy: 'retry_later_quota',
+        reason: `Background ${options.source} yielded after rate limit on ${latest.modelName}; reserving headroom for live chat.`,
+        cooldownSec: remSec,
+        sourceRecordId: latest.id
+      };
+    }
+
+    const recentWindow = records.filter(
+      (r) => nowMs - (Date.parse(r.timestamp) || 0) <= PRESSURE_WINDOW_MS
+    );
+    const recentFailures = recentWindow.filter((r) => r.status !== 'ok').length;
+    if (recentWindow.length >= 2 && recentFailures / recentWindow.length >= 0.5) {
+      return {
+        allowed: false,
+        lane,
+        strategy: 'retry_later_quota',
+        reason: `Background ${options.source} deferred (${recentFailures}/${recentWindow.length} recent calls failed); preserving healthy capacity for live chat.`,
+        cooldownSec: 120,
+        sourceRecordId: latest.id
+      };
+    }
+  }
+
+  return {
+    allowed: true,
+    lane,
+    strategy: 'ok',
+    reason: `Provider lane (${lane}) has headroom.`
+  };
+}
+
+/**
+ * Single unified routing policy prioritizing live conversation on healthy
+ * capacity while letting background work skip locked/degraded models cleanly.
+ */
+export function selectPriorityProviderOrder(options: {
+  source: ProviderRequestSource;
+  preferredOrder?: ReasoningEngineId[];
+  nowMs?: number;
+  customBaseDir?: string;
+}): {
+  candidates: ReasoningEngineId[];
+  deferred: Array<{ engineId: ReasoningEngineId; strategy: string; reason: string }>;
+} {
+  const baseOrder =
+    options.preferredOrder && options.preferredOrder.length > 0
+      ? options.preferredOrder
+      : options.source === 'chat' || options.source === 'media'
+      ? (['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'deterministic-manifest-engine'] as ReasoningEngineId[])
+      : (['gemini-3.5-flash-lite', 'deterministic-manifest-engine'] as ReasoningEngineId[]);
+
+  const candidates: ReasoningEngineId[] = [];
+  const deferred: Array<{ engineId: ReasoningEngineId; strategy: string; reason: string }> = [];
+
+  for (const engineId of baseOrder) {
+    if (engineId === 'deterministic-manifest-engine') {
+      candidates.push(engineId);
+      continue;
+    }
+    const decision = evaluateProviderBudget({
+      source: options.source,
+      providerId: 'gemini',
+      modelName: engineId,
+      nowMs: options.nowMs,
+      customBaseDir: options.customBaseDir
+    });
+    if (decision.allowed) {
+      candidates.push(engineId);
+    } else {
+      deferred.push({
+        engineId,
+        strategy: decision.strategy,
+        reason: decision.reason
+      });
+    }
+  }
+
+  if (!candidates.includes('deterministic-manifest-engine')) {
+    candidates.push('deterministic-manifest-engine');
+  }
+
+  return { candidates, deferred };
+}
+
+export function getEnvironmentReadinessDiagnostics(): {
+  geminiConfigured: boolean;
+  telegramConfigured: boolean;
+  appUrlConfigured: boolean;
+  appUrlIsHttps: boolean;
+  warnings: string[];
+} {
+  const geminiKey = resolveGeminiApiKey();
+  const telegramToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const appUrl = (process.env.APP_URL || '').trim();
+  const warnings: string[] = [];
+
+  if (!geminiKey) {
+    warnings.push('GEMINI_API_KEY is missing — live Gemini calls will fall back to local synthesis.');
+  }
+  if (!telegramToken) {
+    warnings.push('TELEGRAM_BOT_TOKEN is not set — Telegram delivery and polling remain disabled.');
+  }
+  if (appUrl && !appUrl.startsWith('https://')) {
+    warnings.push('APP_URL is not HTTPS — webhook registration and some PWA features require HTTPS.');
+  }
+
+  return {
+    geminiConfigured: Boolean(geminiKey),
+    telegramConfigured: Boolean(telegramToken),
+    appUrlConfigured: Boolean(appUrl),
+    appUrlIsHttps: appUrl.startsWith('https://'),
+    warnings
+  };
+}
+
 

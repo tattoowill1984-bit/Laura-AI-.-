@@ -12,9 +12,12 @@ import {
   ensureNightwatchDirs,
   loadCases,
   loadHardeningState,
+  loadInvestigationFindings,
   loadLedgerChain,
+  loadPendingApprovals,
   loadPlaybookRuns,
   loadQuarantineRecords,
+  loadRemediationReports,
   resolveConfinedPath
 } from './storage.js';
 
@@ -51,6 +54,21 @@ export function buildEvidencePackage(
     ? allLedger.slice(-Math.max(1, options.limitLedgerEntries))
     : allLedger;
 
+  const allFindings = loadInvestigationFindings(customBaseDir);
+  const findings = options.caseId
+    ? allFindings.filter((f) => f.caseId === options.caseId)
+    : allFindings;
+
+  const allApprovals = loadPendingApprovals(customBaseDir);
+  const approvals = options.caseId
+    ? allApprovals.filter((a) => a.caseId === options.caseId)
+    : allApprovals;
+
+  const allReports = loadRemediationReports(customBaseDir);
+  const remediationReports = options.caseId
+    ? allReports.filter((r) => r.caseId === options.caseId)
+    : allReports;
+
   const unsignedBody = {
     schema: 'nightwatch-evidence-v1' as const,
     packageId: createPackageId(),
@@ -69,6 +87,9 @@ export function buildEvidencePackage(
     cases,
     playbookRuns,
     quarantine,
+    findings,
+    approvals,
+    remediationReports,
     ledgerEntries
   };
 

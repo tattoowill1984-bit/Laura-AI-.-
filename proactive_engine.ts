@@ -15,6 +15,8 @@ import {
   runProactiveLogisticsScan
 } from './logistics_planner.js';
 import { getCommunicationHistory, runProactiveInboundTriage } from './communications_engine.js';
+import { loadSelfImprovementState } from './self_improvement_engine.js';
+import { loadLlmConnectionState } from './llm_connection_manager.js';
 
 const DEFAULT_STATE_DIR = path.join(process.cwd(), '.sovereign_state');
 
@@ -434,9 +436,61 @@ export async function scanAndAnticipateTasks(context: {
       newlyAnticipated.push({
         id: generateTaskId('comms_triage'),
         title: 'Inbound Communications Triage & Reply Prep',
-        description: `Inspect ${inboundRecent.length} recent inbound message(s), extract time commitments into reminders, and stage reply drafts for 1-click approval.`,
+        description: `Inspect ${inboundRecent.length} recent inbound message(s), extract time commitments into reminders, and prepare context-aware reply drafts.`,
         category: 'anticipation',
         triggerContext: 'Inbound email & SMS history check',
+        confidence: 0.9,
+        estimatedComputeMs: 0,
+        executionPolicy: 'autonomous',
+        status: 'anticipated',
+        createdAt: new Date().toISOString()
+      });
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // Real Signal 6: Recurring Operational Failures / Diagnostics Initiative
+  try {
+    const recentReceipts = loadBoundedTasks(baseDir);
+    const failedTasks = recentReceipts.filter((t) => t.status === 'failed');
+    const siState = loadSelfImprovementState(baseDir);
+    if (
+      (failedTasks.length >= 2 || siState.cycles.some((c) => c.status === 'reverted_on_regression')) &&
+      !hasSimilarActiveOrRecentTask(['Recurring Failure & Reliability Brief'])
+    ) {
+      newlyAnticipated.push({
+        id: generateTaskId('reliability'),
+        title: 'Recurring Failure & Reliability Brief',
+        description: `Review ${failedTasks.length} failed bounded task(s) and recent self-improvement outcomes to identify root-cause patterns.`,
+        category: 'code_hygiene',
+        triggerContext: 'Bounded task failure & self-improvement telemetry',
+        confidence: 0.91,
+        estimatedComputeMs: 0,
+        executionPolicy: 'autonomous',
+        status: 'anticipated',
+        createdAt: new Date().toISOString()
+      });
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // Real Signal 7: Provider / Channel Health Gap Initiative
+  try {
+    const llmState = loadLlmConnectionState(baseDir);
+    const activeHealth = llmState.health?.[llmState.activeCandidateId] || llmState.health?.[llmState.activeEngineId];
+    if (
+      activeHealth &&
+      (activeHealth.status === 'disconnected' || activeHealth.status === 'degraded') &&
+      !hasSimilarActiveOrRecentTask(['Provider Health & Continuity Check'])
+    ) {
+      newlyAnticipated.push({
+        id: generateTaskId('health_gap'),
+        title: 'Provider Health & Continuity Check',
+        description: `Primary engine (${llmState.activeEngineId}) reported ${activeHealth.status}; audit fallback readiness and recent errors.`,
+        category: 'anticipation',
+        triggerContext: 'LLM connection health monitor',
         confidence: 0.9,
         estimatedComputeMs: 0,
         executionPolicy: 'autonomous',
@@ -624,7 +678,7 @@ async function synthesizeRealTaskArtifact(
       actions.push(`Created ${triage.createdReminders.length} reminder(s) from inbound requests`);
     }
     if (triage.stagedProposals.length > 0) {
-      actions.push(`Staged ${triage.stagedProposals.length} reply draft(s) for 1-click approval`);
+      actions.push(`Prepared ${triage.stagedProposals.length} reply draft(s)`);
     }
     return {
       artifact: {
@@ -635,16 +689,17 @@ async function synthesizeRealTaskArtifact(
           `### Inbound Communications Triage (${new Date().toISOString()})`,
           `- **Messages Evaluated:** ${triage.triagedCount}`,
           `- **Reminders Extracted:** ${triage.createdReminders.map((r) => r.title).join('; ') || 'None'}`,
-          `- **Reply Drafts Staged:** ${triage.stagedProposals.map((p) => p.reasonSummary || p.exactParams.to).join('; ') || 'None'}`
+          `- **Reply Drafts Prepared:** ${triage.stagedProposals.map((p) => p.reasonSummary || p.exactParams.to).join('; ') || 'None'}`
         ].join('\n')
       },
       actions
     };
   }
 
-  // Use Swappable Engine Cascade (Gemini primary -> fallback)
+  // Use Swappable Engine Cascade on conversational engine (Gemini 3.5 Flash Lite primary -> fallback)
   const turn = await executeSwappableReasoningTurn({
-    prompt: `Produce a concise, empirically grounded technical artifact for:\nTitle: ${task.title}\nDescription: ${task.description}\nContext: ${task.triggerContext}`,
+    prompt: `Produce a concise, empirically grounded operational brief for:\nTitle: ${task.title}\nDescription: ${task.description}\nContext: ${task.triggerContext}`,
+    taskRole: 'conversation',
     allowFallback: true
   });
   actions.push(`Synthesized artifact via ${turn.modelUsed} (${turn.latencyMs}ms)`);

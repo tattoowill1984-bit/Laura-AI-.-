@@ -24,7 +24,8 @@ import {
   getNightwatchHmacKey,
   loadHardeningState,
   resolveConfinedPath,
-  saveHardeningState
+  saveHardeningState,
+  withNightwatchFileLock
 } from './storage.js';
 
 const SECRET_PATTERNS: Array<{ label: string; regex: RegExp; replacement: string }> = [
@@ -47,44 +48,79 @@ function maskSample(raw: string): string {
   return `${raw.slice(0, 4)}...${raw.slice(-3)}`;
 }
 
+function decodeVariants(text: string): string[] {
+  const variants = new Set<string>([text]);
+  let current = text;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const normalized = current.replace(/\+/g, ' ');
+      const decoded = decodeURIComponent(normalized);
+      if (decoded !== current) {
+        variants.add(decoded);
+        current = decoded;
+      } else {
+        break;
+      }
+    } catch {
+      // Malformed percent-escape: also try decoding valid %XX sequences selectively
+      const partial = current.replace(/%([0-9a-fA-F]{2})/g, (_, hex) =>
+        String.fromCharCode(parseInt(hex, 16))
+      );
+      if (partial !== current) variants.add(partial);
+      break;
+    }
+  }
+  return Array.from(variants);
+}
+
 export function scanTextForSecrets(text: string): SecretFinding[] {
   if (!text || typeof text !== 'string') return [];
-  const findings: SecretFinding[] = [];
+  const findingsByLabel = new Map<string, SecretFinding>();
+  const variants = decodeVariants(text);
 
-  for (const { label, regex } of SECRET_PATTERNS) {
-    regex.lastIndex = 0;
-    const matches = text.match(regex);
-    if (matches && matches.length > 0) {
-      findings.push({
-        label,
-        count: matches.length,
-        sampleMasked: maskSample(matches[0])
-      });
+  for (const variant of variants) {
+    for (const { label, regex } of SECRET_PATTERNS) {
+      regex.lastIndex = 0;
+      const matches = variant.match(regex);
+      if (matches && matches.length > 0 && !findingsByLabel.has(label)) {
+        findingsByLabel.set(label, {
+          label,
+          count: matches.length,
+          sampleMasked: maskSample(matches[0])
+        });
+      }
+    }
+
+    const runtimeEnvSecrets: Array<[string, string | undefined]> = [
+      ['env_gemini_api_key', process.env.GEMINI_API_KEY],
+      ['env_openai_api_key', process.env.OPENAI_API_KEY],
+      ['env_larua_bridge_key', process.env.LARUA_BRIDGE_API_KEY],
+      ['env_local_llm_key', process.env.LOCAL_LLM_API_KEY],
+      ['env_owner_passcode', process.env.LARUA_OWNER_PASSCODE],
+      ['env_heartbeat_secret', process.env.LARUA_HEARTBEAT_SECRET],
+      ['env_telegram_bot_token', process.env.TELEGRAM_BOT_TOKEN],
+      ['env_vapid_private_key', process.env.VAPID_PRIVATE_KEY]
+    ];
+
+    for (const [label, val] of runtimeEnvSecrets) {
+      const trimmed = typeof val === 'string' ? val.trim() : '';
+      if (trimmed.length >= 8 && !findingsByLabel.has(label)) {
+        const encoded = encodeURIComponent(trimmed);
+        const rawHit = variant.includes(trimmed);
+        const encHit = encoded !== trimmed && variant.includes(encoded);
+        if (rawHit || encHit) {
+          const needle = rawHit ? trimmed : encoded;
+          findingsByLabel.set(label, {
+            label,
+            count: variant.split(needle).length - 1,
+            sampleMasked: maskSample(trimmed)
+          });
+        }
+      }
     }
   }
 
-  const runtimeEnvSecrets: Array<[string, string | undefined]> = [
-    ['env_gemini_api_key', process.env.GEMINI_API_KEY],
-    ['env_openai_api_key', process.env.OPENAI_API_KEY],
-    ['env_larua_bridge_key', process.env.LARUA_BRIDGE_API_KEY],
-    ['env_local_llm_key', process.env.LOCAL_LLM_API_KEY],
-    ['env_owner_passcode', process.env.LARUA_OWNER_PASSCODE],
-    ['env_heartbeat_secret', process.env.LARUA_HEARTBEAT_SECRET]
-  ];
-
-  for (const [label, val] of runtimeEnvSecrets) {
-    const trimmed = typeof val === 'string' ? val.trim() : '';
-    if (trimmed.length >= 8 && text.includes(trimmed)) {
-      const count = text.split(trimmed).length - 1;
-      findings.push({
-        label,
-        count,
-        sampleMasked: maskSample(trimmed)
-      });
-    }
-  }
-
-  return findings;
+  return Array.from(findingsByLabel.values());
 }
 
 export function redactSecrets(text: string): { redactedText: string; redactionCount: number; findings: SecretFinding[] } {
@@ -401,14 +437,20 @@ export function freezeCapability(
   frozenBy = 'nightwatch',
   customBaseDir?: string
 ): HardeningState {
-  const state = loadHardeningState(customBaseDir);
-  state.frozenCapabilities[capability] = {
-    capability,
-    reason,
-    frozenAt: new Date().toISOString(),
-    frozenBy
-  };
-  const saved = saveHardeningState(state, customBaseDir);
+  const saved = withNightwatchFileLock(
+    'hardening_state',
+    () => {
+      const state = loadHardeningState(customBaseDir);
+      state.frozenCapabilities[capability] = {
+        capability,
+        reason,
+        frozenAt: new Date().toISOString(),
+        frozenBy
+      };
+      return saveHardeningState(state, customBaseDir);
+    },
+    { customBaseDir }
+  );
   appendLedgerEvent(
     {
       eventType: 'CAPABILITY_FROZEN',
@@ -427,9 +469,15 @@ export function unfreezeCapability(
   actor = 'owner',
   customBaseDir?: string
 ): HardeningState {
-  const state = loadHardeningState(customBaseDir);
-  delete state.frozenCapabilities[capability];
-  const saved = saveHardeningState(state, customBaseDir);
+  const saved = withNightwatchFileLock(
+    'hardening_state',
+    () => {
+      const state = loadHardeningState(customBaseDir);
+      delete state.frozenCapabilities[capability];
+      return saveHardeningState(state, customBaseDir);
+    },
+    { customBaseDir }
+  );
   appendLedgerEvent(
     {
       eventType: 'CAPABILITY_UNFROZEN',
@@ -529,24 +577,38 @@ export function initializeIntegrityBaselines(
     actor?: string;
   } = {}
 ): { baselineCount: number; state: HardeningState } {
-  const state = loadHardeningState(options.customBaseDir);
-  const captured = captureWorkspaceBaselines({
-    workspaceRoot: options.workspaceRoot,
-    relativeFiles: options.relativeFiles
-  });
-  state.baselines = captured;
-  const saved = saveHardeningState(state, options.customBaseDir);
-  const baselineCount = Object.keys(captured).length;
+  const actor = String(options.actor || 'nightwatch').trim();
+  const actorLower = actor.toLowerCase();
+  const result = withNightwatchFileLock(
+    'hardening_state',
+    () => {
+      const state = loadHardeningState(options.customBaseDir);
+      const hasExisting = Object.keys(state.baselines).length > 0;
+      if (hasExisting && (actorLower === 'nightwatch' || actorLower.startsWith('nightwatch.'))) {
+        throw new Error(
+          'Nightwatch cannot silently approve a refresh of existing integrity baselines; explicit owner approval is required.'
+        );
+      }
+      const captured = captureWorkspaceBaselines({
+        workspaceRoot: options.workspaceRoot,
+        relativeFiles: options.relativeFiles
+      });
+      state.baselines = captured;
+      const saved = saveHardeningState(state, options.customBaseDir);
+      return { baselineCount: Object.keys(captured).length, files: Object.keys(captured), state: saved };
+    },
+    { customBaseDir: options.customBaseDir }
+  );
   appendLedgerEvent(
     {
       eventType: 'BASELINES_INITIALIZED',
-      actor: options.actor || 'nightwatch',
-      summary: `Captured ${baselineCount} SHA-256 workspace integrity baselines.`,
-      details: { baselineCount, files: Object.keys(captured) }
+      actor,
+      summary: `Captured ${result.baselineCount} SHA-256 workspace integrity baselines.`,
+      details: { baselineCount: result.baselineCount, files: result.files }
     },
     options.customBaseDir
   );
-  return { baselineCount, state: saved };
+  return { baselineCount: result.baselineCount, state: result.state };
 }
 
 export function verifyIntegrityBaselines(

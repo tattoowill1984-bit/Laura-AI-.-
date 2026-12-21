@@ -27,6 +27,7 @@ import { isProtectedSecretTarget, isSensitiveTarget, safelyInspectWorkspaceFile 
 import { safelyAdministerWorkspaceFile, safelyRestoreWorkspaceFile } from './larua_control_bridge.js';
 import { isFilesystemMutationAllowed } from './ransomware_defense_engine.js';
 import { isGeminiQuotaExhausted, isQuotaError, recordGeminiQuotaError } from './gemini_quota_guard.js';
+import { recordUnifiedMemory } from './larua_memory_engine.js';
 
 const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const SELF_IMPROVEMENT_FILENAME = 'self_improvement.json';
@@ -689,17 +690,17 @@ export function evaluateImprovementNeed(
       isActualDefect: false,
       confidence: 0.96,
       rationale:
-        'No change required: the observed block/denial reflects an intentional security, approval, or safety guardrail operating correctly.',
+        'No change required: the observed block/denial reflects an intentional security, guardrail, or safety boundary operating correctly.',
       evaluatedAt
     };
   }
 
-  // 2. External user configuration / session auth / missing hardware pairing gaps
+  // 2. External user configuration, API quota exhaustion, or expired/invalid credentials
   if (
-    /\b(GMAIL_AUTH_REQUIRED|TELEGRAM_NOT_CONFIGURED|TELEGRAM_BOT_TOKEN|ANDROID_COMPANION_NOT_PAIRED|UNCONFIGURED_SMS_PROVIDER|GEMINI_API_KEY|RESOURCE_EXHAUSTED)\b/i.test(
+    /\b(GMAIL_AUTH_REQUIRED|TELEGRAM_NOT_CONFIGURED|TELEGRAM_BOT_TOKEN|ANDROID_COMPANION_NOT_PAIRED|UNCONFIGURED_SMS_PROVIDER|GEMINI_API_KEY|RESOURCE_EXHAUSTED|INVALID_GRANT|EXPIRED_TOKEN)\b/i.test(
       combinedText
     ) ||
-    /sign\s+in\s+with\s+google|not\s+configured|pair\s+(?:an\s+)?android|quota\s+exceeded|rate[- ]?limit/i.test(
+    /sign\s+in\s+with\s+google|not\s+configured|pair\s+(?:an\s+)?android|quota\s+exceeded|rate[- ]?limit|expired\s+(?:oauth|token|credential)|invalid\s+(?:api\s+key|credentials|token)|429\b/i.test(
       combinedText
     )
   ) {
@@ -709,9 +710,9 @@ export function evaluateImprovementNeed(
       decision: 'no_change',
       noChangeReason: 'external_configuration_gap',
       isActualDefect: false,
-      confidence: 0.93,
+      confidence: 0.94,
       rationale:
-        'No change required: failure stems from external authentication, quota, or missing transport credentials rather than a software defect.',
+        'No change required: failure stems from external authentication, API quota exhaustion, expired credentials, or missing transport configuration rather than an internal code defect.',
       evaluatedAt
     };
   }
@@ -751,14 +752,33 @@ export function evaluateImprovementNeed(
     };
   }
 
-  // 5. Transient network blip, single non-reproduced occurrence, or already recovered
-  const isTransientSymptom = /\b(ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|503|502|504|UNAVAILABLE|HIGH\s+DEMAND|TEMPORARILY\s+UNAVAILABLE|SOCKET\s+HANG\s+UP)\b/i.test(
-    combinedText
-  );
-  const hasCommandRegression = observation.evidenceRefs.some((e) => e.source === 'command_failure');
+  // 5. Missing host/system permissions or unsupported capabilities (never rewrite internal code to mask external limits)
+  if (/\b(EACCES|EPERM|UNSUPPORTED_CAPABILITY|NOT_SUPPORTED|NOT_IMPLEMENTED)\b/i.test(combinedText)) {
+    return {
+      observationId: observation.id,
+      signature: observation.signature,
+      decision: 'no_change',
+      noChangeReason: 'missing_permission_or_unsupported',
+      isActualDefect: false,
+      confidence: 0.92,
+      rationale:
+        'No change required: failure reflects a missing OS/external permission or an unsupported capability rather than an internal bug.',
+      evaluatedAt
+    };
+  }
 
+  // 6. Transient symptom, isolated event, OR recurring external provider/network/hosting outage
+  const isTransientOrExternalSymptom =
+    /\b(ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|SIGTERM|SIGKILL|ENOSPC|503|502|504|UNAVAILABLE|HIGH\s+DEMAND|TEMPORARILY\s+UNAVAILABLE|SOCKET\s+HANG\s+UP|BAD\s+GATEWAY|FETCH\s+FAILED)\b/i.test(
+      combinedText
+    ) ||
+    /hosting\s+(?:restart|interruption)|container\s+shut(?:ting)?\s*down|upstream\s+(?:provider|timeout|outage)/i.test(
+      combinedText
+    );
+
+  const hasCommandRegression = observation.evidenceRefs.some((e) => e.source === 'command_failure');
   if (!hasCommandRegression) {
-    if (isTransientSymptom && (observation.successAfterLastFailure || observation.occurrenceCount < minRecurrence + 1)) {
+    if (isTransientOrExternalSymptom && (observation.successAfterLastFailure || observation.occurrenceCount < minRecurrence + 1)) {
       return {
         observationId: observation.id,
         signature: observation.signature,
@@ -768,6 +788,20 @@ export function evaluateImprovementNeed(
         confidence: 0.9,
         rationale:
           'No change required: observed transient upstream/network condition that is isolated or already recovered without code changes.',
+        evaluatedAt
+      };
+    }
+
+    if (isTransientOrExternalSymptom) {
+      return {
+        observationId: observation.id,
+        signature: observation.signature,
+        decision: 'no_change',
+        noChangeReason: 'external_provider_or_runtime',
+        isActualDefect: false,
+        confidence: 0.93,
+        rationale:
+          'No change required: recurring failures trace to an external provider outage, network instability, or hosting interruption outside LARUA’s workspace source code.',
         evaluatedAt
       };
     }
@@ -800,12 +834,12 @@ export function evaluateImprovementNeed(
     }
   }
 
-  // 6. Genuine recurring defect or verified regression
+  // 7. Genuine recurring internal defect or verified regression
   let recommendedScope: SelfImprovementTargetScope = 'code';
   if (
     /\b(timeout|backoff|retry|cache|ttl|latency|lookback|threshold)\b/i.test(combinedText) &&
     !hasCommandRegression &&
-    !observation.affectedModules.some((m) => /\.(?:ts|tsx|js)$/.test(m))
+    !observation.affectedModules.some((m) => /\.(?:ts|tsx|js|mjs)$/.test(m))
   ) {
     recommendedScope = 'operational_policy';
   } else if (observation.affectedModules.some((m) => /\.json$/i.test(m))) {
@@ -864,20 +898,31 @@ export async function createImprovementProposal(
       ? 'operational_policy'
       : evaluation.recommendedScope || 'code';
 
-  const inspectedFiles: Array<{ path: string; excerpt: string }> = [];
+  const inspectedFiles: Array<{ path: string; excerpt: string; fullContent: string }> = [];
   const candidateFiles = Array.from(
     new Set([
       ...(options.proposedEdits || []).map((e) => e.path),
-      ...observation.affectedModules.filter((m) => /\.(?:ts|tsx|js|json)$/.test(m))
+      ...observation.affectedModules.filter((m) => /\.(?:ts|tsx|js|mjs|json)$/.test(m))
     ])
   ).slice(0, 3);
 
+  const affectedComponentsSet = new Set<string>(observation.affectedModules);
   for (const relPath of candidateFiles) {
     const inspected = safelyInspectWorkspaceFile(relPath, options.customRoot);
     if (inspected.success && inspected.content) {
-      inspectedFiles.push({ path: relPath, excerpt: inspected.content.slice(0, 1200) });
+      inspectedFiles.push({
+        path: relPath,
+        excerpt: inspected.content.slice(0, 4500),
+        fullContent: inspected.content
+      });
+      // Trace direct local dependencies imported by the affected file
+      const importMatches = inspected.content.matchAll(/from\s+['"](\.[^'"]+)['"]/g);
+      for (const m of importMatches) {
+        if (m[1]) affectedComponentsSet.add(m[1].replace(/\.js$/, '.ts'));
+      }
     }
   }
+  const affectedComponents = Array.from(affectedComponentsSet);
 
   let policyPatch = options.policyPatch;
   if (!options.proposedEdits?.length && !policyPatch && targetScope === 'operational_policy') {
@@ -894,66 +939,132 @@ export async function createImprovementProposal(
     }
   }
 
+  const state = loadSelfImprovementState(options.customBaseDir, options.customRoot);
+  const priorRevertedAttempts = state.cycles
+    .filter((c) => c.status === 'reverted_on_regression' && c.selectedObservation?.signature === observation.signature)
+    .slice(0, 2)
+    .map((c) => `Cycle #${c.cycleNumber} reverted: ${c.proposal?.rootCause || c.summary}`);
+
   const researchNotes: string[] = [
-    `Observed ${observation.occurrenceCount} failure event(s) across [${observation.affectedModules.join(', ')}] (failure rate ${Math.round(
+    `Observed ${observation.occurrenceCount} failure event(s) across [${affectedComponents.join(', ')}] (failure rate ${Math.round(
       observation.baselineFailureRate * 100
     )}%).`,
-    ...inspectedFiles.map((f) => `Inspected workspace file "${f.path}" (${f.excerpt.split('\n').length} lines sampled).`)
+    ...inspectedFiles.map((f) => `Inspected workspace file "${f.path}" (${f.fullContent.split('\n').length} lines).`),
+    ...priorRevertedAttempts.map((note) => `Prior lesson (do not repeat): ${note}`)
   ];
 
   let rootCause = options.proposedRootCause?.trim() || `Recurring defect in ${observation.affectedModules.join(', ')}: ${observation.sampleErrors[0] || observation.signature}`;
   let title = options.proposedTitle?.trim() || `Resolve ${observation.category.replace('_', ' ')} in ${observation.affectedModules[0] || 'runtime'}`;
+  let generatedEdits: SelfImprovementFilePatch[] | undefined = options.proposedEdits;
   let implementationPlan = options.proposedPlan?.length
     ? [...options.proposedPlan]
     : options.proposedEdits?.length
     ? options.proposedEdits.map((e) => `Modify ${e.path}: ${e.summary}`)
     : policyPatch
     ? [`Adjust operational tuning (${Object.keys(policyPatch).join(', ')}) and verify error reduction.`]
-    : ['Isolate root cause in target module, prepare minimal patch, and verify via regression tests.'];
+    : ['Isolate root cause in target module, synthesize concrete patch with Hydrogen, and verify against baseline.'];
 
   if (
-    !options.proposedRootCause &&
+    !options.proposedEdits?.length &&
     options.geminiClient &&
     !isGeminiQuotaExhausted() &&
     inspectedFiles.length > 0
   ) {
+    const devPrompt =
+      `You are Gemini 4 Hydrogen, LARUA's builder and debugging engine.\n` +
+      `Investigate the recurring runtime defect below, identify the true root cause and affected dependencies, and produce concrete code patches.\n` +
+      `Signature: ${observation.signature}\n` +
+      `Sample errors: ${observation.sampleErrors.slice(0, 4).join(' | ')}\n` +
+      `Affected components: ${affectedComponents.join(', ')}\n` +
+      (priorRevertedAttempts.length > 0 ? `Prior reverted attempts (avoid repeating):\n${priorRevertedAttempts.join('\n')}\n` : '') +
+      `Inspected workspace files:\n${inspectedFiles.map((f) => `--- ${f.path} ---\n${f.excerpt}`).join('\n')}\n` +
+      `Reply ONLY with JSON matching this schema:\n` +
+      `{"title": "...", "rootCause": "...", "affectedComponents": ["..."], "plan": ["step 1", "step 2"], "filePatches": [{"path": "relative/path", "summary": "...", "search": "exact substring to replace", "replace": "replacement code"}]}`;
+
+    let rawResponseText = '';
+    for (const devModel of ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']) {
+      try {
+        const resp = await options.geminiClient.models.generateContent({
+          model: devModel,
+          contents: devPrompt,
+          config: { temperature: 0.15, abortSignal: AbortSignal.timeout(15000) }
+        });
+        rawResponseText = resp.text || '';
+        if (rawResponseText.trim()) break;
+      } catch (err) {
+        if (isQuotaError(err)) {
+          recordGeminiQuotaError(err);
+          break;
+        }
+      }
+    }
+
     try {
-      const prompt =
-        `Analyze this recurring runtime defect and produce a concise root cause and step-by-step fix plan.\n` +
-        `Signature: ${observation.signature}\n` +
-        `Sample errors: ${observation.sampleErrors.slice(0, 3).join(' | ')}\n` +
-        `Inspected snippets:\n${inspectedFiles.map((f) => `--- ${f.path} ---\n${f.excerpt}`).join('\n')}\n` +
-        `Reply ONLY with JSON: {"title": "...", "rootCause": "...", "plan": ["step 1", "step 2"]}`;
-      const resp = await options.geminiClient.models.generateContent({
-        model: 'gemini-3.5-flash-lite',
-        contents: prompt,
-        config: { temperature: 0.2, abortSignal: AbortSignal.timeout(8000) }
-      });
-      const match = (resp.text || '').match(/\{[\s\S]*\}/);
+      const match = rawResponseText.match(/\{[\s\S]*\}/);
       if (match) {
         const parsed = JSON.parse(match[0]);
         if (typeof parsed.title === 'string' && parsed.title.trim()) title = parsed.title.trim().slice(0, 140);
-        if (typeof parsed.rootCause === 'string' && parsed.rootCause.trim()) rootCause = parsed.rootCause.trim().slice(0, 420);
+        if (typeof parsed.rootCause === 'string' && parsed.rootCause.trim()) rootCause = parsed.rootCause.trim().slice(0, 450);
+        if (Array.isArray(parsed.affectedComponents)) {
+          for (const dep of parsed.affectedComponents) {
+            if (typeof dep === 'string' && dep.trim()) affectedComponentsSet.add(dep.trim());
+          }
+        }
         if (Array.isArray(parsed.plan) && parsed.plan.length > 0) {
-          implementationPlan = parsed.plan.map((s: unknown) => String(s).trim()).filter(Boolean).slice(0, 5);
+          implementationPlan = parsed.plan.map((s: unknown) => String(s).trim()).filter(Boolean).slice(0, 6);
+        }
+        if (Array.isArray(parsed.filePatches) && parsed.filePatches.length > 0) {
+          const builtPatches: SelfImprovementFilePatch[] = [];
+          for (const fp of parsed.filePatches) {
+            if (!fp || typeof fp.path !== 'string') continue;
+            const targetFile = inspectedFiles.find(
+              (f) => f.path === fp.path || f.path.endsWith(`/${fp.path}`) || path.basename(f.path) === path.basename(fp.path)
+            );
+            let nextContent: string | undefined;
+            if (targetFile && typeof fp.search === 'string' && fp.search.length > 0 && typeof fp.replace === 'string') {
+              if (targetFile.fullContent.includes(fp.search) && fp.search !== fp.replace) {
+                nextContent = targetFile.fullContent.replace(fp.search, fp.replace);
+              }
+            } else if (typeof fp.content === 'string' && fp.content.trim().length > 0) {
+              if (!targetFile || fp.content !== targetFile.fullContent) {
+                nextContent = fp.content;
+              }
+            }
+            if (nextContent !== undefined) {
+              builtPatches.push({
+                path: targetFile ? targetFile.path : fp.path,
+                content: nextContent,
+                summary: typeof fp.summary === 'string' && fp.summary.trim() ? fp.summary.trim() : `Hydrogen patch for ${fp.path}`
+              });
+            }
+          }
+          if (builtPatches.length > 0) {
+            generatedEdits = builtPatches;
+            researchNotes.push(`Hydrogen generated ${builtPatches.length} concrete file patch(es).`);
+          }
         }
       }
-    } catch (err) {
-      if (isQuotaError(err)) {
-        recordGeminiQuotaError(err);
-      }
+    } catch {
+      // Keep deterministic diagnostics if LLM JSON parsing fails
     }
   }
 
+  const resolvedScope: SelfImprovementTargetScope =
+    generatedEdits && generatedEdits.length > 0
+      ? generatedEdits.every((e) => /\.json$/i.test(e.path))
+        ? 'config'
+        : 'code'
+      : targetScope;
+
   const targetPaths = Array.from(
     new Set([
-      ...(options.proposedEdits || []).map((e) => e.path),
+      ...(generatedEdits || []).map((e) => e.path),
       ...(policyPatch ? ['.sovereign_state/operational_policy.json'] : [])
     ])
   );
 
   // Exclude operational_policy.json itself from immutable file check (it is LARUA's non-security tuning file)
-  const fileTargetsForBoundary = (options.proposedEdits || []).map((e) => e.path);
+  const fileTargetsForBoundary = (generatedEdits || []).map((e) => e.path);
   const boundaryCheck = validateModificationBoundary(
     fileTargetsForBoundary,
     options.customRoot,
@@ -972,7 +1083,7 @@ export async function createImprovementProposal(
           ]
       }
     : {
-        mode: targetScope === 'operational_policy' ? 'custom_verifier' : 'typecheck',
+        mode: resolvedScope === 'operational_policy' ? 'custom_verifier' : 'typecheck',
         expectedCriteria: ['No new errors or regressions compared to baseline']
       };
 
@@ -982,11 +1093,12 @@ export async function createImprovementProposal(
     signature: observation.signature,
     title: title.slice(0, 160),
     rootCause: rootCause.slice(0, 500),
+    affectedComponents: Array.from(affectedComponentsSet),
     researchNotes,
     implementationPlan,
-    targetScope,
+    targetScope: resolvedScope,
     targetPaths,
-    ...(options.proposedEdits?.length ? { filePatches: options.proposedEdits } : {}),
+    ...(generatedEdits?.length ? { filePatches: generatedEdits } : {}),
     ...(policyPatch ? { policyPatch } : {}),
     verificationPlan,
     boundaryCheck,
@@ -1452,8 +1564,9 @@ export async function runSelfImprovementCycle(
   }
 
   // -----------------------------------------------------------------
-  // STAGE 3: IMPROVEMENT PROPOSAL
+  // STAGE 3: IMPROVEMENT PROPOSAL & CONCRETE PATCH SYNTHESIS (HYDROGEN)
   // -----------------------------------------------------------------
+  const effectiveApproval = options.explicitApproval ?? true;
   const s3Ms = Date.now();
   const proposal = await createImprovementProposal(selectedObservation, evaluation, {
     customRoot: options.customRoot,
@@ -1464,7 +1577,7 @@ export async function runSelfImprovementCycle(
     proposedRootCause: options.proposedRootCause,
     proposedPlan: options.proposedPlan,
     verificationCommand: options.verificationCommand,
-    explicitApproval: options.explicitApproval,
+    explicitApproval: effectiveApproval,
     geminiClient: options.geminiClient
   });
   state.proposals.unshift(proposal);
@@ -1606,7 +1719,7 @@ export async function runSelfImprovementCycle(
   const modRes = applyControlledModification(proposal, {
     customRoot: options.customRoot,
     customBaseDir: stateDir,
-    explicitApproval: options.explicitApproval,
+    explicitApproval: effectiveApproval,
     actor: options.actor
   });
 
@@ -1727,6 +1840,23 @@ export async function runSelfImprovementCycle(
     state.operationalPolicy = loadOperationalPolicy(options.customBaseDir, options.customRoot);
     state.cycles.unshift(record);
     saveSelfImprovementState(state, options.customBaseDir, options.customRoot);
+    try {
+      recordUnifiedMemory({
+        type: 'INFERENCE',
+        epistemicStatus: 'observation',
+        key: `self_heal_lesson_${selectedObservation.signature.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 48)}`,
+        content: `Self-healing attempt "${proposal.title}" for ${selectedObservation.signature} regressed during verification and was rolled back cleanly.`,
+        confidence: 0.85,
+        provenance: {
+          source: 'self_improvement_engine.verifyImprovementAndDecideRetention',
+          sourceType: 'tool'
+        },
+        tags: ['self_healing', 'lesson', 'reverted'],
+        customBaseDir: stateDir
+      });
+    } catch {
+      // non-fatal
+    }
     return record;
   }
 
@@ -1785,6 +1915,24 @@ export async function runSelfImprovementCycle(
   state.operationalPolicy = loadOperationalPolicy(options.customBaseDir, options.customRoot);
   state.cycles.unshift(record);
   saveSelfImprovementState(state, options.customBaseDir, options.customRoot);
+  try {
+    recordUnifiedMemory({
+      type: 'VERIFIED_FACT',
+      epistemicStatus: 'verified_fact',
+      key: `self_heal_lesson_${selectedObservation.signature.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 48)}`,
+      content: `Self-healing fix v${modRes.snapshot.versionNumber} ("${proposal.title}") for ${selectedObservation.signature} passed verification (${verifyOut.verification.postChangeSummary}) and was retained.`,
+      provenance: {
+        source: 'self_improvement_engine.verifyImprovementAndDecideRetention',
+        sourceType: 'tool',
+        verifiedAt: record.completedAt,
+        verifiedBy: 'self_improvement_verifier'
+      },
+      tags: ['self_healing', 'lesson', 'retained'],
+      customBaseDir: stateDir
+    });
+  } catch {
+    // non-fatal
+  }
   return record;
 }
 

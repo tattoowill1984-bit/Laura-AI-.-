@@ -466,7 +466,7 @@ export function extractAndLearnFromInteraction(
           origin: `interaction_learning:${ruleItem.source}`,
           topic: `rule_${ruleItem.slug.slice(0, 40)}`,
           confidence: ruleItem.confidence,
-          trustState: 'verified'
+          trustState: 'provisional'
         });
       } catch {
         // non-fatal

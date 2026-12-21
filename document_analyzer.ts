@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { isolateUntrusted } from './nightwatch/isolation.js';
+import { screenUntrustedDataQuietly } from './nightwatch/self_protect.js';
 
 export type AnalyzedDocumentKind =
   | 'pdf'
@@ -58,6 +59,13 @@ const SAFE_RASTER_IMAGE_MIMES = new Set([
 
 export function isSafeRasterImageMime(mimeType: string): boolean {
   return SAFE_RASTER_IMAGE_MIMES.has(String(mimeType || '').split(';')[0].trim().toLowerCase());
+}
+
+export function isValidPdfBuffer(buf: Buffer): boolean {
+  if (!buf || buf.length < 5) return false;
+  // Allow optional leading whitespace / BOM before %PDF- (some generators prepend bytes within first 1024 bytes per PDF spec)
+  const head = buf.subarray(0, Math.min(buf.length, 1024)).toString('latin1');
+  return head.includes('%PDF-');
 }
 
 function decodeXmlEntities(text: string): string {
@@ -304,7 +312,7 @@ export function extractPdfText(buf: Buffer): {
     if (latin[dataEnd - 1] === '\n') dataEnd--;
     if (latin[dataEnd - 1] === '\r') dataEnd--;
 
-    if (dataEnd > dataStart) {
+    if (dataEnd > dataStart && dataEnd <= buf.length) {
       const rawStream = buf.subarray(dataStart, dataEnd);
       const isFlate = /\/FlateDecode\b|\/Fl\b/.test(dictSlice);
       const isImage = /\/Subtype\s*\/Image\b/.test(dictSlice);
@@ -371,6 +379,7 @@ export function extractDocxText(buf: Buffer): {
       break;
     }
     entryCount++;
+    const gpFlags = buf.readUInt16LE(offset + 6);
     const compressionMethod = buf.readUInt16LE(offset + 8);
     const compressedSize = buf.readUInt32LE(offset + 18);
     const uncompressedSize = buf.readUInt32LE(offset + 22);
@@ -386,7 +395,7 @@ export function extractDocxText(buf: Buffer): {
 
     // Guard against data descriptor (bit 3) when compressedSize === 0: fallback scan for next PK signature
     let actualCompressedSize = compressedSize;
-    if (actualCompressedSize === 0 && (buf.readUInt16LE(offset + 6) & 0x08) !== 0) {
+    if (actualCompressedSize === 0 && (gpFlags & 0x08) !== 0) {
       const nextSig = buf.indexOf(Buffer.from([0x50, 0x4b]), dataStart);
       if (nextSig !== -1) {
         actualCompressedSize = Math.max(0, nextSig - dataStart);
@@ -422,7 +431,7 @@ export function extractDocxText(buf: Buffer): {
 
     offset = dataEnd;
     // Skip optional 12 or 16 byte data descriptor if bit 3 set
-    if ((buf.readUInt16LE(offset - actualCompressedSize - extraLen - fileNameLen - 24) & 0x08) !== 0) {
+    if ((gpFlags & 0x08) !== 0) {
       if (offset + 4 <= buf.length && buf.readUInt32LE(offset) === 0x08074b50) {
         offset += 16;
       } else if (offset + 12 <= buf.length) {
@@ -666,10 +675,10 @@ export function extractDocumentAttachment(
     truncated,
     originalCharCount,
     metadata,
-    isolationBlock: isolateUntrusted(isolationBody, {
+    isolationBlock: screenUntrustedDataQuietly(isolationBody, {
       source: name,
       channel: 'upload',
       referenceId: sha256.slice(0, 12)
-    }).wrappedText
+    }).isolatedText
   };
 }

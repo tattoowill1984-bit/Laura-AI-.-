@@ -3,6 +3,7 @@ export interface MessageAttachment {
   data: string;
   name?: string;
   size?: number;
+  stagedId?: string;
 }
 
 export type {
@@ -575,9 +576,18 @@ export interface MemoryRevision {
   author?: string;
 }
 
+export type EpistemicCategory =
+  | 'information'
+  | 'observation'
+  | 'inference'
+  | 'belief'
+  | 'user_statement'
+  | 'verified_fact';
+
 export interface UnifiedMemoryItem {
   id: string;
   type: MemoryType;
+  epistemicStatus?: EpistemicCategory;
   key: string;
   content: string;
   confidence: number; // 0.0 - 1.0
@@ -585,6 +595,9 @@ export interface UnifiedMemoryItem {
   tags: string[];
   version: number;
   supersededBy?: string;
+  supersedes?: string[];
+  contradictsIds?: string[];
+  outdated?: boolean;
   history?: MemoryRevision[];
   status: 'active' | 'archived' | 'superseded';
   pinned?: boolean;
@@ -2318,6 +2331,8 @@ export type SelfImprovementNoChangeReason =
   | 'transient_or_below_threshold'
   | 'intentional_guardrail'
   | 'external_configuration_gap'
+  | 'external_provider_or_runtime'
+  | 'missing_permission_or_unsupported'
   | 'already_mitigated'
   | 'insufficient_evidence';
 
@@ -2379,6 +2394,7 @@ export interface SelfImprovementProposal {
   signature: string;
   title: string;
   rootCause: string;
+  affectedComponents?: string[];
   researchNotes: string[];
   implementationPlan: string[];
   targetScope: SelfImprovementTargetScope;

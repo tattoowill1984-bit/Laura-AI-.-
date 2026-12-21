@@ -323,11 +323,11 @@ describe('Larua AI — Autonomous Agent Expansion & Standing Authority Suite', (
     const runId = Date.now() + '_' + Math.random().toString(36).slice(2, 6);
     const testFactKey = 'autonomous_fact_' + runId;
 
-    it('deliberately records a VERIFIED_FACT with epistemic authority into unified vault', async () => {
+    it('calibrates unverified memory writes below certainty while deliberately recording into unified vault', async () => {
       const recordRes = await dispatchChatAutonomyTool('larua_record_memory', {
         type: 'VERIFIED_FACT',
         key: testFactKey,
-        content: `Autonomous engine confirmed standing OPERATE authority for session ${runId}.`,
+        content: `Autonomous engine recorded standing OPERATE observation for session ${runId}.`,
         confidence: 1.0,
         tags: ['autonomy', 'verification'],
         pinned: true
@@ -337,7 +337,7 @@ describe('Larua AI — Autonomous Agent Expansion & Standing Authority Suite', (
       assert.ok(recordRes.data.item);
       assert.equal(recordRes.data.item.key, testFactKey);
       assert.equal(recordRes.data.item.type, 'VERIFIED_FACT');
-      assert.equal(recordRes.data.item.confidence, 1.0);
+      assert.ok(recordRes.data.item.confidence <= 0.78, 'Unverified write must not auto-assign certainty 1.0');
     });
 
     it('deliberately queries and retrieves recorded memory via larua_search_memory', async () => {

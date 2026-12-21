@@ -53,11 +53,13 @@ import {
   VolumeX,
   Sliders,
   BookOpen,
-  Zap
+  Zap,
+  Shield
 } from 'lucide-react';
 import { UnifiedMemoryVaultView } from './components/UnifiedMemoryVaultView';
 import { PortableContinuityView } from './components/PortableContinuityView';
 import { BoundedOperationsView } from './components/BoundedOperationsView';
+import { NightwatchView } from './components/NightwatchView';
 
 const STORAGE_KEY_CHAT = 'larua_chat_history';
 const STORAGE_KEY_SESSIONS = 'larua_chat_sessions_v1';
@@ -216,7 +218,7 @@ export default function App() {
 
   const [showMenu, setShowMenu] = useState(false);
   const [showMemoryVault, setShowMemoryVault] = useState(false);
-  const [drawerPanel, setDrawerPanel] = useState<'continuity' | 'operations' | null>(null);
+  const [drawerPanel, setDrawerPanel] = useState<'continuity' | 'operations' | 'nightwatch' | null>(null);
   const [hasOpenedOperations, setHasOpenedOperations] = useState(false);
   const [operationsInitialTab, setOperationsInitialTab] = useState<'tasks' | 'logistics' | 'reminders' | 'comms' | 'receipts' | 'review' | 'runtime' | 'learning'>('comms');
   const [operationsOpenNonce, setOperationsOpenNonce] = useState(0);
@@ -258,6 +260,21 @@ export default function App() {
 
   const [handsOffMode, setHandsOffMode] = useState<boolean>(true);
   const [isUpdatingHandsOff, setIsUpdatingHandsOff] = useState<boolean>(false);
+  const [pwaInstallPrompt, setPwaInstallPrompt] = useState<{
+    prompt: () => Promise<void>;
+    userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+  } | null>(null);
+  const [isStandalonePwa, setIsStandalonePwa] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return (
+        window.matchMedia('(display-mode: standalone)').matches ||
+        (window.navigator as unknown as { standalone?: boolean }).standalone === true
+      );
+    } catch {
+      return false;
+    }
+  });
 
   const [autoSpeakReplies, setAutoSpeakReplies] = useState<boolean>(() => {
     try {
@@ -562,6 +579,43 @@ export default function App() {
     window.addEventListener('larua-policy-updated', onPolicyUpdated);
     return () => window.removeEventListener('larua-policy-updated', onPolicyUpdated);
   }, []);
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setPwaInstallPrompt(
+        e as unknown as {
+          prompt: () => Promise<void>;
+          userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+        }
+      );
+    };
+    const onAppInstalled = () => {
+      setIsStandalonePwa(true);
+      setPwaInstallPrompt(null);
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, []);
+
+  const handleInstallPwa = async () => {
+    if (!pwaInstallPrompt) return;
+    setShowMenu(false);
+    try {
+      await pwaInstallPrompt.prompt();
+      const { outcome } = await pwaInstallPrompt.userChoice;
+      if (outcome === 'accepted') {
+        setIsStandalonePwa(true);
+      }
+      setPwaInstallPrompt(null);
+    } catch {
+      setPwaInstallPrompt(null);
+    }
+  };
 
   const handleToggleHandsOffMode = async () => {
     if (isUpdatingHandsOff) return;
@@ -1569,13 +1623,39 @@ export default function App() {
 
   const handleSendMessage = async (
     content: string,
-    attachments?: { mimeType: string; data: string; name?: string }[]
+    attachments?: { mimeType: string; data: string; name?: string; size?: number; stagedId?: string }[]
   ) => {
+    const requestAttachments =
+      attachments && attachments.length > 0
+        ? attachments.map((att) =>
+            att.stagedId
+              ? { mimeType: att.mimeType, name: att.name, size: att.size, stagedId: att.stagedId, data: '' }
+              : { mimeType: att.mimeType, name: att.name, size: att.size, data: att.data }
+          )
+        : undefined;
+
+    // Never pin multi-MB PDF/document base64 strings inside React sessions state once dispatched.
+    const uiAttachments =
+      attachments && attachments.length > 0
+        ? attachments.map((att) => {
+            const isSmallInlineImage =
+              /^image\/(?:png|jpeg|jpg|webp|gif|bmp)$/i.test((att.mimeType || '').split(';')[0].trim()) &&
+              att.data &&
+              att.data.length <= 256 * 1024;
+            return {
+              mimeType: att.mimeType,
+              name: att.name,
+              size: att.size,
+              data: isSmallInlineImage ? att.data : ''
+            };
+          })
+        : undefined;
+
     const userMessage: Message = {
       id: crypto.randomUUID(),
       role: 'user',
       content,
-      attachments
+      attachments: uiAttachments
     };
 
     const targetSessionId = activeSession?.id || activeSessionId;
@@ -1611,25 +1691,27 @@ export default function App() {
     ]);
 
     try {
+      const chatPayloadBody = JSON.stringify({
+        prompt: content,
+        history: sanitizeMessagesForStorage(messages)
+          .slice(-16)
+          .map((m) => ({
+            role: m.role,
+            content: (m.content || '').slice(0, 4000)
+          })),
+        attachments: requestAttachments,
+        specialistId: 'auto',
+        useSearchGrounding: 'auto',
+        includeMemoryContext: true,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+        utcOffsetMinutes: new Date().getTimezoneOffset()
+      });
+
       let response = await fetchWithRetry('/api/chat', {
         method: 'POST',
         credentials: 'include',
         headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
-        body: JSON.stringify({
-          prompt: content,
-          history: sanitizeMessagesForStorage(messages)
-            .slice(-16)
-            .map((m) => ({
-              role: m.role,
-              content: (m.content || '').slice(0, 4000)
-            })),
-          attachments,
-          specialistId: 'auto',
-          useSearchGrounding: 'auto',
-          includeMemoryContext: true,
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-          utcOffsetMinutes: new Date().getTimezoneOffset()
-        })
+        body: chatPayloadBody
       }, { maxRetries: 0 });
 
       if ((response.status === 401 || response.status === 403) && (await tryAutoReconnectSession())) {
@@ -1637,21 +1719,7 @@ export default function App() {
           method: 'POST',
           credentials: 'include',
           headers: getLaruaAuthHeaders(getGoogleAuthHeaders({ 'Content-Type': 'application/json' })),
-          body: JSON.stringify({
-            prompt: content,
-            history: sanitizeMessagesForStorage(messages)
-              .slice(-16)
-              .map((m) => ({
-                role: m.role,
-                content: (m.content || '').slice(0, 4000)
-              })),
-            attachments,
-            specialistId: 'auto',
-            useSearchGrounding: 'auto',
-            includeMemoryContext: true,
-            timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-            utcOffsetMinutes: new Date().getTimezoneOffset()
-          })
+          body: chatPayloadBody
         }, { maxRetries: 0 });
       }
 
@@ -1979,6 +2047,17 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setShowMenu(false);
+                    setDrawerPanel('nightwatch');
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-slate-200 hover:bg-white/8 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Shield className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>Nightwatch Security</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMenu(false);
                     setOperationsInitialTab('learning');
                     setOperationsOpenNonce((n) => n + 1);
                     setHasOpenedOperations(true);
@@ -2016,6 +2095,16 @@ export default function App() {
                     {handsOffMode ? 'ON' : 'OFF'}
                   </span>
                 </button>
+                {!isStandalonePwa && pwaInstallPrompt && (
+                  <button
+                    type="button"
+                    onClick={() => void handleInstallPwa()}
+                    className="w-full px-3.5 py-2.5 text-left text-indigo-200 hover:bg-indigo-500/15 flex items-center gap-2.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>Install App (Enable Android Share)</span>
+                  </button>
+                )}
                 <div className="my-1 border-t border-white/8" />
                 {authStatus.authenticated ? (
                   <button
@@ -2329,59 +2418,6 @@ export default function App() {
                       </div>
                     )}
 
-                    {(briefingSnapshot?.pendingProposals || []).slice(0, 2).map((prop) => {
-                      const recipient = prop.exactParams.resolvedRecipient || prop.exactParams.to;
-                      const isBusy = resolvingProposalId === prop.id;
-                      return (
-                        <div
-                          key={prop.id}
-                          className="rounded-lg bg-black/30 border border-indigo-400/25 px-3 py-2.5 text-xs space-y-2"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <p className="text-slate-100 font-medium truncate">
-                                Ready {prop.channel === 'email' ? 'Email' : 'SMS'} → {recipient}
-                              </p>
-                              {prop.reasonSummary && (
-                                <p className="text-[11px] text-indigo-300/90 truncate">{prop.reasonSummary}</p>
-                              )}
-                            </div>
-                          </div>
-                          <p className="text-[11px] text-slate-300 line-clamp-2 whitespace-pre-wrap">
-                            {prop.exactParams.body}
-                          </p>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleResolveStagedProposal(prop.id, 'approve_send')}
-                              className="px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-100 text-[11px] font-medium cursor-pointer disabled:opacity-50"
-                            >
-                              {isBusy ? 'Sending...' : 'Approve & Send'}
-                            </button>
-                            {prop.channel === 'email' && (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleResolveStagedProposal(prop.id, 'save_draft')}
-                                className="px-2 py-1 rounded bg-white/8 hover:bg-white/15 text-slate-200 text-[11px] cursor-pointer disabled:opacity-50"
-                              >
-                                Save Draft
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleResolveStagedProposal(prop.id, 'dismiss')}
-                              className="px-2 py-1 rounded text-slate-400 hover:text-slate-200 text-[11px] cursor-pointer disabled:opacity-50"
-                            >
-                              Dismiss
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-
                     {openCommitments.slice(0, 2).map((c) => (
                       <div
                         key={c.id}
@@ -2525,6 +2561,17 @@ export default function App() {
                 >
                   Reminders &amp; Activity
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setDrawerPanel('nightwatch')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap ${
+                    drawerPanel === 'nightwatch'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-white/5 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Nightwatch Security
+                </button>
               </div>
               <button
                 type="button"
@@ -2538,6 +2585,7 @@ export default function App() {
 
             <div className="overflow-y-auto flex-1 pr-1">
               {drawerPanel === 'continuity' && <PortableContinuityView />}
+              {drawerPanel === 'nightwatch' && <NightwatchView />}
               {(drawerPanel === 'operations' || hasOpenedOperations) && (
                 <div className={drawerPanel === 'operations' ? 'block' : 'hidden'}>
                   <BoundedOperationsView

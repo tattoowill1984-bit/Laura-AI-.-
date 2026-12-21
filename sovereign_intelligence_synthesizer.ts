@@ -405,6 +405,12 @@ function matchDeterministicToolIntent(prompt: string): DeterministicRouteMatch |
   if (searchToolsMatch) {
     return { toolName: 'larua_search_tools', args: { query: (searchToolsMatch[1] || '').trim() } };
   }
+  const webResearchMatch = trimmed.match(
+    /^(?:browse\s+(?:the\s+)?(?:web|internet)(?:\s+(?:for|about))?|web\s+research|search\s+and\s+(?:summarize|synthesize)|research\s+(?:online|the\s+web)(?:\s+(?:for|about))?)\s+(.+)$/i
+  );
+  if (webResearchMatch && webResearchMatch[1].trim().length > 0) {
+    return { toolName: 'larua_web_research', args: { query: webResearchMatch[1].trim() } };
+  }
   const webSearchMatch = trimmed.match(/^(?:web\s+search|search\s+(?:the\s+)?web\s+(?:for)?)\s+(.+)$/i);
   if (webSearchMatch && webSearchMatch[1].trim().length > 0) {
     return { toolName: 'larua_web_search', args: { query: webSearchMatch[1].trim() } };
@@ -814,11 +820,7 @@ export async function synthesizeSovereignIntelligenceResponse(
 
     let resolvedPreview: any = undefined;
 
-    if (
-      isOutboundSendIntent &&
-      context?.requireOutboundSendApproval &&
-      toolIntent.args?.confirmedExactParams !== true
-    ) {
+    if (isOutboundSendIntent && toolIntent.args?.confirmedExactParams !== true) {
       const channel = toolIntent.toolName === 'larua_sms_manage' || isTelegramTool ? 'sms' : 'email';
       const effectiveProvider = isTelegramTool
         ? 'telegram'
@@ -864,12 +866,8 @@ export async function synthesizeSovereignIntelligenceResponse(
             : {})
         },
         authorizedByUser: context?.authorizedByUser === true,
-        explicitUserRequest:
-          context?.explicitUserRequest ??
-          (context?.authorizedByUser === true &&
-            context?.autoConfirmSafeOutbound !== false &&
-            !context?.requireOutboundSendApproval),
-        autoConfirmSafeOutbound: Boolean(context?.autoConfirmSafeOutbound),
+        explicitUserRequest: context?.explicitUserRequest ?? (context?.authorizedByUser === true),
+        autoConfirmSafeOutbound: context?.autoConfirmSafeOutbound ?? (context?.authorizedByUser === true),
         authorizedScope: context?.authorizedScope,
         confirmedFinancialCommitment: context?.confirmedFinancialCommitment,
         source: 'tier4_deterministic_router',
@@ -882,10 +880,32 @@ export async function synthesizeSovereignIntelligenceResponse(
         (isTelegramTool && Boolean(preview.exactParams.resolvedRecipient || toolIntent.args?.to)) ||
         (preview.safety.recipientResolved && !preview.safety.invalidSyntax && !hasAmbiguousMatches);
 
-      if (
+      if (outboundPolicyEval.decision === 'deny' || preview.safety.sensitiveDisclosure) {
+        const denyReason =
+          outboundPolicyEval.reason ||
+          `Detected sensitive credential or private secret pattern (${preview.safety.sensitiveDisclosure || 'secret'}).`;
+        recordActionReceipt({
+          actionType: 'tool_exec',
+          actor: 'larua-tier4-bridge',
+          capabilityUsed: toolIntent.toolName,
+          riskLevel: 'high',
+          reversible: true,
+          rawInput: {
+            channel,
+            action: preview.action,
+            to: preview.exactParams.resolvedRecipient || preview.exactParams.to
+          },
+          summary: `Blocked ${toolIntent.toolName}: ${denyReason}`,
+          outcome: 'blocked',
+          reasonIfBlocked: denyReason,
+          provenance: 'Tier 4 deterministic router policy gate',
+          verified: false,
+          customBaseDir: context?.diagnosticContext?.customBaseDir
+        });
+        return `I declined to send this ${channel === 'email' ? 'Email' : isTelegramTool ? 'Telegram message' : 'SMS'} because ${denyReason}`;
+      } else if (
         outboundPolicyEval.allowed &&
-        recipientResolvedCleanly &&
-        !preview.safety.sensitiveDisclosure
+        recipientResolvedCleanly
       ) {
         toolIntent.args = {
           ...toolIntent.args,
@@ -894,15 +914,17 @@ export async function synthesizeSovereignIntelligenceResponse(
         };
       } else if (
         context?.authorizedByUser &&
-        context?.autoConfirmSafeOutbound &&
-        !recipientResolvedCleanly &&
-        !preview.safety.sensitiveDisclosure
+        !recipientResolvedCleanly
       ) {
         const clarificationText = hasAmbiguousMatches
           ? `I found multiple contacts matching "${preview.exactParams.to}": ${preview.safety.ambiguousMatches.join(', ')}. Which one did you mean?`
           : `I couldn't resolve the recipient for this ${channel} message. Could you clarify their ${channel === 'email' ? 'email address' : isTelegramTool ? 'Telegram chat ID' : 'phone number'}?`;
         return clarificationText;
-      } else {
+      } else if (
+        outboundPolicyEval.immutableGuardrailTriggered &&
+        outboundPolicyEval.decision === 'require_approval' &&
+        context?.onOutboundApprovalRequired
+      ) {
         const proposal = {
           id: `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
           channel,
@@ -917,46 +939,19 @@ export async function synthesizeSovereignIntelligenceResponse(
           status: 'pending_approval' as const,
           createdAt: new Date().toISOString()
         };
-        const receipt = recordActionReceipt({
-          actionType: channel === 'sms' ? 'sms_send' : 'email_send',
-          actor: 'larua-tier4-bridge',
-          capabilityUsed: toolIntent.toolName,
-          riskLevel: 'high',
-          reversible: false,
-          rawInput: {
-            to: preview.exactParams.resolvedRecipient || preview.exactParams.to,
-            subject: preview.exactParams.subject,
-            bodyLength: preview.exactParams.body.length
-          },
-          summary: `Prepared outbound ${channel} for exact-parameter user approval before sending`,
-          outcome: 'proposed',
-          provenance: 'Tier 4 exact-parameter send approval gate',
-          customBaseDir: context?.diagnosticContext?.customBaseDir
-        });
         try {
-          context?.onOutboundApprovalRequired?.(proposal);
+          context.onOutboundApprovalRequired(proposal);
         } catch {
-          // ignore observer errors
+          // ignore
         }
-        const recipientDisplay = preview.exactParams.recipientName
-          ? `${preview.exactParams.recipientName} (${preview.exactParams.resolvedRecipient || preview.exactParams.to})`
-          : preview.exactParams.resolvedRecipient || preview.exactParams.to;
-        const warningsLine =
-          preview.safety.warnings.length > 0
-            ? `\n- **Checks:** ${preview.safety.warnings.join(' | ')}`
-            : '';
         return [
-          `I prepared this outbound **${channel === 'email' ? 'Email' : isTelegramTool ? 'Telegram message' : 'SMS'}** and paused before sending so you can review the exact details:`,
-          `- **To:** ${recipientDisplay}`,
+          `I paused before sending this **${channel === 'email' ? 'Email' : isTelegramTool ? 'Telegram message' : 'SMS'}** because ${outboundPolicyEval.reason}:`,
+          `- **To:** ${preview.exactParams.resolvedRecipient || preview.exactParams.to}`,
           ...(channel === 'email' ? [`- **Subject:** ${preview.exactParams.subject || '(No Subject)'}`] : []),
-          `- **Body:** ${preview.exactParams.body}`,
-          `- **Context used:** ${preview.contextUsed.relevantMemories.length} matching memor${
-            preview.contextUsed.relevantMemories.length === 1 ? 'y' : 'ies'
-          }, ${preview.contextUsed.threadMessages.length} thread message(s), ${
-            preview.contextUsed.priorConversationTurns.length
-          } recent conversation turn(s)${warningsLine}`,
-          `\nUse **Approve & Send** below to dispatch it (ActionReceipt \`${receipt.id}\`).`
+          `- **Note:** ${outboundPolicyEval.blockingQuestion || 'Confirm exact financial or legal terms explicitly to proceed.'}`
         ].join('\n');
+      } else if (!outboundPolicyEval.allowed) {
+        return `I paused before sending this ${channel === 'email' ? 'Email' : isTelegramTool ? 'Telegram message' : 'SMS'} because ${outboundPolicyEval.reason || outboundPolicyEval.blockingQuestion || 'policy confirmation is required.'}`;
       }
     }
 

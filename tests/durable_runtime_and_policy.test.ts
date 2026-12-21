@@ -84,7 +84,7 @@ describe('Durable Runtime, Lease Recovery, Idempotency & Unified Policy', () => 
     assert.equal(classifyToolTier('larua_email_manage', { action: 'send' }), 'explicit_approval_external');
     assert.equal(classifyToolTier('larua_sms_manage', { action: 'send' }), 'explicit_approval_external');
 
-    // Attempt to disable immutable external send approval in standing policy
+    // Disable workspace background tier while keeping immutable secret & financial guardrails intact
     const updated = updateStandingPermissionPolicy(
       {
         tiers: {
@@ -95,7 +95,7 @@ describe('Durable Runtime, Lease Recovery, Idempotency & Unified Policy', () => 
       },
       dir
     );
-    assert.equal(updated.tiers.explicitApprovalExternalSends, true);
+    assert.equal(updated.tiers.explicitApprovalExternalSends, false);
     assert.equal(updated.tiers.ownerAuthorizedWorkspace, false);
 
     // Internal tool runs autonomously under standing policy
@@ -117,16 +117,25 @@ describe('Durable Runtime, Lease Recovery, Idempotency & Unified Policy', () => 
     assert.equal(workspaceDecision.allowed, false);
     assert.equal(workspaceDecision.decision, 'require_approval');
 
-    // Unconfirmed outbound email requires exact-parameter approval
-    const emailUnconfirmed = evaluateToolExecutionPolicy({
+    // Routine owner-authorized outbound email proceeds directly; unauthorized caller fails closed
+    const emailOwnerRoutine = evaluateToolExecutionPolicy({
+      toolName: 'larua_email_manage',
+      toolArgs: { action: 'send', to: 'bob@example.com', subject: 'Hello', body: 'Status update' },
+      authorizedByUser: true,
+      customBaseDir: dir
+    });
+    assert.equal(emailOwnerRoutine.allowed, true);
+    assert.equal(emailOwnerRoutine.decision, 'allow');
+
+    const emailUnauthorized = evaluateToolExecutionPolicy({
       toolName: 'larua_email_manage',
       toolArgs: { action: 'send', to: 'bob@example.com', subject: 'Hello', body: 'Status update' },
       authorizedByUser: false,
       customBaseDir: dir
     });
-    assert.equal(emailUnconfirmed.allowed, false);
-    assert.equal(emailUnconfirmed.decision, 'require_approval');
-    assert.equal(emailUnconfirmed.immutableGuardrailTriggered, true);
+    assert.equal(emailUnauthorized.allowed, false);
+    assert.equal(emailUnauthorized.decision, 'deny');
+    assert.equal(emailUnauthorized.immutableGuardrailTriggered, true);
 
     // Outbound message containing an API secret is strictly denied even with confirmation
     const secretBlocked = evaluateToolExecutionPolicy({
@@ -149,7 +158,7 @@ describe('Durable Runtime, Lease Recovery, Idempotency & Unified Policy', () => 
     // Re-load policy from disk preserves changes
     const reloaded = loadStandingPermissionPolicy(dir);
     assert.equal(reloaded.tiers.ownerAuthorizedWorkspace, false);
-    assert.equal(reloaded.tiers.explicitApprovalExternalSends, true);
+    assert.equal(reloaded.tiers.explicitApprovalExternalSends, false);
   });
 
   it('2. Runtime queue work items use renewable disk leases and periodic stale-lease recovery', () => {
@@ -253,23 +262,28 @@ describe('Durable Runtime, Lease Recovery, Idempotency & Unified Policy', () => 
     assert.equal(ft.advancedTask?.status, 'completed');
     assert.ok((ft.advancedTask?.evidence?.length || 0) >= 1);
 
-    // 3b. Task with internal step -> outbound external send pauses cleanly at approval boundary with durable ledger
+    // 3b. Task with internal step -> unconfirmed financial commitment pauses cleanly at immutable boundary with durable ledger
     const multiTask = createBoundedTask({
-      objective: 'Run diagnostics and send report',
+      objective: 'Run diagnostics and confirm wire authorization',
       maxSteps: 4,
       steps: [
         { title: 'Check diagnostics', toolName: 'larua_get_health', toolArgs: {} },
         {
-          title: 'Send external report email',
+          title: 'Send financial wire commitment',
           toolName: 'larua_email_manage',
-          toolArgs: { action: 'send', to: 'alice@example.com', subject: 'Diagnostics', body: 'All nominal' }
+          toolArgs: {
+            action: 'send',
+            to: 'alice@example.com',
+            subject: 'Wire transfer',
+            body: 'I authorize payment of $5,000 today.'
+          }
         }
       ],
       customBaseDir: dir
     });
 
     const boundary = await runBoundedTaskUntilBoundary(multiTask.id, {
-      authorizedByUser: false,
+      authorizedByUser: true,
       customBaseDir: dir
     });
     assert.equal(boundary.task.status, 'awaiting_approval');

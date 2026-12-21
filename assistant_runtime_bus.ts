@@ -45,6 +45,13 @@ export type RuntimeWorkKind =
   | 'followup_check'
   | 'reminder_sync';
 
+export type WorkRecoveryStrategy =
+  | 'retry_transient'
+  | 'retry_later_quota'
+  | 'needs_credentials'
+  | 'needs_user_decision'
+  | 'resolved';
+
 export interface RuntimeWorkItem {
   id: string;
   kind: RuntimeWorkKind;
@@ -57,6 +64,7 @@ export interface RuntimeWorkItem {
   createdAt: string;
   updatedAt: string;
   lastError?: string;
+  recoveryStrategy?: WorkRecoveryStrategy;
   receiptId?: string;
   leaseOwner?: string;
   leaseToken?: string;
@@ -245,6 +253,34 @@ export function enqueueRuntimeWork(
   return { item, deduplicated: false };
 }
 
+const WORK_KIND_PRIORITY: Record<RuntimeWorkKind, number> = {
+  reminder_sync: 40,
+  task_resume: 30,
+  followup_check: 20,
+  conversation_review: 10
+};
+
+function resolveExplicitPriorityScore(item: RuntimeWorkItem): number {
+  const raw = item.payload?.priority;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'critical' || normalized === 'urgent') return 4;
+    if (normalized === 'high') return 3;
+    if (normalized === 'normal' || normalized === 'medium') return 2;
+    if (normalized === 'low') return 1;
+  }
+  return 2;
+}
+
+function parseTimestampOrZero(iso: string | undefined): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
 export function claimNextRuntimeWorkItem(
   nowMs = Date.now(),
   customBaseDir?: string,
@@ -252,14 +288,47 @@ export function claimNextRuntimeWorkItem(
 ): RuntimeWorkItem | null {
   const { queueFile } = resolvePaths(customBaseDir);
   const queue = readJsonArray<RuntimeWorkItem>(queueFile);
-  const idx = queue.findIndex((q) => {
-    if (q.status !== 'queued') return false;
+  const eligibleIndices: number[] = [];
+
+  for (let i = 0; i < queue.length; i++) {
+    const q = queue[i];
+    // Never auto-resume processing, completed, failed, or future-scheduled work.
+    if (q.status !== 'queued') continue;
     const nextMs = Date.parse(q.nextRunAt);
-    return Number.isNaN(nextMs) || nextMs <= nowMs;
+    if (!Number.isNaN(nextMs) && nextMs > nowMs) continue;
+    eligibleIndices.push(i);
+  }
+
+  if (eligibleIndices.length === 0) return null;
+
+  eligibleIndices.sort((idxA, idxB) => {
+    const a = queue[idxA];
+    const b = queue[idxB];
+
+    // 1. Explicit payload priority (urgent/high > normal > low)
+    const prioDiff = resolveExplicitPriorityScore(b) - resolveExplicitPriorityScore(a);
+    if (prioDiff !== 0) return prioDiff;
+
+    // 2. Deterministic work-kind tier (time-sensitive reminders & task resumes before background review)
+    const kindDiff = (WORK_KIND_PRIORITY[b.kind] ?? 0) - (WORK_KIND_PRIORITY[a.kind] ?? 0);
+    if (kindDiff !== 0) return kindDiff;
+
+    // 3. Fresh ready items ahead of already-retried items so failing retries don't starve healthy work
+    const retryDiff = (a.attempts > 0 ? 1 : 0) - (b.attempts > 0 ? 1 : 0);
+    if (retryDiff !== 0) return retryDiff;
+
+    // 4. Anti-starvation: earliest ready nextRunAt first
+    const nextRunDiff = parseTimestampOrZero(a.nextRunAt) - parseTimestampOrZero(b.nextRunAt);
+    if (nextRunDiff !== 0) return nextRunDiff;
+
+    // 5. Stable oldest-created tie-breaker, then lexical id
+    const createdDiff = parseTimestampOrZero(a.createdAt) - parseTimestampOrZero(b.createdAt);
+    if (createdDiff !== 0) return createdDiff;
+
+    return a.id.localeCompare(b.id);
   });
 
-  if (idx === -1) return null;
-
+  const idx = eligibleIndices[0];
   const leaseMs = Math.max(5_000, Math.min(options.leaseDurationMs ?? DEFAULT_WORK_LEASE_MS, 15 * 60_000));
   const nowIso = new Date(nowMs).toISOString();
   const claimed: RuntimeWorkItem = {
@@ -301,6 +370,32 @@ export function renewRuntimeWorkLease(
   return true;
 }
 
+export function classifyWorkFailureStrategy(errorText?: string): WorkRecoveryStrategy {
+  const err = String(errorText || '');
+  if (
+    /\b(401|403)\b|API_KEY_INVALID|UNAUTHENTICATED|PERMISSION_DENIED|GMAIL_AUTH_REQUIRED|GMAIL_AUTH_EXPIRED|TELEGRAM_NOT_CONFIGURED|UNCONFIGURED_SMS_PROVIDER|ANDROID_COMPANION_NOT_PAIRED|needs_credentials|missing.*key|invalid api key/i.test(
+      err
+    )
+  ) {
+    return 'needs_credentials';
+  }
+  if (
+    /\b429\b|RESOURCE_EXHAUSTED|daily_quota_locked|quota.*exhausted|rate[- ]?limit|retry_later_quota|quota cooldown/i.test(
+      err
+    )
+  ) {
+    return 'retry_later_quota';
+  }
+  if (
+    /APPROVAL_REQUIRED|POLICY_DENIED|needs_user_decision|JUDGMENT_|confirmedFinancialCommitment|INVALID_ARGUMENTS/i.test(
+      err
+    )
+  ) {
+    return 'needs_user_decision';
+  }
+  return 'retry_transient';
+}
+
 export function finishRuntimeWorkItem(
   workId: string,
   outcome: {
@@ -309,6 +404,7 @@ export function finishRuntimeWorkItem(
     retryable?: boolean;
     retryDelayMs?: number;
     receiptId?: string;
+    recoveryStrategy?: WorkRecoveryStrategy;
   },
   customBaseDir?: string
 ): RuntimeWorkItem | null {
@@ -319,11 +415,26 @@ export function finishRuntimeWorkItem(
 
   const current = queue[idx];
   const nowMs = Date.now();
-  const canRetry = !outcome.success && Boolean(outcome.retryable) && current.attempts < current.maxAttempts;
+  const strategy: WorkRecoveryStrategy = outcome.success
+    ? 'resolved'
+    : outcome.recoveryStrategy || classifyWorkFailureStrategy(outcome.error);
+  const strategyAllowsRetry =
+    strategy !== 'needs_credentials' && strategy !== 'needs_user_decision';
+  const canRetry =
+    !outcome.success &&
+    Boolean(outcome.retryable) &&
+    strategyAllowsRetry &&
+    current.attempts < current.maxAttempts;
+
+  const defaultDelayMs =
+    strategy === 'retry_later_quota'
+      ? Math.min(30 * 60_000, 5 * 60_000 * Math.pow(2, Math.max(0, current.attempts - 1)))
+      : 15_000 * Math.pow(2, Math.max(0, current.attempts - 1));
 
   const updated: RuntimeWorkItem = {
     ...current,
     status: outcome.success ? 'completed' : canRetry ? 'queued' : 'failed',
+    recoveryStrategy: strategy,
     updatedAt: new Date(nowMs).toISOString(),
     leaseOwner: undefined,
     leaseToken: undefined,
@@ -333,7 +444,7 @@ export function finishRuntimeWorkItem(
     ...(canRetry
       ? {
           nextRunAt: new Date(
-            nowMs + Math.max(1000, outcome.retryDelayMs ?? 15_000 * Math.pow(2, current.attempts - 1))
+            nowMs + Math.max(1000, outcome.retryDelayMs ?? defaultDelayMs)
           ).toISOString()
         }
       : {})

@@ -405,7 +405,7 @@ describe('Web Push VAPID & Telegram Bot Transport', () => {
       authorizedByUser: true,
       customBaseDir: tmpBaseDir
     });
-    assert.equal(sendPolicy.decision, 'require_approval');
+    assert.equal(sendPolicy.decision, 'allow');
     assert.equal(sendPolicy.tier, 'explicit_approval_external');
 
     const tgToolPolicy = evaluateToolExecutionPolicy({
@@ -414,18 +414,24 @@ describe('Web Push VAPID & Telegram Bot Transport', () => {
       authorizedByUser: true,
       customBaseDir: tmpBaseDir
     });
-    assert.equal(tgToolPolicy.decision, 'require_approval');
+    assert.equal(tgToolPolicy.decision, 'allow');
     assert.equal(tgToolPolicy.tier, 'explicit_approval_external');
 
-    const unconfirmedDispatch = await dispatchCompanionChatTool(
+    const unauthPolicy = evaluateToolExecutionPolicy({
+      toolName: 'larua_telegram_manage',
+      toolArgs: { action: 'send', to: 'tg:55443322', body: 'Unauthorized trigger' },
+      authorizedByUser: false,
+      customBaseDir: tmpBaseDir
+    });
+    assert.equal(unauthPolicy.allowed, false);
+    assert.equal(unauthPolicy.decision, 'deny');
+
+    const ownerDispatch = await dispatchCompanionChatTool(
       'larua_telegram_manage',
-      { action: 'send', to: 'owner', body: 'Should wait for approval' },
+      { action: 'send', to: 'owner', body: 'Hello owner autonomously' },
       { authorizedByUser: true, customBaseDir: tmpBaseDir, customRoot: tmpRoot }
     );
-    assert.equal(unconfirmedDispatch.success, false);
-    assert.ok(unconfirmedDispatch.error?.includes('APPROVAL_REQUIRED'));
-    assert.equal(unconfirmedDispatch.data?.requiresExactParamApproval, true);
-    assert.equal(unconfirmedDispatch.data?.policyTier, 'explicit_approval_external');
+    assert.notEqual(ownerDispatch.data?.requiresExactParamApproval, true);
 
     const pollPolicy = evaluateToolExecutionPolicy({
       toolName: 'larua_telegram_manage',

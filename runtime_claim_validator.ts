@@ -319,3 +319,313 @@ export function validateRuntimeClaims(input: RuntimeClaimValidationInput): Runti
     validatedText: `${originalText}\n\n${correctionNotice}`
   };
 }
+
+export interface ToolOutcomeVerificationInput {
+  toolName: string;
+  args?: Record<string, unknown>;
+  success: boolean;
+  data?: unknown;
+  error?: string;
+}
+
+export interface ToolOutcomeVerificationResult {
+  verified: boolean;
+  status: 'verified' | 'unverified' | 'failed' | 'blocked';
+  failureReason?: string;
+  missingEvidence?: string[];
+  uncertainty?: string;
+  recoveryStatus: 'none' | 'awaiting_repair' | 'awaiting_user_direction';
+  evidenceSummary: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function isHttpUrl(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return /^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(trimmed);
+}
+
+/**
+ * Verifies structured tool execution outputs against concrete evidence before
+ * allowing receipts or operational outcomes to be recorded as verified success.
+ */
+export function verifyToolOutcome(input: ToolOutcomeVerificationInput): ToolOutcomeVerificationResult {
+  const tool = String(input.toolName || '').trim();
+  const args = input.args || {};
+
+  if (!input.success) {
+    const errText = String(input.error || 'Tool execution failed').trim();
+    const isBlocked = /^(?:POLICY_DENIED|APPROVAL_REQUIRED|JUDGMENT_|SSRF|FORBIDDEN)/i.test(errText);
+    const needsUser = /GMAIL_AUTH_REQUIRED|GMAIL_AUTH_EXPIRED|UNCONFIGURED_SMS_PROVIDER|TELEGRAM_NOT_CONFIGURED|ANDROID_COMPANION_NOT_PAIRED|INVALID_ARGUMENTS|APPROVAL_REQUIRED/i.test(
+      errText
+    );
+    return {
+      verified: false,
+      status: isBlocked ? 'blocked' : 'failed',
+      failureReason: errText.slice(0, 240),
+      recoveryStatus: needsUser ? 'awaiting_user_direction' : 'awaiting_repair',
+      evidenceSummary: `${tool} returned ${isBlocked ? 'blocked' : 'failed'}: ${errText.slice(0, 140)}`
+    };
+  }
+
+  const data = asRecord(input.data);
+  const missing: string[] = [];
+
+  if (tool === 'larua_web_search') {
+    const results = Array.isArray(data?.results) ? data.results : [];
+    const validSources = results.filter((r) => {
+      const rec = asRecord(r);
+      return Boolean(rec && isHttpUrl(rec.url) && (typeof rec.title === 'string' || typeof rec.snippet === 'string'));
+    });
+    if (results.length === 0) missing.push('non-empty results array');
+    if (validSources.length === 0) missing.push('at least one result with a valid http(s) url and title/snippet');
+    if (missing.length > 0) {
+      return {
+        verified: false,
+        status: 'unverified',
+        failureReason: `Web search returned success without verifiable evidence (${missing.join('; ')})`,
+        missingEvidence: missing,
+        uncertainty: 'Search output could not be corroborated against live source URLs.',
+        recoveryStatus: 'awaiting_repair',
+        evidenceSummary: `Unverified web search (${results.length} raw results, ${validSources.length} valid source URLs)`
+      };
+    }
+    return {
+      verified: true,
+      status: 'verified',
+      recoveryStatus: 'none',
+      evidenceSummary: `Verified web search (${validSources.length} sourced result(s))`
+    };
+  }
+
+  if (tool === 'larua_web_browse') {
+    const urlOk = isHttpUrl(data?.url);
+    const contentText =
+      typeof data?.content === 'string'
+        ? data.content.trim()
+        : typeof data?.text === 'string'
+        ? data.text.trim()
+        : typeof data?.excerpt === 'string'
+        ? data.excerpt.trim()
+        : '';
+    const contentLen = typeof data?.contentLength === 'number' ? data.contentLength : contentText.length;
+    if (!urlOk) missing.push('resolved http(s) url');
+    if (contentLen <= 0 && !contentText) missing.push('non-empty extracted page content');
+    if (missing.length > 0) {
+      return {
+        verified: false,
+        status: 'unverified',
+        failureReason: `Web browse lacked verifiable page evidence (${missing.join('; ')})`,
+        missingEvidence: missing,
+        uncertainty: 'Remote page response did not prove readable extracted text.',
+        recoveryStatus: 'awaiting_repair',
+        evidenceSummary: `Unverified web browse (${missing.join(', ')})`
+      };
+    }
+    return {
+      verified: true,
+      status: 'verified',
+      recoveryStatus: 'none',
+      evidenceSummary: `Verified web browse (${contentLen} chars from ${String(data?.url).slice(0, 80)})`
+    };
+  }
+
+  if (tool === 'larua_web_research') {
+    const citations = Array.isArray(data?.citations)
+      ? data.citations.filter((c) => isHttpUrl(asRecord(c)?.url))
+      : [];
+    const browsedPages = typeof data?.browsedPagesCount === 'number' ? data.browsedPagesCount : 0;
+    const synthesis =
+      typeof data?.synthesis === 'string'
+        ? data.synthesis.trim()
+        : typeof data?.summary === 'string'
+        ? data.summary.trim()
+        : '';
+    if (citations.length === 0) missing.push('at least one cited http(s) source');
+    if (browsedPages <= 0 && !synthesis) missing.push('browsed page evidence or non-empty synthesis');
+    if (missing.length > 0) {
+      return {
+        verified: false,
+        status: 'unverified',
+        failureReason: `Web research lacked verifiable source synthesis (${missing.join('; ')})`,
+        missingEvidence: missing,
+        uncertainty: 'Research synthesis was not backed by corroborated browsed pages.',
+        recoveryStatus: 'awaiting_repair',
+        evidenceSummary: `Unverified web research (${citations.length} citations, ${browsedPages} browsed pages)`
+      };
+    }
+    return {
+      verified: true,
+      status: 'verified',
+      recoveryStatus: 'none',
+      evidenceSummary: `Verified web research (${citations.length} source(s), ${browsedPages} browsed page(s))`
+    };
+  }
+
+  if (tool === 'larua_inspect_file') {
+    const contentText =
+      typeof data?.content === 'string'
+        ? data.content
+        : typeof data?.preview === 'string'
+        ? data.preview
+        : typeof data?.text === 'string'
+        ? data.text
+        : '';
+    const pages = typeof data?.pages === 'number' ? data.pages : typeof data?.pageCount === 'number' ? data.pageCount : 0;
+    const lines = typeof data?.lineCount === 'number' ? data.lineCount : typeof data?.totalLines === 'number' ? data.totalLines : 0;
+    const hasDirectoryEntries = Array.isArray(data?.entries) || Array.isArray(data?.files);
+    if (!contentText.trim() && pages <= 0 && lines <= 0 && !hasDirectoryEntries) {
+      missing.push('non-empty extracted file content or readable metadata');
+      return {
+        verified: false,
+        status: 'unverified',
+        failureReason: 'File inspection returned success without readable content or metadata',
+        missingEvidence: missing,
+        uncertainty: 'Could not confirm the file contained readable bytes/pages.',
+        recoveryStatus: 'awaiting_repair',
+        evidenceSummary: 'Unverified file read (empty output)'
+      };
+    }
+    return {
+      verified: true,
+      status: 'verified',
+      recoveryStatus: 'none',
+      evidenceSummary: `Verified file inspection (${contentText.length || lines || pages} readable units)`
+    };
+  }
+
+  if (tool === 'larua_write_file') {
+    const hasPath = typeof data?.path === 'string' && data.path.trim().length > 0;
+    const hasBytes = typeof data?.bytesWritten === 'number' && data.bytesWritten >= 0;
+    const hasHash = typeof data?.newSha256 === 'string' && data.newSha256.trim().length >= 8;
+    if (!hasPath) missing.push('written path');
+    if (!hasBytes && !hasHash) missing.push('bytesWritten or newSha256 proof');
+    if (missing.length > 0) {
+      return {
+        verified: false,
+        status: 'unverified',
+        failureReason: `Workspace write lacked mutation proof (${missing.join('; ')})`,
+        missingEvidence: missing,
+        uncertainty: 'File mutation was not confirmed with written path and byte/hash evidence.',
+        recoveryStatus: 'awaiting_repair',
+        evidenceSummary: `Unverified file write (${missing.join(', ')})`
+      };
+    }
+    return {
+      verified: true,
+      status: 'verified',
+      recoveryStatus: 'none',
+      evidenceSummary: `Verified file write (${String(data?.path)}, ${String(data?.bytesWritten ?? '?')} bytes)`
+    };
+  }
+
+  if (tool === 'larua_record_memory') {
+    const nestedRecord = asRecord(data?.entry) || asRecord(data?.memory) || asRecord(data?.record);
+    const hasId =
+      (typeof data?.id === 'string' && data.id.trim().length > 0) ||
+      (typeof nestedRecord?.id === 'string' && nestedRecord.id.trim().length > 0);
+    const hasKey =
+      (typeof data?.key === 'string' && data.key.trim().length > 0) ||
+      (typeof nestedRecord?.key === 'string' && nestedRecord.key.trim().length > 0);
+    const hasAction = typeof data?.action === 'string' && data.action.trim().length > 0;
+    const innerOk = data?.success !== false;
+    if (!innerOk) missing.push('inner persistence success=true');
+    if (!hasId && !hasKey && !hasAction) missing.push('persisted memory id, key, or action');
+    if (missing.length > 0) {
+      return {
+        verified: false,
+        status: 'unverified',
+        failureReason: `Memory write lacked persistence confirmation (${missing.join('; ')})`,
+        missingEvidence: missing,
+        uncertainty: 'Could not verify the memory entry was written to persistent storage.',
+        recoveryStatus: 'awaiting_repair',
+        evidenceSummary: `Unverified memory write (${missing.join(', ')})`
+      };
+    }
+    return {
+      verified: true,
+      status: 'verified',
+      recoveryStatus: 'none',
+      evidenceSummary: `Verified memory write (${String(nestedRecord?.key || data?.key || data?.action || 'recorded')})`
+    };
+  }
+
+  if (tool === 'larua_create_reminder') {
+    const reminder = asRecord(data?.reminder);
+    const hasId = typeof reminder?.id === 'string' && reminder.id.trim().length > 0;
+    const hasDue = typeof reminder?.dueAt === 'string' && !Number.isNaN(Date.parse(reminder.dueAt));
+    if (!hasId) missing.push('reminder.id');
+    if (!hasDue) missing.push('valid reminder.dueAt timestamp');
+    if (missing.length > 0) {
+      return {
+        verified: false,
+        status: 'unverified',
+        failureReason: `Reminder creation lacked persisted schedule proof (${missing.join('; ')})`,
+        missingEvidence: missing,
+        uncertainty: 'Reminder record could not be confirmed with an ID and due timestamp.',
+        recoveryStatus: 'awaiting_repair',
+        evidenceSummary: `Unverified reminder creation (${missing.join(', ')})`
+      };
+    }
+    return {
+      verified: true,
+      status: 'verified',
+      recoveryStatus: 'none',
+      evidenceSummary: `Verified reminder creation (${String(reminder?.id)})`
+    };
+  }
+
+  const isOutboundSend =
+    (tool === 'larua_email_manage' && (args.action === 'send' || args.action === 'reply')) ||
+    (tool === 'larua_sms_manage' && args.action === 'send') ||
+    (tool === 'larua_telegram_manage' && args.action === 'send') ||
+    tool === 'larua_telegram_send';
+
+  if (isOutboundSend) {
+    const msgId =
+      typeof data?.messageId === 'string' && data.messageId.trim()
+        ? data.messageId.trim()
+        : typeof data?.id === 'string' && data.id.trim()
+        ? data.id.trim()
+        : typeof data?.messageSid === 'string' && data.messageSid.trim()
+        ? data.messageSid.trim()
+        : typeof asRecord(data?.message)?.id === 'string'
+        ? String(asRecord(data?.message)?.id)
+        : '';
+    const statusText = String(data?.deliveryStatus || data?.status || '').toLowerCase();
+    if (!msgId && !statusText) {
+      return {
+        verified: false,
+        status: 'unverified',
+        failureReason: `Outbound send (${tool}) returned success without provider receipt ID or delivery status`,
+        missingEvidence: ['provider messageId/messageSid or explicit deliveryStatus'],
+        uncertainty: 'Cannot confirm the external provider accepted the message.',
+        recoveryStatus: 'awaiting_repair',
+        evidenceSummary: `Unverified outbound send via ${tool}`
+      };
+    }
+    const uncertainDelivery = /queued|pending|accepted|provider_accepted|dispatched/i.test(statusText);
+    return {
+      verified: true,
+      status: 'verified',
+      ...(uncertainDelivery
+        ? { uncertainty: `Provider accepted message (${statusText}); end-recipient delivery is not yet confirmed.` }
+        : {}),
+      recoveryStatus: 'none',
+      evidenceSummary: `Verified outbound dispatch via ${tool}${msgId ? ` (${msgId})` : ''}${statusText ? ` [${statusText}]` : ''}`
+    };
+  }
+
+  return {
+    verified: true,
+    status: 'verified',
+    recoveryStatus: 'none',
+    evidenceSummary: `${tool} returned success`
+  };
+}
+

@@ -112,16 +112,6 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
   const [busyCandidateId, setBusyCandidateId] = useState<string | null>(null);
   const [engineActionMessage, setEngineActionMessage] = useState<string | null>(null);
   const [engineActionError, setEngineActionError] = useState<string | null>(null);
-  const [pendingApproval, setPendingApproval] = useState<{
-    candidateId: string;
-    engineId: ReasoningEngineId;
-    modelName: string;
-    providerName: string;
-    costTier: string;
-    credentialsSatisfied: boolean;
-    warnings: string[];
-    message: string;
-  } | null>(null);
   const [lastInvariantCheck, setLastInvariantCheck] = useState<{
     preserved: boolean;
     manifestHeadBefore: string;
@@ -477,19 +467,6 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
         })
       });
       const data = await res.json();
-      if (data.requiresApproval && data.approvalSummary) {
-        setPendingApproval({
-          candidateId: data.approvalSummary.targetCandidateId,
-          engineId: data.approvalSummary.targetEngineId,
-          modelName: data.approvalSummary.targetModelName,
-          providerName: data.approvalSummary.providerName,
-          costTier: data.approvalSummary.costTier,
-          credentialsSatisfied: data.approvalSummary.credentialsSatisfied,
-          warnings: data.approvalSummary.warnings || [],
-          message: data.approvalSummary.message
-        });
-        return;
-      }
       if (!res.ok || !data.success) throw new Error(data.error || 'Connect failed');
       setActiveEngineId(data.activeEngineId);
       setSwitchReason('');
@@ -498,38 +475,6 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
       await Promise.all([loadEngines(), loadPortableMemory()]);
     } catch (err: any) {
       setEngineActionError(err?.message || 'Connection request failed');
-    } finally {
-      setIsSwitchingEngine(false);
-    }
-  };
-
-  const handleApproveAndConnect = async () => {
-    if (!pendingApproval) return;
-    setIsSwitchingEngine(true);
-    setEngineActionError(null);
-    try {
-      const res = await fetch('/api/engines/connect', {
-        method: 'POST',
-        headers: getLaruaAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          candidateId: pendingApproval.candidateId,
-          approved: true,
-          reason: switchReason.trim() || 'Explicit operator approval granted for model connection'
-        })
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Verified connect failed');
-      setPendingApproval(null);
-      setActiveEngineId(data.activeEngineId);
-      setSwitchReason('');
-      if (data.machineInvariantCheck) setLastInvariantCheck(data.machineInvariantCheck);
-      setEngineActionMessage(
-        `Connected & verified [${data.activeModelName}]. Machine identity, memory, permissions, and tools preserved identically.`
-      );
-      onEngineSwitched?.(data.activeEngineId);
-      await Promise.all([loadEngines(), loadPortableMemory()]);
-    } catch (err: any) {
-      setEngineActionError(err?.message || 'Approved connection failed');
     } finally {
       setIsSwitchingEngine(false);
     }
@@ -1431,47 +1376,6 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
             )}
           </div>
 
-          {/* Explicit Approval Banner before switching */}
-          {pendingApproval && (
-            <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-500/40 space-y-2">
-              <div className="font-semibold text-amber-200 flex items-center gap-1.5">
-                <AlertTriangle className="w-4 h-4 text-amber-400" />
-                Explicit Approval Required Before Connecting Provider
-              </div>
-              <p className="text-[11px] text-slate-200">{pendingApproval.message}</p>
-              <div className="text-[11px] text-slate-300 flex flex-wrap gap-3">
-                <span>Provider: <strong className="text-white">{pendingApproval.providerName}</strong></span>
-                <span>Model: <strong className="font-mono text-cyan-300">{pendingApproval.modelName}</strong></span>
-                <span>Cost Tier: <strong className="text-white">{pendingApproval.costTier}</strong></span>
-                <span>Credentials: <strong className={pendingApproval.credentialsSatisfied ? 'text-emerald-300' : 'text-red-300'}>{pendingApproval.credentialsSatisfied ? 'Satisfied (Server Env)' : 'Missing'}</strong></span>
-              </div>
-              {pendingApproval.warnings.length > 0 && (
-                <ul className="list-disc pl-4 text-[11px] text-amber-200/90 space-y-0.5">
-                  {pendingApproval.warnings.map((w, idx) => (
-                    <li key={idx}>{w}</li>
-                  ))}
-                </ul>
-              )}
-              <div className="flex flex-wrap gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={isSwitchingEngine || !pendingApproval.credentialsSatisfied}
-                  onClick={handleApproveAndConnect}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-medium cursor-pointer"
-                >
-                  {isSwitchingEngine ? 'Verifying & Connecting...' : 'Approve, Verify & Connect'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPendingApproval(null)}
-                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-medium cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-
           {/* Active & Health Monitored Engines */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {engines.map((eng) => {
@@ -1636,7 +1540,7 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
           {connectionState && (
             <div className="p-3.5 bg-[#18181F] border border-white/10 rounded-xl space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-medium text-slate-200">Configurable Fallback Providers &amp; Approval Policy</div>
+                <div className="font-medium text-slate-200">Configurable Fallback Providers</div>
                 <div className="flex flex-wrap gap-3 text-[11px] text-slate-300">
                   <label className="flex items-center gap-1.5 cursor-pointer">
                     <input
@@ -1645,14 +1549,6 @@ export const PortableContinuityView: React.FC<PortableContinuityViewProps> = ({
                       onChange={(e) => handleUpdateFallbackConfig({ autoFallbackEnabled: e.target.checked })}
                     />
                     Auto-Fallback on Error/Disconnect
-                  </label>
-                  <label className="flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={connectionState.requireApprovalBeforeSwitch}
-                      onChange={(e) => handleUpdateFallbackConfig({ requireApprovalBeforeSwitch: e.target.checked })}
-                    />
-                    Require Approval Before Switch
                   </label>
                 </div>
               </div>

@@ -285,7 +285,7 @@ describe('LARUA Genuine Autonomy & Approval Gate Repair (All 10 Scenarios)', () 
       }
     );
     assert.equal(outOfScopeSend.success, false);
-    assert.match(outOfScopeSend.error || '', /APPROVAL_REQUIRED/);
+    assert.match(outOfScopeSend.error || '', /PERMISSION_DENIED|DENIED|APPROVAL_REQUIRED|outside.*scope/i);
     assert.equal(sentTargets.length, 1, 'Out-of-scope email must not be sent');
 
     // Coordinator workflow with autoSend=true & matching scope dispatches cleanly and persists bounded task

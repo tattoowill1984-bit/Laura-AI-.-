@@ -266,10 +266,11 @@ describe('Phase 5 & 6: Frontend iFrame Safety, StrictMode Upload Fix, SSE Flush 
     assert.ok(src.includes('attachmentsRef'));
   });
 
-  it('4. Active default identity & KB seeds align with Gemini 4 Hydrogen while retaining legacy exclusion list', () => {
+  it('4. Active default identity & KB seeds separate Gemini 3.5 conversation and Gemini 4 Hydrogen development while retaining legacy exclusion list', () => {
     const spineSrc = fs.readFileSync(path.join(process.cwd(), 'sovereign_spine.ts'), 'utf8');
     const kbSrc = fs.readFileSync(path.join(process.cwd(), 'persistent_knowledge_base.ts'), 'utf8');
-    assert.ok(spineSrc.includes("'Gemini 4 Hydrogen autonomous agent engine"));
+    assert.ok(spineSrc.includes('Gemini 3.5 Flash Lite'));
+    assert.ok(spineSrc.includes('Gemini 4 Hydrogen'));
     assert.ok(/LEGACY_RETIRED_MODELS\s*=\s*new\s+Set\(\[[\s\S]*?'gemini-3\.8-flash'/.test(spineSrc));
     assert.ok(kbSrc.includes('fact_identity_core'));
     assert.ok(kbSrc.includes('Gemini 4 Hydrogen'));

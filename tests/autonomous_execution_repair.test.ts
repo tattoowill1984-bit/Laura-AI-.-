@@ -201,7 +201,7 @@ describe('LARUA — Autonomous Execution Repair Suite', () => {
       });
 
       assert.equal(policyEval.allowed, false);
-      assert.equal(policyEval.decision, 'require_approval');
+      assert.equal(policyEval.decision, 'deny');
     });
   });
 
@@ -328,20 +328,20 @@ describe('LARUA — Autonomous Execution Repair Suite', () => {
   // =========================================================================
   describe('Scenario 5: Ambiguous or missing recipient clarification', () => {
     it('synthesizer asks concise clarification instead of popping an approval card on ambiguous target', async () => {
-      // Mock synthesis with unresolvable recipient
+      const scenario5Dir = path.join(tmpRoot, 'scenario5_unresolved', '.sovereign_state');
+      fs.mkdirSync(scenario5Dir, { recursive: true });
       const response = await synthesizeSovereignIntelligenceResponse('Send an email to non-existent-contact: Hello', {
         authorizedByUser: true,
         autoConfirmSafeOutbound: true,
         requireOutboundSendApproval: true,
-        diagnosticContext: { customBaseDir: testStateDir }
+        diagnosticContext: { customBaseDir: scenario5Dir }
       });
 
       // Must be a clarifying question, NOT an approval card
       assert.ok(
         response.includes("couldn't resolve the recipient") ||
         response.includes("clarify their email address") ||
-        response.includes("Which one did you mean?") ||
-        response.includes("could not complete")
+        response.includes("Which one did you mean?")
       );
       assert.equal(response.includes('Approve & Send'), false);
     });

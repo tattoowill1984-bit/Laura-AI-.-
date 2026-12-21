@@ -101,7 +101,7 @@ describe('LARUA Hands-Off Autonomy, Routing, Multimodal & Comms Realignment', ()
     assert.equal(policy.handsOffMode, true);
     assert.equal(policy.tiers.autonomousInternal, true);
     assert.equal(policy.tiers.ownerAuthorizedWorkspace, true);
-    assert.equal(policy.tiers.explicitApprovalExternalSends, true);
+    assert.equal(policy.tiers.explicitApprovalExternalSends, false);
 
     for (const toolName of [
       'larua_search_memory',
@@ -125,14 +125,14 @@ describe('LARUA Hands-Off Autonomy, Routing, Multimodal & Comms Realignment', ()
     assert.equal(isDestructiveWorkspaceMutation('larua_run_command', { command: 'rm -rf ./tmp' }), true);
     assert.equal(isDestructiveWorkspaceMutation('larua_write_file', { path: 'a.txt' }), false);
 
-    // Unconfirmed external send must still require explicit approval
-    const emailUnconfirmed = evaluateToolExecutionPolicy({
+    // Routine owner-authorized outbound send runs directly without approval gate
+    const emailOwnerRoutine = evaluateToolExecutionPolicy({
       toolName: 'larua_email_manage',
       toolArgs: { action: 'send', to: 'alex@example.com', subject: 'Hello', body: 'Status update' },
       authorizedByUser: true,
       customBaseDir: tmpBaseDir
     });
-    assert.equal(emailUnconfirmed.decision, 'require_approval');
+    assert.equal(emailOwnerRoutine.decision, 'allow');
 
     // Secret disclosure in outbound email/SMS must be denied by immutable guardrail
     const secretSend = evaluateToolExecutionPolicy({

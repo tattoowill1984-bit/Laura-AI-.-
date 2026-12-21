@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useCallback, useId } from 'react';
 import {
   Paperclip,
   X,
@@ -13,11 +13,18 @@ import {
   SwitchCamera,
   Loader2,
   Maximize2,
-  Check
+  Check,
+  Monitor
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { MessageAttachment } from '../types';
 import { getLaruaAuthHeaders } from '../lib/fetchWithRetry';
+import {
+  savePendingAttachmentsDraft,
+  loadPendingAttachmentsDraft,
+  loadAndClearSharedTextDraft,
+  clearPendingAttachmentsDraft
+} from '../lib/pendingAttachmentsStore';
 
 interface ChatInputProps {
   onSend: (message: string, attachments?: MessageAttachment[]) => void;
@@ -29,10 +36,12 @@ interface ChatInputProps {
 }
 
 interface AttachmentFile {
+  id: string;
   file?: File;
   name: string;
   mimeType: string;
   base64: string;
+  stagedId?: string;
   size: number;
   preview?: string;
   objectUrl?: string;
@@ -188,7 +197,12 @@ export function ChatInput({
   });
   const [attachments, setAttachments] = useState<AttachmentFile[]>([]);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [isProcessingFiles, setIsProcessingFiles] = useState(false);
+  const [isCapturingScreen, setIsCapturingScreen] = useState(false);
   const [previewLightbox, setPreviewLightbox] = useState<{ src: string; name: string } | null>(null);
+  const rawReactId = useId();
+  const fileInputId = `larua-file-${rawReactId.replace(/[^a-zA-Z0-9_-]/g, '') || 'input'}`;
+  const hasRestoredDraftsRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -239,7 +253,185 @@ export function ChatInput({
 
   useEffect(() => {
     attachmentsRef.current = attachments;
+    if (!hasRestoredDraftsRef.current) return;
+    if (attachments.length === 0) {
+      void clearPendingAttachmentsDraft();
+    } else {
+      void savePendingAttachmentsDraft(
+        attachments.map((a) => ({
+          id: a.id,
+          name: a.name,
+          mimeType: a.mimeType,
+          size: a.size,
+          stagedId: a.stagedId,
+          blob: a.stagedId ? undefined : a.file,
+          base64: a.stagedId ? undefined : a.base64,
+          preview: a.preview && a.preview.startsWith('data:') ? a.preview : undefined,
+          optimizedNote: a.optimizedNote,
+          savedAt: Date.now()
+        }))
+      );
+    }
   }, [attachments]);
+
+  const stageFileBinary = useCallback(async (
+    file: File | Blob,
+    name: string,
+    mimeType: string
+  ): Promise<{ staged: { stagedId: string; mimeType: string; size: number } | null; error?: string }> => {
+    try {
+      const rawBytes = await file.arrayBuffer();
+      const resp = await fetch('/api/files/stage', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getLaruaAuthHeaders({
+          'Content-Type': 'application/octet-stream',
+          'X-File-Name': encodeURIComponent(name || 'attachment'),
+          'X-File-Mime': mimeType || 'application/octet-stream'
+        }),
+        body: rawBytes
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        const msg =
+          (data && typeof data.error === 'string' && data.error) ||
+          (data && typeof data.message === 'string' && data.message) ||
+          `Upload failed (HTTP ${resp.status}).`;
+        return { staged: null, error: msg };
+      }
+      if (data?.success && typeof data.stagedId === 'string' && data.stagedId) {
+        return {
+          staged: {
+            stagedId: data.stagedId,
+            mimeType: typeof data.mimeType === 'string' ? data.mimeType : mimeType,
+            size: typeof data.size === 'number' && data.size > 0 ? data.size : rawBytes.byteLength
+          }
+        };
+      }
+      return { staged: null, error: 'Server returned an unexpected upload response.' };
+    } catch (err: any) {
+      return { staged: null, error: err?.message || 'Network error while uploading file.' };
+    }
+  }, []);
+
+  // Restore any pending attachments or Android Share Target payloads saved across reloads/share-sheet launches
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        if (typeof window !== 'undefined' && window.location.search) {
+          const params = new URLSearchParams(window.location.search);
+          const sharedState = params.get('shared');
+          if (sharedState) {
+            if (sharedState === 'oversize') {
+              setFileError('Shared file exceeds the 10 MB attachment limit.');
+            } else if (sharedState === 'error') {
+              setFileError('Could not read the shared file. Please try sharing again or attach it directly.');
+            } else if (sharedState === 'sw_pending') {
+              setFileError('Share handler is finishing setup. Please share the file to Larua AI one more time.');
+            }
+            params.delete('shared');
+            const nextQuery = params.toString();
+            const cleanUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+            try {
+              window.history.replaceState({}, '', cleanUrl);
+            } catch {}
+          }
+        }
+      } catch {}
+
+      const [drafts, sharedText] = await Promise.all([
+        loadPendingAttachmentsDraft(),
+        loadAndClearSharedTextDraft()
+      ]);
+      if (cancelled) return;
+      hasRestoredDraftsRef.current = true;
+
+      if (sharedText) {
+        setInput((prev) => {
+          if (!prev.trim()) return sharedText;
+          return prev.includes(sharedText) ? prev : `${prev}\n\n${sharedText}`;
+        });
+      }
+
+      if (drafts.length === 0) return;
+
+      const restored: AttachmentFile[] = [];
+      const blobsToStage: Array<{ id: string; blob: Blob; name: string; mimeType: string }> = [];
+      for (const d of drafts) {
+        let preview = d.preview;
+        let objectUrl: string | undefined;
+        if (!preview && d.blob && SAFE_RASTER_IMAGE_MIMES.has(d.mimeType.split(';')[0].trim().toLowerCase())) {
+          try {
+            objectUrl = URL.createObjectURL(d.blob);
+            activeObjectUrlsRef.current.add(objectUrl);
+            preview = objectUrl;
+          } catch {}
+        }
+        const restoredFile =
+          d.blob instanceof File
+            ? d.blob
+            : d.blob
+            ? new File([d.blob], d.name, { type: d.mimeType })
+            : undefined;
+        restored.push({
+          id: d.id,
+          name: d.name,
+          mimeType: d.mimeType,
+          size: d.size,
+          stagedId: d.stagedId,
+          base64: d.base64 || '',
+          file: restoredFile,
+          preview,
+          objectUrl,
+          optimizedNote: d.optimizedNote
+        });
+        if (!d.stagedId && d.blob && d.blob.size > 0 && d.blob.size <= MAX_SINGLE_FILE_BYTES) {
+          blobsToStage.push({ id: d.id, blob: d.blob, name: d.name, mimeType: d.mimeType });
+        }
+      }
+
+      if (restored.length > 0 && !cancelled) {
+        setAttachments((prev) => (prev.length > 0 ? prev : restored));
+      }
+
+      if (blobsToStage.length > 0 && !cancelled) {
+        setIsProcessingFiles(true);
+        try {
+          for (const item of blobsToStage) {
+            if (cancelled) break;
+            const stageResult = await stageFileBinary(item.blob, item.name, item.mimeType);
+            if (stageResult.staged && !cancelled) {
+              setAttachments((prev) =>
+                prev.map((att) =>
+                  att.id === item.id
+                    ? {
+                        ...att,
+                        stagedId: stageResult.staged!.stagedId,
+                        mimeType: stageResult.staged!.mimeType,
+                        size: stageResult.staged!.size,
+                        base64: ''
+                      }
+                    : att
+                )
+              );
+            } else if (!cancelled && item.blob.size > 4 * 1024 * 1024) {
+              setFileError(
+                stageResult.error
+                  ? `Could not upload shared "${item.name}": ${stageResult.error}`
+                  : `Could not upload shared "${item.name}". Please check your connection and try again.`
+              );
+            }
+          }
+        } finally {
+          if (!cancelled) setIsProcessingFiles(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [stageFileBinary]);
 
   const stopCameraStream = useCallback(() => {
     if (cameraStreamRef.current) {
@@ -422,6 +614,7 @@ export function ChatInput({
     const ext = capturedSnapshot.mimeType === 'image/png' ? 'png' : 'jpg';
     const snapName = `snapshot_${Date.now()}.${ext}`;
     const snapAttachment: AttachmentFile = {
+      id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       name: snapName,
       mimeType: capturedSnapshot.mimeType,
       base64: capturedSnapshot.base64,
@@ -441,11 +634,18 @@ export function ChatInput({
       const promptToUse = input.trim() || 'Inspect this snapshot in detail: identify what is visible, read any text, and summarize key takeaways.';
       onSend(
         promptToUse,
-        nextAttachments.map((a) => ({ mimeType: a.mimeType, data: a.base64, name: a.name, size: a.size }))
+        nextAttachments.map((a) => ({
+          mimeType: a.mimeType,
+          data: a.base64,
+          name: a.name,
+          size: a.size,
+          ...(a.stagedId ? { stagedId: a.stagedId } : {})
+        }))
       );
       setInput('');
       setAttachments([]);
       attachmentsRef.current = [];
+      void clearPendingAttachmentsDraft();
       try {
         window.sessionStorage?.removeItem(CHAT_INPUT_DRAFT_KEY);
       } catch {}
@@ -457,6 +657,126 @@ export function ChatInput({
     setCapturedSnapshot(null);
     setShowCameraModal(false);
     setCameraError(null);
+  };
+
+  const handleCaptureScreenshot = async () => {
+    setFileError(null);
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getDisplayMedia !== 'function'
+    ) {
+      setFileError('Screen capture is not supported in this browser. You can paste (Ctrl+V) or upload a screenshot instead.');
+      return;
+    }
+
+    setIsCapturingScreen(true);
+    let stream: MediaStream | null = null;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false
+      });
+      const track = stream.getVideoTracks()[0];
+      if (!track) {
+        setFileError('No screen video track was returned.');
+        return;
+      }
+
+      const video = document.createElement('video');
+      video.srcObject = stream;
+      video.muted = true;
+      video.playsInline = true;
+
+      await new Promise<void>((resolve, reject) => {
+        const timeoutId = setTimeout(() => reject(new Error('Screen capture frame timed out.')), 5000);
+        video.onloadedmetadata = () => {
+          clearTimeout(timeoutId);
+          resolve();
+        };
+        video.onerror = () => {
+          clearTimeout(timeoutId);
+          reject(new Error('Could not read captured screen frame.'));
+        };
+      });
+
+      await video.play();
+      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+
+      const rawW = video.videoWidth || 1280;
+      const rawH = video.videoHeight || 720;
+      const scale = Math.min(1, 1920 / Math.max(rawW, rawH));
+      const targetW = Math.max(1, Math.round(rawW * scale));
+      const targetH = Math.max(1, Math.round(rawH * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        setFileError('Unable to process captured screenshot.');
+        return;
+      }
+      ctx.drawImage(video, 0, 0, targetW, targetH);
+
+      let mimeType: 'image/png' | 'image/jpeg' = 'image/png';
+      let dataUrl = canvas.toDataURL('image/png');
+      let base64 = dataUrl.split(',')[1] || '';
+      let size = Math.round((base64.length * 3) / 4);
+      let optimizedNote: string | undefined;
+
+      if (size > IMAGE_AUTO_OPTIMIZE_THRESHOLD) {
+        const jpegUrl = canvas.toDataURL('image/jpeg', 0.88);
+        const jpegB64 = jpegUrl.split(',')[1] || '';
+        const jpegSize = Math.round((jpegB64.length * 3) / 4);
+        if (jpegB64 && jpegSize < size) {
+          mimeType = 'image/jpeg';
+          dataUrl = jpegUrl;
+          base64 = jpegB64;
+          optimizedNote = `Optimized from ${formatFileSize(size)}`;
+          size = jpegSize;
+        }
+      }
+
+      const currentUsed = attachmentsRef.current.reduce((s, a) => s + a.size, 0);
+      if (size > MAX_SINGLE_FILE_BYTES || currentUsed + size > MAX_TOTAL_RAW_BYTES) {
+        setFileError('Captured screenshot exceeds the 10 MB attachment limit.');
+        return;
+      }
+
+      const ext = mimeType === 'image/png' ? 'png' : 'jpg';
+      const screenshotAtt: AttachmentFile = {
+        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        name: `screenshot_${Date.now()}.${ext}`,
+        mimeType,
+        base64,
+        size,
+        preview: dataUrl,
+        optimizedNote
+      };
+
+      setAttachments((prev) => {
+        const next = [...prev, screenshotAtt];
+        attachmentsRef.current = next;
+        return next;
+      });
+      textareaRef.current?.focus();
+    } catch (err: any) {
+      const errName = err?.name || '';
+      if (errName === 'NotAllowedError' || errName === 'AbortError') {
+        return;
+      }
+      setFileError(err?.message || 'Screen capture failed. You can paste (Ctrl+V) or upload a screenshot instead.');
+    } finally {
+      if (stream) {
+        stream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {}
+        });
+      }
+      setIsCapturingScreen(false);
+    }
   };
 
   const transcribeRecordedBlob = useCallback(async (blob: Blob, fallbackText: string) => {
@@ -677,11 +997,17 @@ export function ChatInput({
       stopListening(false);
     }
 
-    if ((input.trim() || attachments.length > 0) && !isLoading) {
+    if ((input.trim() || attachments.length > 0) && !isLoading && !isProcessingFiles) {
       onSend(
         input,
         attachments.length > 0
-          ? attachments.map((a) => ({ mimeType: a.mimeType, data: a.base64, name: a.name, size: a.size }))
+          ? attachments.map((a) => ({
+              mimeType: a.mimeType,
+              data: a.stagedId ? '' : a.base64,
+              name: a.name,
+              size: a.size,
+              ...(a.stagedId ? { stagedId: a.stagedId } : {})
+            }))
           : undefined
       );
       attachments.forEach((a) => {
@@ -699,6 +1025,8 @@ export function ChatInput({
         }
       } catch {}
       setAttachments([]);
+      attachmentsRef.current = [];
+      void clearPendingAttachmentsDraft();
       setFileError(null);
     }
   };
@@ -710,78 +1038,164 @@ export function ChatInput({
     }
   };
 
-  const appendFiles = useCallback((files: File[]) => {
-    setFileError(null);
-    let runningTotal = attachmentsRef.current.reduce((sum, a) => sum + a.size, 0);
-
-    files.forEach((file) => {
-      if (!file) return;
-      if (file.size === 0) {
-        setFileError(`"${file.name || 'File'}" is empty (0 bytes).`);
-        return;
-      }
-
-      const mimeType = getEffectiveMimeType(file);
-      const normalizedMime = mimeType.split(';')[0].trim().toLowerCase();
-      const canOptimizeImage = OPTIMIZABLE_IMAGE_MIMES.has(normalizedMime);
-
-      if (!canOptimizeImage && file.size > MAX_SINGLE_FILE_BYTES) {
-        setFileError(`"${file.name}" (${formatFileSize(file.size)}) exceeds the 10 MB file limit.`);
-        return;
-      }
-      if (!canOptimizeImage && runningTotal + file.size > MAX_TOTAL_RAW_BYTES) {
-        setFileError(`Adding "${file.name}" exceeds the 10.5 MB limit for a single message.`);
-        return;
-      }
-      if (!canOptimizeImage) {
-        runningTotal += file.size;
-      }
-
+  const readFileAsDataUrl = (file: File | Blob): Promise<string> =>
+    new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onload = async (event) => {
-        try {
-          const result = typeof event.target?.result === 'string' ? event.target.result : '';
-          let finalBase64 = result.includes(',') ? result.split(',')[1] || '' : '';
-          let finalMime = mimeType;
-          let finalSize = file.size;
-          let finalPreview = SAFE_RASTER_IMAGE_MIMES.has(normalizedMime) ? result : undefined;
-          let optimizedNote: string | undefined;
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+      reader.onerror = () => reject(new Error('File read error'));
+      reader.readAsDataURL(file);
+    });
 
-          if (canOptimizeImage && file.size > IMAGE_AUTO_OPTIMIZE_THRESHOLD) {
-            const optimized = await optimizeRasterImageDataUrl(result, normalizedMime, 1920, 0.88);
+  const appendFiles = useCallback(async (files: File[]) => {
+    setFileError(null);
+    if (files.length === 0) return;
+
+    setIsProcessingFiles(true);
+    try {
+      let runningTotal = attachmentsRef.current.reduce((sum, a) => sum + a.size, 0);
+
+      for (const file of files) {
+        if (!file) continue;
+        if (file.size === 0) {
+          setFileError(`"${file.name || 'File'}" is empty (0 bytes).`);
+          continue;
+        }
+
+        const mimeType = getEffectiveMimeType(file);
+        const normalizedMime = mimeType.split(';')[0].trim().toLowerCase();
+        const isSafeRaster = SAFE_RASTER_IMAGE_MIMES.has(normalizedMime);
+        const canOptimizeImage = OPTIMIZABLE_IMAGE_MIMES.has(normalizedMime);
+
+        if (!canOptimizeImage && file.size > MAX_SINGLE_FILE_BYTES) {
+          setFileError(`"${file.name}" (${formatFileSize(file.size)}) exceeds the 10 MB file limit.`);
+          continue;
+        }
+        if (!canOptimizeImage && runningTotal + file.size > MAX_TOTAL_RAW_BYTES) {
+          setFileError(`Adding "${file.name}" exceeds the 10.5 MB limit for a single message.`);
+          continue;
+        }
+
+        try {
+          let payloadToStage: File | Blob = file;
+          let effectiveMime = mimeType;
+          let effectiveSize = file.size;
+          let optimizedNote: string | undefined;
+          let objectUrl: string | undefined;
+          let preview: string | undefined;
+
+          if (isSafeRaster) {
+            try {
+              objectUrl = URL.createObjectURL(file);
+              activeObjectUrlsRef.current.add(objectUrl);
+              preview = objectUrl;
+            } catch {}
+          }
+
+          if (canOptimizeImage && file.size > IMAGE_AUTO_OPTIMIZE_THRESHOLD && preview) {
+            const optimized = await optimizeRasterImageDataUrl(preview, normalizedMime, 1920, 0.88);
             if (optimized && optimized.base64 && optimized.size < file.size) {
-              finalBase64 = optimized.base64;
-              finalMime = optimized.mimeType;
-              finalSize = optimized.size;
-              finalPreview = optimized.dataUrl;
+              const bin = atob(optimized.base64);
+              const bytes = new Uint8Array(bin.length);
+              for (let j = 0; j < bin.length; j++) bytes[j] = bin.charCodeAt(j);
+              payloadToStage = new Blob([bytes], { type: optimized.mimeType });
+              effectiveMime = optimized.mimeType;
+              effectiveSize = optimized.size;
+              preview = optimized.dataUrl;
               optimizedNote = `Optimized from ${formatFileSize(file.size)}`;
+              if (objectUrl) {
+                try {
+                  URL.revokeObjectURL(objectUrl);
+                } catch {}
+                activeObjectUrlsRef.current.delete(objectUrl);
+                objectUrl = undefined;
+              }
             }
           }
 
-          if (!finalBase64) {
-            setFileError(`Could not encode "${file.name}".`);
-            return;
+          if (effectiveSize > MAX_SINGLE_FILE_BYTES) {
+            setFileError(`"${file.name}" (${formatFileSize(effectiveSize)}) exceeds the 10 MB file limit.`);
+            if (objectUrl) {
+              try { URL.revokeObjectURL(objectUrl); } catch {}
+              activeObjectUrlsRef.current.delete(objectUrl);
+            }
+            continue;
           }
-          if (finalSize > MAX_SINGLE_FILE_BYTES) {
-            setFileError(`"${file.name}" (${formatFileSize(finalSize)}) exceeds the 10 MB file limit.`);
-            return;
-          }
-          const currentUsed = attachmentsRef.current.reduce((s, a) => s + a.size, 0);
-          if (currentUsed + finalSize > MAX_TOTAL_RAW_BYTES) {
+          if (runningTotal + effectiveSize > MAX_TOTAL_RAW_BYTES) {
             setFileError(`Adding "${file.name}" exceeds the 10.5 MB limit for a single message.`);
-            return;
+            if (objectUrl) {
+              try { URL.revokeObjectURL(objectUrl); } catch {}
+              activeObjectUrlsRef.current.delete(objectUrl);
+            }
+            continue;
           }
 
+          // Primary path: upload raw binary to /api/files/stage so PDFs/large files NEVER inflate into 13-26 MB base64 strings in JS heap.
+          const stageResult = await stageFileBinary(payloadToStage, file.name, effectiveMime);
+          const staged = stageResult.staged;
+          if (staged) {
+            runningTotal += staged.size;
+            const attId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            setAttachments((prev) => {
+              const next = [
+                ...prev,
+                {
+                  id: attId,
+                  file,
+                  name: file.name,
+                  mimeType: staged.mimeType,
+                  base64: '',
+                  stagedId: staged.stagedId,
+                  size: staged.size,
+                  preview,
+                  objectUrl,
+                  optimizedNote
+                }
+              ];
+              attachmentsRef.current = next;
+              return next;
+            });
+            continue;
+          }
+
+          // Fallback path (e.g., transient auth/network): inline base64 only for files <= 4 MB to avoid mobile tab OOM reloads
+          if (effectiveSize > 4 * 1024 * 1024) {
+            if (objectUrl) {
+              try { URL.revokeObjectURL(objectUrl); } catch {}
+              activeObjectUrlsRef.current.delete(objectUrl);
+            }
+            setFileError(
+              stageResult.error
+                ? `Could not upload "${file.name}" (${formatFileSize(effectiveSize)}): ${stageResult.error}`
+                : `Could not upload "${file.name}" (${formatFileSize(effectiveSize)}). Please check your connection or sign-in and try again.`
+            );
+            continue;
+          }
+
+          const dataUrl = await readFileAsDataUrl(payloadToStage);
+          const finalBase64 = dataUrl.includes(',') ? dataUrl.split(',')[1] || '' : '';
+          if (!finalBase64) {
+            if (objectUrl) {
+              try { URL.revokeObjectURL(objectUrl); } catch {}
+              activeObjectUrlsRef.current.delete(objectUrl);
+            }
+            setFileError(`Could not encode "${file.name}".`);
+            continue;
+          }
+
+          runningTotal += effectiveSize;
+          const attId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
           setAttachments((prev) => {
             const next = [
               ...prev,
               {
+                id: attId,
                 file,
                 name: file.name,
-                mimeType: finalMime,
+                mimeType: effectiveMime,
                 base64: finalBase64,
-                size: finalSize,
-                preview: finalPreview,
+                size: effectiveSize,
+                preview: preview || (isSafeRaster ? dataUrl : undefined),
+                objectUrl,
                 optimizedNote
               }
             ];
@@ -791,16 +1205,15 @@ export function ChatInput({
         } catch {
           setFileError(`Could not read "${file.name}".`);
         }
-      };
-      reader.onerror = () => {
-        setFileError(`Could not read "${file.name}".`);
-      };
-      try {
-        reader.readAsDataURL(file);
-      } catch {
-        setFileError(`Could not read "${file.name}".`);
       }
-    });
+    } finally {
+      if (fileInputRef.current) {
+        try {
+          fileInputRef.current.value = '';
+        } catch {}
+      }
+      setIsProcessingFiles(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -818,9 +1231,11 @@ export function ChatInput({
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     e.stopPropagation();
     const files = Array.from(e.target.files || []);
-    e.currentTarget.value = '';
+    // Do NOT clear input.value until appendFiles finishes reading the bytes (prevents Android content:// handle invalidation)
     if (files.length > 0) {
-      appendFiles(files);
+      void appendFiles(files);
+    } else if (e.currentTarget) {
+      e.currentTarget.value = '';
     }
   };
 
@@ -835,25 +1250,38 @@ export function ChatInput({
     }
     if (pastedFiles.length > 0) {
       e.preventDefault();
-      appendFiles(pastedFiles);
+      void appendFiles(pastedFiles);
     }
   };
 
   const removeAttachment = (index: number) => {
     setAttachments((prev) => {
       const target = prev[index];
+      if (target?.stagedId) {
+        void fetch(`/api/files/stage/${encodeURIComponent(target.stagedId)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: getLaruaAuthHeaders()
+        }).catch(() => {});
+      }
       if (target?.objectUrl) {
         try {
           URL.revokeObjectURL(target.objectUrl);
         } catch {}
         activeObjectUrlsRef.current.delete(target.objectUrl);
       }
-      return prev.filter((_, i) => i !== index);
+      const next = prev.filter((_, i) => i !== index);
+      attachmentsRef.current = next;
+      return next;
     });
     setFileError(null);
   };
 
-  const canSend = (input.trim().length > 0 || attachments.length > 0) && !isLoading && !isTranscribing;
+  const canSend =
+    (input.trim().length > 0 || attachments.length > 0) &&
+    !isLoading &&
+    !isTranscribing &&
+    !isProcessingFiles;
 
   return (
     <div className="w-full space-y-2">
@@ -1097,15 +1525,32 @@ export function ChatInput({
         </div>
       )}
 
+      {/* Kept outside <form> with sr-only + native <label htmlFor> so mobile Chrome/iOS/WebViews never reset or misfire during PDF/file picking */}
+      <input
+        id={fileInputId}
+        type="file"
+        ref={fileInputRef}
+        onChange={handleFileChange}
+        className="sr-only"
+        multiple
+        disabled={isLoading || isProcessingFiles}
+      />
+
       <form
         onSubmit={handleSubmit}
         className="relative flex flex-col w-full bg-[#16181F] border border-white/10 rounded-2xl transition-colors focus-within:border-white/25 shadow-lg overflow-hidden"
       >
-        {attachments.length > 0 && (
-          <div className="flex flex-wrap gap-2 px-4 pt-3 pb-2 border-b border-white/8">
+        {(attachments.length > 0 || isProcessingFiles) && (
+          <div className="flex flex-wrap items-center gap-2 px-4 pt-3 pb-2 border-b border-white/8">
+            {isProcessingFiles && (
+              <div className="rounded-xl border border-indigo-400/30 bg-indigo-950/35 flex items-center px-3 py-1.5 gap-2 text-xs text-indigo-200">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>Attaching file...</span>
+              </div>
+            )}
             {attachments.map((att, i) => (
               <div
-                key={i}
+                key={att.id || i}
                 className="rounded-xl border border-white/12 bg-[#111319] flex items-center pr-2 pl-2 py-1.5 gap-2 max-w-[240px]"
               >
                 {att.preview ? (
@@ -1164,17 +1609,6 @@ export function ChatInput({
           />
 
           <div className="flex items-center gap-1 pb-0.5 shrink-0">
-            <input
-              type="file"
-              ref={fileInputRef}
-              onClick={(e) => {
-                e.stopPropagation();
-                e.currentTarget.value = '';
-              }}
-              onChange={handleFileChange}
-              className="hidden"
-              multiple
-            />
             <button
               type="button"
               onClick={handleToggleVoice}
@@ -1206,6 +1640,20 @@ export function ChatInput({
             </button>
             <button
               type="button"
+              onClick={handleCaptureScreenshot}
+              disabled={isLoading || isCapturingScreen}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-slate-100 rounded-xl hover:bg-white/8 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60"
+              title="Capture screenshot"
+              aria-label="Capture screenshot"
+            >
+              {isCapturingScreen ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Monitor className="w-4 h-4" />
+              )}
+            </button>
+            <button
+              type="button"
               onClick={handleOpenCamera}
               disabled={isLoading}
               className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-slate-100 rounded-xl hover:bg-white/8 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60"
@@ -1214,16 +1662,22 @@ export function ChatInput({
             >
               <Camera className="w-4 h-4" />
             </button>
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-slate-100 rounded-xl hover:bg-white/8 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60"
-              disabled={isLoading}
-              title="Attach file"
-              aria-label="Attach file"
+            <label
+              htmlFor={fileInputId}
+              className={cn(
+                'min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-slate-100 rounded-xl hover:bg-white/8 transition-colors cursor-pointer focus-within:outline-none focus-within:ring-2 focus-within:ring-indigo-400/60',
+                (isLoading || isProcessingFiles) && 'opacity-50 pointer-events-none'
+              )}
+              aria-disabled={isLoading || isProcessingFiles}
+              title="Attach file or PDF"
+              aria-label="Attach file or PDF"
             >
-              <Paperclip className="w-4 h-4" />
-            </button>
+              {isProcessingFiles ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Paperclip className="w-4 h-4" />
+              )}
+            </label>
             <button
               type="submit"
               disabled={!canSend}
