@@ -57,6 +57,9 @@ const AUTONOMOUS_INTERNAL_TOOLS = new Set([
   'larua_manage_logistics',
   'larua_get_unified_briefing',
   'larua_coordinate_workflow',
+  'larua_manage_list',
+  'larua_routine_preferences',
+  'larua_proactive_triggers',
   'larua_autonomous_learning',
   'larua_bluetooth_manage',
   'larua_nightwatch_status',
@@ -69,7 +72,9 @@ const OWNER_AUTHORIZED_WORKSPACE_TOOLS = new Set([
   'larua_delete_file',
   'larua_move_file',
   'larua_restore_file',
-  'larua_run_command'
+  'larua_run_command',
+  'larua_run_worker_swarm',
+  'larua_run_sandbox'
 ]);
 
 export function isDestructiveWorkspaceMutation(toolName: string, toolArgs?: Record<string, any>): boolean {
@@ -436,7 +441,11 @@ export function classifyToolTier(toolName: string, toolArgs?: Record<string, any
   }
   if (toolName === 'larua_self_improve') {
     const siAction = String(toolArgs?.action || '').toLowerCase();
-    return siAction === 'observe' || siAction === 'evaluate' || siAction === 'status'
+    return siAction === 'observe' ||
+      siAction === 'evaluate' ||
+      siAction === 'status' ||
+      siAction === 'list_instructions' ||
+      siAction === 'propose_instruction'
       ? 'autonomous_internal'
       : 'owner_authorized_workspace';
   }

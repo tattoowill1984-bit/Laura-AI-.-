@@ -1738,10 +1738,12 @@ export interface JudgmentEvaluationResult {
 export interface AssistantContact {
   id: string;
   name: string;
+  nickname?: string;
   emails: string[];
   phones: string[];
   telegramChatId?: string;
   relationship?: string;
+  importantDates?: Array<{ label: string; date: string }>;
   notes?: string;
   lastContactAt?: string;
   interactionCount: number;

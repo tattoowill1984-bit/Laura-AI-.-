@@ -702,3 +702,126 @@ export function runReminderMonitorTick(
     receipts
   };
 }
+
+export type QuickReminderAction =
+  | { kind: 'complete' }
+  | { kind: 'dismiss' }
+  | { kind: 'snooze'; minutes: number; label: string };
+
+/**
+ * Parses short conversational replies to a reminder alert such as:
+ * "done", "finished", "dismiss", "snooze", "snooze 2 hours", "snooze 30m", "push to tomorrow", "later".
+ */
+export function parseQuickReminderAction(rawText: string): QuickReminderAction | null {
+  const cleaned = String(rawText || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?,]+$/g, '')
+    .replace(/\s+/g, ' ');
+  if (!cleaned || cleaned.length > 48) return null;
+
+  if (/^(done|complete|completed|finished|got it done|all done|mark done|checked off)$/.test(cleaned)) {
+    return { kind: 'complete' };
+  }
+
+  if (/^(dismiss|cancel|skip|ignore|forget it)$/.test(cleaned)) {
+    return { kind: 'dismiss' };
+  }
+
+  if (/^(push to tomorrow|tomorrow|snooze until tomorrow|move to tomorrow)$/.test(cleaned)) {
+    return { kind: 'snooze', minutes: 24 * 60, label: 'tomorrow' };
+  }
+
+  if (/^(snooze|later|remind me later|not now)$/.test(cleaned)) {
+    return { kind: 'snooze', minutes: 30, label: '30m' };
+  }
+
+  const snoozeMatch = cleaned.match(
+    /^(?:snooze|remind me in|push|delay|later in)\s+(?:for\s+|in\s+)?(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/
+  );
+  if (snoozeMatch) {
+    const qty = Math.max(1, parseInt(snoozeMatch[1], 10));
+    const unit = snoozeMatch[2];
+    const mult = unit.startsWith('d') ? 1440 : unit.startsWith('h') ? 60 : 1;
+    const minutes = Math.max(1, Math.min(qty * mult, 7 * 24 * 60));
+    const label = unit.startsWith('d') ? `${qty}d` : unit.startsWith('h') ? `${qty}h` : `${qty}m`;
+    return { kind: 'snooze', minutes, label };
+  }
+
+  return null;
+}
+
+export function applyQuickReminderReplyAction(
+  rawText: string,
+  options?: { reminderId?: string; customBaseDir?: string }
+): {
+  matched: boolean;
+  handled: boolean;
+  action: QuickReminderAction | null;
+  reminder: ReminderItem | null;
+  message: string;
+} {
+  const action = parseQuickReminderAction(rawText);
+  if (!action) {
+    return { matched: false, handled: false, action: null, reminder: null, message: '' };
+  }
+
+  const all = loadAllReminders(options?.customBaseDir);
+  let target: ReminderItem | undefined;
+  if (options?.reminderId) {
+    target = all.find((r) => r.id === options.reminderId);
+  } else {
+    target = all
+      .filter((r) => r.status === 'triggered')
+      .sort((a, b) => Date.parse(b.triggeredAt || b.dueAt) - Date.parse(a.triggeredAt || a.dueAt))[0];
+    if (!target) {
+      target = all
+        .filter((r) => r.status === 'pending')
+        .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))[0];
+    }
+  }
+
+  if (!target) {
+    return {
+      matched: true,
+      handled: false,
+      action,
+      reminder: null,
+      message: 'No active reminder found to update.'
+    };
+  }
+
+  if (action.kind === 'complete') {
+    const updated = updateReminderStatus(target.id, 'completed', options?.customBaseDir);
+    return {
+      matched: true,
+      handled: Boolean(updated),
+      action,
+      reminder: updated,
+      message: updated ? `Marked "${updated.title}" as done.` : 'Could not update reminder.'
+    };
+  }
+
+  if (action.kind === 'dismiss') {
+    const updated = updateReminderStatus(target.id, 'dismissed', options?.customBaseDir);
+    return {
+      matched: true,
+      handled: Boolean(updated),
+      action,
+      reminder: updated,
+      message: updated ? `Dismissed "${updated.title}".` : 'Could not dismiss reminder.'
+    };
+  }
+
+  const updated = snoozeReminder(target.id, action.minutes, options?.customBaseDir);
+  return {
+    matched: true,
+    handled: Boolean(updated),
+    action,
+    reminder: updated,
+    message: updated
+      ? `Snoozed "${updated.title}" for ${action.label}.`
+      : 'Could not snooze reminder.'
+  };
+}
+

@@ -7,11 +7,54 @@ import { listReminders } from './reminders_engine.js';
 import { loadBoundedTasks } from './bounded_tasks.js';
 import { loadUserUnderstandingStore } from './conversation_review_engine.js';
 
+export interface RoutinePreferences {
+  quietHoursEnabled: boolean;
+  quietHoursStartHour: number; // 0-23
+  quietHoursEndHour: number; // 0-23
+  morningBriefHour: number; // 0-23
+  morningBriefMinute: number; // 0-59
+  replyVerbosity: 'terse' | 'balanced' | 'detailed';
+}
+
 export interface UserTemporalProfile {
   timezone: string;
   utcOffsetMinutes?: number;
+  routinePreferences?: RoutinePreferences;
   updatedAt: string;
   source: string;
+}
+
+export const DEFAULT_ROUTINE_PREFERENCES: RoutinePreferences = {
+  quietHoursEnabled: false,
+  quietHoursStartHour: 22,
+  quietHoursEndHour: 7,
+  morningBriefHour: 6,
+  morningBriefMinute: 0,
+  replyVerbosity: 'balanced'
+};
+
+function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function normalizeRoutinePreferences(
+  input?: Partial<RoutinePreferences> | null,
+  base: RoutinePreferences = DEFAULT_ROUTINE_PREFERENCES
+): RoutinePreferences {
+  const rawVerb = String(input?.replyVerbosity ?? base.replyVerbosity).toLowerCase();
+  const replyVerbosity: RoutinePreferences['replyVerbosity'] =
+    rawVerb === 'terse' || rawVerb === 'detailed' ? rawVerb : 'balanced';
+  return {
+    quietHoursEnabled:
+      typeof input?.quietHoursEnabled === 'boolean' ? input.quietHoursEnabled : base.quietHoursEnabled,
+    quietHoursStartHour: clampInt(input?.quietHoursStartHour, 0, 23, base.quietHoursStartHour),
+    quietHoursEndHour: clampInt(input?.quietHoursEndHour, 0, 23, base.quietHoursEndHour),
+    morningBriefHour: clampInt(input?.morningBriefHour, 0, 23, base.morningBriefHour),
+    morningBriefMinute: clampInt(input?.morningBriefMinute, 0, 59, base.morningBriefMinute),
+    replyVerbosity
+  };
 }
 
 export interface LocalDateParts {
@@ -174,17 +217,27 @@ function resolveTemporalProfilePath(customBaseDir?: string): { baseDir: string; 
 }
 
 export function saveUserTemporalProfile(
-  input: { timezone?: string; utcOffsetMinutes?: number; source?: string },
+  input: {
+    timezone?: string;
+    utcOffsetMinutes?: number;
+    routinePreferences?: Partial<RoutinePreferences>;
+    source?: string;
+  },
   customBaseDir?: string
 ): UserTemporalProfile | null {
   const tz = typeof input.timezone === 'string' && input.timezone.trim() ? input.timezone.trim() : '';
   const hasOffset = typeof input.utcOffsetMinutes === 'number' && Number.isFinite(input.utcOffsetMinutes);
-  if (!tz && !hasOffset) return null;
+  const hasRoutine = Boolean(input.routinePreferences && typeof input.routinePreferences === 'object');
+  if (!tz && !hasOffset && !hasRoutine) return null;
 
   const existing = loadUserTemporalProfile(customBaseDir);
   const nextProfile: UserTemporalProfile = {
     timezone: tz || existing?.timezone || getDefaultLocalTimezone(),
     utcOffsetMinutes: hasOffset ? input.utcOffsetMinutes : existing?.utcOffsetMinutes,
+    routinePreferences: normalizeRoutinePreferences(
+      input.routinePreferences,
+      existing?.routinePreferences || DEFAULT_ROUTINE_PREFERENCES
+    ),
     updatedAt: new Date().toISOString(),
     source: input.source || 'runtime'
   };
@@ -205,7 +258,10 @@ export function loadUserTemporalProfile(customBaseDir?: string): UserTemporalPro
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     if (parsed && typeof parsed.timezone === 'string' && parsed.timezone.trim()) {
-      return parsed as UserTemporalProfile;
+      return {
+        ...(parsed as UserTemporalProfile),
+        routinePreferences: normalizeRoutinePreferences(parsed.routinePreferences, DEFAULT_ROUTINE_PREFERENCES)
+      };
     }
   } catch {
     // ignore corrupt profile
@@ -215,7 +271,7 @@ export function loadUserTemporalProfile(customBaseDir?: string): UserTemporalPro
 
 export function getEffectiveUserTemporalProfile(
   options: { timezone?: string; utcOffsetMinutes?: number; customBaseDir?: string } = {}
-): { timezone: string; utcOffsetMinutes?: number } {
+): { timezone: string; utcOffsetMinutes?: number; routinePreferences: RoutinePreferences } {
   const stored = loadUserTemporalProfile(options.customBaseDir);
   const explicitTz = typeof options.timezone === 'string' && options.timezone.trim() ? options.timezone.trim() : '';
   const tz =
@@ -228,7 +284,27 @@ export function getEffectiveUserTemporalProfile(
     typeof options.utcOffsetMinutes === 'number' && Number.isFinite(options.utcOffsetMinutes)
       ? options.utcOffsetMinutes
       : stored?.utcOffsetMinutes;
-  return { timezone: tz, utcOffsetMinutes: offset };
+  const routinePreferences = normalizeRoutinePreferences(stored?.routinePreferences, DEFAULT_ROUTINE_PREFERENCES);
+  return { timezone: tz, utcOffsetMinutes: offset, routinePreferences };
+}
+
+export function isWithinQuietHours(
+  nowMs: number,
+  options: { timezone?: string; utcOffsetMinutes?: number; customBaseDir?: string; prefs?: RoutinePreferences } = {}
+): boolean {
+  const eff = getEffectiveUserTemporalProfile(options);
+  const prefs = options.prefs || eff.routinePreferences;
+  if (!prefs.quietHoursEnabled) return false;
+  const start = prefs.quietHoursStartHour;
+  const end = prefs.quietHoursEndHour;
+  if (start === end) return false;
+
+  const localHour = getLocalDateParts(nowMs, eff.timezone, eff.utcOffsetMinutes).hour;
+  if (start < end) {
+    return localHour >= start && localHour < end;
+  }
+  // Overnight wrap (e.g. 22 -> 07)
+  return localHour >= start || localHour < end;
 }
 
 export function getDefaultLocalTimezone(): string {

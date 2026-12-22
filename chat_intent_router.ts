@@ -96,10 +96,25 @@ const DIAGNOSTICS_TRIGGER_REGEX =
   /\b(?:check\s+health|health\s+check|system\s+health|system\s+status|run\s+(?:system\s+)?diagnostics|system\s+diagnostics|check\s+engine\s+health)\b|^diagnostics$/i;
 
 const SELF_IMPROVE_ACTION_REGEX =
-  /\b(?:run\s+(?:a\s+)?self[- ]improvement(?:\s+cycle)?|self[- ]improve\b|rollback\s+self[- ]improvement|revert\s+self[- ]improvement|fix\s+recurring\s+(?:error|errors|failure|failures))\b/i;
+  /\b(?:run\s+(?:a\s+)?self[- ]improvement(?:\s+cycle)?|self[- ]improve\b|self[- ]edit(?:ing)?\b|rollback\s+(?:self[- ]improvement|instruction|prompt)|revert\s+(?:self[- ]improvement|instruction|prompt)|fix\s+recurring\s+(?:error|errors|failure|failures)|(?:propose|edit|update|refine|change|add|approve|apply|reject)\s+(?:a\s+|an\s+|your\s+|my\s+)?(?:system\s+prompt|system\s+instructions?|instructions?|prompt\s+refinement|prompt\s+directive|directive|behavioral\s+rule))\b/i;
 
 const SELF_IMPROVE_INSPECT_REGEX =
-  /\b(?:self[- ]observation|self[- ]evaluation|recurring\s+(?:error|errors|failure|failures)|evaluate\s+(?:errors|failures|self[- ]improvement)|self[- ]improvement\s+(?:status|state|proposals?|history))\b/i;
+  /\b(?:self[- ]observation|self[- ]evaluation|recurring\s+(?:error|errors|failure|failures)|evaluate\s+(?:errors|failures|self[- ]improvement)|self[- ]improvement\s+(?:status|state|proposals?|history)|(?:list|show|review|check)\s+(?:your\s+|pending\s+|active\s+)?(?:instruction|prompt)\s+(?:refinements?|proposals?|directives?|rules?))\b/i;
+
+const EVERYDAY_LIST_REGEX =
+  /\b(?:grocery|groceries|shopping|errands?|packing|check)\s*list\b|\b(?:add|put|check\s+off|uncheck|tick|remove|clear\s+completed|reset|delete|show|list)\b.{0,40}\b(?:list|groceries|errands?|packing)\b|\bmy\s+lists?\b/i;
+
+const ROUTINE_PREFS_REGEX =
+  /\b(?:quiet\s+hours?|do\s+not\s+disturb|\bdnd\b|morning\s+brief(?:ing)?\s+time|reply\s+verbosity|response\s+length|set\s+(?:my\s+)?timezone|change\s+(?:my\s+)?timezone|routine\s+preferences?|be\s+more\s+(?:terse|concise|brief|detailed))\b/i;
+
+const PROACTIVE_TRIGGERS_REGEX =
+  /\b(?:proactive\s+(?:triggers?|pulse|scan|check|background\s+check)|run\s+(?:a\s+)?(?:proactive\s+)?(?:background\s+check|morning\s+scan|repo\s+health\s+check|pulse\s+check)|trigger\s+status)\b/i;
+
+const SWARM_REGEX =
+  /\b(?:worker\s+swarm|swarm\s+(?:run|status|list|cancel)|spin\s+up\s+(?:workers?|subagents?)|run\s+(?:parallel|concurrent|background)\s+workers?)\b/i;
+
+const SANDBOX_REGEX =
+  /\b(?:sandbox\s+(?:run|test|verify|check)|(?:run|test|verify|check)\b.{0,30}\bsandbox\b)\b/i;
 
 const VISION_ANALYSIS_TRIGGER_REGEX =
   /\b(?:analyze\s+(?:this\s+|the\s+)?(?:image|photo|picture|screenshot|diagram|chart|ui|screen)|inspect\s+(?:this\s+|the\s+)?(?:image|photo|picture|screenshot|diagram|chart)|read\s+(?:the\s+)?text\s+(?:in|from|on)\s+(?:this\s+|the\s+)?(?:image|photo|screenshot)|(?:extract|run)\s+ocr|compare\s+(?:these\s+|the\s+)?(?:images?|screenshots?|photos?)|what(?:'s|\s+is)\s+in\s+(?:this|the)\s+(?:image|photo|picture|screenshot)|analyze\s+page\s+media|inspect\s+images?\s+on)\b/i;
@@ -201,6 +216,36 @@ export function classifyChatTurnIntent(
     domains.push('workspace');
     toolNames.add('larua_self_improve');
     toolNames.add('larua_get_diagnostics');
+  }
+
+  if (EVERYDAY_LIST_REGEX.test(normalizedPrompt) || EVERYDAY_LIST_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('task');
+    toolNames.add('larua_manage_list');
+  }
+
+  if (ROUTINE_PREFS_REGEX.test(normalizedPrompt) || ROUTINE_PREFS_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('task');
+    toolNames.add('larua_routine_preferences');
+  }
+
+  if (PROACTIVE_TRIGGERS_REGEX.test(normalizedPrompt) || PROACTIVE_TRIGGERS_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('task');
+    toolNames.add('larua_proactive_triggers');
+  }
+
+  if (SWARM_REGEX.test(normalizedPrompt) || SWARM_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('task');
+    toolNames.add('larua_run_worker_swarm');
+  }
+
+  if (SANDBOX_REGEX.test(normalizedPrompt) || SANDBOX_REGEX.test(prompt)) {
+    isAction = true;
+    domains.push('workspace');
+    toolNames.add('larua_run_sandbox');
   }
 
   if (MEMORY_MUTATION_REGEX.test(normalizedPrompt)) {

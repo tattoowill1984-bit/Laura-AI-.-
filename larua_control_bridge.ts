@@ -4047,10 +4047,168 @@ export const ALLOWED_COMPANION_CHAT_TOOLS = [
   'larua_manage_logistics',
   'larua_nightwatch_investigate',
   'larua_nightwatch_status',
-  'larua_nightwatch_verify_remediation'
+  'larua_nightwatch_verify_remediation',
+  'larua_manage_list',
+  'larua_routine_preferences',
+  'larua_proactive_triggers',
+  'larua_run_worker_swarm',
+  'larua_run_sandbox'
 ] as const;
 
 export const COMPANION_CHAT_TOOL_DECLARATIONS = [
+  {
+    name: 'larua_manage_list',
+    description:
+      'Manage lightweight everyday checklists (groceries, errands, packing, shopping, or general checklists): list_all, get, add, check, uncheck, remove, clear_completed, reset, or delete_list.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          enum: ['list_all', 'get', 'add', 'check', 'uncheck', 'remove', 'clear_completed', 'reset', 'delete_list'],
+          description: 'Checklist operation to perform.'
+        },
+        listName: {
+          type: 'STRING',
+          description: 'List name or slug (e.g. "Groceries", "Weekend Packing", "Errands").'
+        },
+        category: {
+          type: 'STRING',
+          enum: ['groceries', 'errands', 'packing', 'shopping', 'checklist'],
+          description: 'Optional list category when creating a new list.'
+        },
+        items: {
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+          description: 'Items to add when action is "add".'
+        },
+        item: {
+          type: 'STRING',
+          description: 'Single item ID or text to check, uncheck, or remove.'
+        }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'larua_routine_preferences',
+    description:
+      'Read or update the owner routine preferences: timezone, quiet hours (start/end hour & enabled flag), morning briefing hour/minute, and reply verbosity (terse/balanced/detailed).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          enum: ['get', 'update'],
+          description: 'Read current preferences or update them.'
+        },
+        timezone: { type: 'STRING', description: 'IANA timezone (e.g. "America/Los_Angeles").' },
+        quietHoursEnabled: { type: 'BOOLEAN', description: 'Suppress non-critical proactive alerts during quiet hours.' },
+        quietHoursStartHour: { type: 'INTEGER', description: 'Local hour (0-23) when quiet hours begin.' },
+        quietHoursEndHour: { type: 'INTEGER', description: 'Local hour (0-23) when quiet hours end.' },
+        morningBriefHour: { type: 'INTEGER', description: 'Local hour (0-23) for morning scan window.' },
+        morningBriefMinute: { type: 'INTEGER', description: 'Local minute (0-59) for morning scan window.' },
+        replyVerbosity: {
+          type: 'STRING',
+          enum: ['terse', 'balanced', 'detailed'],
+          description: 'Preferred assistant reply length.'
+        }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'larua_proactive_triggers',
+    description:
+      'Check status of or run scheduled proactive pulse checks (morning_scan, repo_health_monitor, quiet_schedule_checkin). Respects quiet hours and morning briefing time.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          enum: ['status', 'run'],
+          description: 'Inspect trigger status or run checks now.'
+        },
+        forceAll: {
+          type: 'BOOLEAN',
+          description: 'If true, bypass window gating and quiet hours for an immediate manual run.'
+        },
+        includeTriggers: {
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+          description: 'Optional subset: morning_scan, repo_health_monitor, quiet_schedule_checkin.'
+        }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'larua_run_worker_swarm',
+    description:
+      'Launch, inspect, list, or cancel concurrent background worker swarm runs (code_auditor, document_synthesizer, research_hound, workspace_checker).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          enum: ['start', 'status', 'list', 'cancel'],
+          description: 'Swarm operation to execute.'
+        },
+        runId: { type: 'STRING', description: 'Swarm run ID for status or cancel.' },
+        objective: { type: 'STRING', description: 'Overall goal when starting a swarm run.' },
+        workers: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              role: {
+                type: 'STRING',
+                enum: ['code_auditor', 'document_synthesizer', 'research_hound', 'workspace_checker']
+              },
+              title: { type: 'STRING' },
+              query: { type: 'STRING' },
+              targetPaths: { type: 'ARRAY', items: { type: 'STRING' } },
+              allowWeb: { type: 'BOOLEAN' }
+            },
+            required: ['role', 'title']
+          },
+          description: 'Worker specifications when action is "start".'
+        },
+        maxConcurrency: { type: 'INTEGER', description: 'Concurrent workers limit (1-4, default 3).' },
+        waitForCompletion: { type: 'BOOLEAN', description: 'Wait for workers to finish before returning.' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'larua_run_sandbox',
+    description:
+      'Run an isolated temp-directory verification command against target workspace files with bounded failure diagnosis and optional safe promotion only when explicit owner approval is provided.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        targetFiles: {
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+          description: 'Relative workspace file paths to copy into the isolated sandbox.'
+        },
+        command: {
+          type: 'STRING',
+          enum: ['node', 'npm', 'npx', 'tsx'],
+          description: 'Allowlisted binary to run inside the sandbox.'
+        },
+        args: {
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+          description: 'Arguments passed to the sandbox command.'
+        },
+        timeoutMs: { type: 'INTEGER', description: 'Command timeout in ms (1000-60000).' },
+        maxIterations: { type: 'INTEGER', description: 'Max bounded self-correction iterations (1-3).' },
+        promoteOnSuccess: { type: 'BOOLEAN', description: 'Promote verified files back only if explicitly approved.' }
+      },
+      required: ['targetFiles', 'command', 'args']
+    }
+  },
   {
     name: 'larua_create_reminder',
     description: 'Create and persist a durable reminder from natural language ("Remind me in 20 minutes...") or explicit title + ISO dueAt timestamp.',
@@ -4743,13 +4901,14 @@ export const SELF_IMPROVEMENT_TOOL_DECLARATIONS = [
   {
     name: 'larua_self_improve',
     description:
-      'Run or inspect LARUA 5-stage Self-Improvement engine (1. self_observation -> 2. self_evaluation with explicit no_change restraint -> 3. improvement_proposal -> 4. controlled_modification with snapshots -> 5. independent_verification and automatic regression rollback). Never touches Nightwatch or protected auth/policy files.',
+      'Run or inspect LARUA controlled self-editing & 5-stage Self-Improvement engine: code/policy improvements (with snapshots, verification, and rollback) AND versioned system-instruction refinements (propose_instruction -> owner review -> approve_instruction / reject_instruction -> rollback_instruction). Never touches Nightwatch or protected auth/policy/credential files.',
     parameters: {
       type: 'OBJECT',
       properties: {
         action: {
           type: 'STRING',
-          description: 'One of: status, observe, evaluate, run_cycle, rollback.'
+          description:
+            'One of: status, observe, evaluate, run_cycle, rollback, list_instructions, propose_instruction, approve_instruction, reject_instruction, rollback_instruction.'
         },
         targetSignature: {
           type: 'STRING',
@@ -4766,6 +4925,31 @@ export const SELF_IMPROVEMENT_TOOL_DECLARATIONS = [
         cycleId: {
           type: 'STRING',
           description: 'Self-improvement cycle ID to revert (required for rollback).'
+        },
+        instructionId: {
+          type: 'STRING',
+          description: 'Instruction refinement ID (required for approve_instruction, reject_instruction, rollback_instruction).'
+        },
+        title: {
+          type: 'STRING',
+          description: 'Short title for propose_instruction.'
+        },
+        directive: {
+          type: 'STRING',
+          description: 'Exact instruction/prompt refinement text for propose_instruction.'
+        },
+        rationale: {
+          type: 'STRING',
+          description: 'Brief reason for proposing the instruction refinement.'
+        },
+        scope: {
+          type: 'STRING',
+          enum: ['all', 'chat', 'telegram'],
+          description: 'Where the instruction refinement applies (default "all").'
+        },
+        reason: {
+          type: 'STRING',
+          description: 'Optional reason when rejecting an instruction refinement.'
         }
       },
       required: ['action']
@@ -6539,10 +6723,320 @@ export async function dispatchCompanionChatTool(
           return { success: true, data: { cycle } };
         }
 
+        if (action === 'list_instructions') {
+          const ins = await import('./instruction_refinements.js');
+          const records = ins.listInstructionRefinements({ customBaseDir: baseDir });
+          return {
+            success: true,
+            data: {
+              instructions: records,
+              pendingCount: records.filter((r) => r.status === 'pending_review').length,
+              activeCount: records.filter((r) => r.status === 'active').length
+            }
+          };
+        }
+
+        if (action === 'propose_instruction') {
+          const title = typeof args.title === 'string' ? args.title.trim() : '';
+          const directive = typeof args.directive === 'string' ? args.directive.trim() : '';
+          if (!title || !directive) {
+            return {
+              success: false,
+              error: 'INVALID_ARGUMENTS: Both "title" and "directive" are required for propose_instruction.'
+            };
+          }
+          const ins = await import('./instruction_refinements.js');
+          const res = ins.proposeInstructionRefinement(
+            {
+              title,
+              directive,
+              rationale: typeof args.rationale === 'string' ? args.rationale : undefined,
+              scope: typeof args.scope === 'string' ? args.scope : 'all',
+              proposedBy: options?.source || clientIdentity
+            },
+            baseDir
+          );
+          return res.allowed
+            ? { success: true, data: res }
+            : {
+                success: false,
+                error: `POLICY_DENIED: ${res.record.boundaryBlockReason || 'Blocked by immutable safety guardrails.'}`,
+                data: res
+              };
+        }
+
+        if (action === 'approve_instruction') {
+          const id = typeof args.instructionId === 'string' ? args.instructionId.trim() : '';
+          if (!id) {
+            return { success: false, error: 'INVALID_ARGUMENTS: "instructionId" is required for approve_instruction.' };
+          }
+          const ins = await import('./instruction_refinements.js');
+          const res = ins.approveInstructionRefinement(id, {
+            approvedBy: clientIdentity,
+            authorizedByOwner: Boolean(options?.authorizedByUser || options?.explicitStepApproval),
+            customBaseDir: baseDir
+          });
+          return res.success
+            ? { success: true, data: { instruction: res.record } }
+            : { success: false, error: res.error || 'Failed to approve instruction refinement' };
+        }
+
+        if (action === 'reject_instruction') {
+          const id = typeof args.instructionId === 'string' ? args.instructionId.trim() : '';
+          if (!id) {
+            return { success: false, error: 'INVALID_ARGUMENTS: "instructionId" is required for reject_instruction.' };
+          }
+          const ins = await import('./instruction_refinements.js');
+          const res = ins.rejectInstructionRefinement(id, {
+            reason: typeof args.reason === 'string' ? args.reason : undefined,
+            actor: clientIdentity,
+            customBaseDir: baseDir
+          });
+          return res.success
+            ? { success: true, data: { instruction: res.record } }
+            : { success: false, error: res.error || 'Failed to reject instruction refinement' };
+        }
+
+        if (action === 'rollback_instruction') {
+          const id = typeof args.instructionId === 'string' ? args.instructionId.trim() : '';
+          if (!id) {
+            return { success: false, error: 'INVALID_ARGUMENTS: "instructionId" is required for rollback_instruction.' };
+          }
+          const ins = await import('./instruction_refinements.js');
+          const res = ins.rollbackInstructionRefinement(id, {
+            actor: clientIdentity,
+            authorizedByOwner: Boolean(options?.authorizedByUser || options?.explicitStepApproval),
+            customBaseDir: baseDir
+          });
+          return res.success
+            ? { success: true, data: { instruction: res.record } }
+            : { success: false, error: res.error || 'Failed to roll back instruction refinement' };
+        }
+
         return {
           success: false,
-          error: 'INVALID_ARGUMENTS: action must be status, observe, evaluate, run_cycle, or rollback'
+          error:
+            'INVALID_ARGUMENTS: action must be status, observe, evaluate, run_cycle, rollback, list_instructions, propose_instruction, approve_instruction, reject_instruction, or rollback_instruction'
         };
+      }
+
+      case 'larua_manage_list': {
+        const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+        const listName = typeof args.listName === 'string' ? args.listName.trim() : '';
+        const baseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+        const lists = await import('./everyday_lists.js');
+
+        if (action === 'list_all') {
+          const all = lists.listAllEverydayLists(baseDir);
+          return { success: true, data: { lists: all, count: all.length } };
+        }
+        if (!listName) {
+          return { success: false, error: 'INVALID_ARGUMENTS: "listName" is required for this list action' };
+        }
+        if (action === 'get') {
+          const found = lists.getEverydayList(listName, baseDir);
+          return found
+            ? { success: true, data: { list: found } }
+            : { success: false, error: `LIST_NOT_FOUND: No list matching "${listName}"` };
+        }
+        if (action === 'add') {
+          const items = Array.isArray(args.items)
+            ? args.items.map((x: any) => String(x || '')).filter(Boolean)
+            : typeof args.item === 'string' && args.item.trim()
+            ? [args.item.trim()]
+            : [];
+          if (items.length === 0) {
+            return { success: false, error: 'INVALID_ARGUMENTS: Provide "items" array or "item" string' };
+          }
+          const res = lists.addItemsToEverydayList(listName, items, {
+            category: typeof args.category === 'string' ? args.category : undefined,
+            customBaseDir: baseDir
+          });
+          return { success: true, data: res };
+        }
+        if (action === 'check' || action === 'uncheck') {
+          const item = typeof args.item === 'string' ? args.item.trim() : '';
+          if (!item) {
+            return { success: false, error: 'INVALID_ARGUMENTS: "item" is required for check/uncheck' };
+          }
+          const res = lists.setEverydayListItemDone(listName, item, action === 'check', baseDir);
+          return res.list
+            ? { success: true, data: res }
+            : { success: false, error: `LIST_NOT_FOUND: No list matching "${listName}"` };
+        }
+        if (action === 'remove') {
+          const item = typeof args.item === 'string' ? args.item.trim() : '';
+          if (!item) {
+            return { success: false, error: 'INVALID_ARGUMENTS: "item" is required for remove' };
+          }
+          const res = lists.removeItemFromEverydayList(listName, item, baseDir);
+          return res.list
+            ? { success: true, data: res }
+            : { success: false, error: `LIST_NOT_FOUND: No list matching "${listName}"` };
+        }
+        if (action === 'clear_completed') {
+          const res = lists.clearCompletedEverydayListItems(listName, baseDir);
+          return res.list
+            ? { success: true, data: res }
+            : { success: false, error: `LIST_NOT_FOUND: No list matching "${listName}"` };
+        }
+        if (action === 'reset') {
+          const res = lists.resetEverydayList(listName, baseDir);
+          return res
+            ? { success: true, data: { list: res } }
+            : { success: false, error: `LIST_NOT_FOUND: No list matching "${listName}"` };
+        }
+        if (action === 'delete_list') {
+          const deleted = lists.deleteEverydayList(listName, baseDir);
+          return { success: deleted, data: { deleted, listName } };
+        }
+        return {
+          success: false,
+          error: 'INVALID_ARGUMENTS: action must be list_all, get, add, check, uncheck, remove, clear_completed, reset, or delete_list'
+        };
+      }
+
+      case 'larua_routine_preferences': {
+        const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : 'get';
+        const baseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+        const temporal = await import('./temporal_context.js');
+        if (action === 'get') {
+          const effective = temporal.getEffectiveUserTemporalProfile({ customBaseDir: baseDir });
+          return { success: true, data: effective };
+        }
+        if (action === 'update') {
+          const routinePatch: Record<string, any> = {};
+          if (typeof args.quietHoursEnabled === 'boolean') routinePatch.quietHoursEnabled = args.quietHoursEnabled;
+          if (typeof args.quietHoursStartHour === 'number') routinePatch.quietHoursStartHour = args.quietHoursStartHour;
+          if (typeof args.quietHoursEndHour === 'number') routinePatch.quietHoursEndHour = args.quietHoursEndHour;
+          if (typeof args.morningBriefHour === 'number') routinePatch.morningBriefHour = args.morningBriefHour;
+          if (typeof args.morningBriefMinute === 'number') routinePatch.morningBriefMinute = args.morningBriefMinute;
+          if (typeof args.replyVerbosity === 'string') routinePatch.replyVerbosity = args.replyVerbosity;
+
+          const saved = temporal.saveUserTemporalProfile(
+            {
+              timezone: typeof args.timezone === 'string' ? args.timezone : undefined,
+              routinePreferences: Object.keys(routinePatch).length > 0 ? routinePatch : undefined,
+              source: options?.source || 'larua-chat-companion'
+            },
+            baseDir
+          );
+          const effective = temporal.getEffectiveUserTemporalProfile({ customBaseDir: baseDir });
+          return { success: true, data: { saved: Boolean(saved), ...effective } };
+        }
+        return { success: false, error: 'INVALID_ARGUMENTS: action must be get or update' };
+      }
+
+      case 'larua_proactive_triggers': {
+        const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : 'status';
+        const baseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+        const exec = await import('./autonomous_executive.js');
+        if (action === 'status') {
+          return { success: true, data: exec.getProactiveTriggerStatus(baseDir) };
+        }
+        if (action === 'run') {
+          const allowedKinds = new Set(['morning_scan', 'repo_health_monitor', 'quiet_schedule_checkin']);
+          const includeTriggers = Array.isArray(args.includeTriggers)
+            ? args.includeTriggers
+                .map((k: any) => String(k || '').trim())
+                .filter((k: string) => allowedKinds.has(k))
+            : undefined;
+          const res = exec.runProactiveScheduledTriggers({
+            customBaseDir: baseDir,
+            customRoot: options?.customRoot,
+            forceAll: Boolean(args.forceAll),
+            includeTriggers: includeTriggers && includeTriggers.length > 0 ? (includeTriggers as any) : undefined
+          });
+          return { success: true, data: res };
+        }
+        return { success: false, error: 'INVALID_ARGUMENTS: action must be status or run' };
+      }
+
+      case 'larua_run_worker_swarm': {
+        const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+        const baseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+        const swarm = await import('./worker_swarm.js');
+        if (action === 'list') {
+          const runs = swarm.listSwarmRuns({ customBaseDir: baseDir, customRoot: options?.customRoot, limit: 20 });
+          return { success: true, data: { runs, count: runs.length } };
+        }
+        if (action === 'status') {
+          const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
+          if (!runId) return { success: false, error: 'INVALID_ARGUMENTS: "runId" is required for status' };
+          const run = swarm.getSwarmRun(runId, { customBaseDir: baseDir, customRoot: options?.customRoot });
+          return run
+            ? { success: true, data: { run } }
+            : { success: false, error: `SWARM_RUN_NOT_FOUND: ${runId}` };
+        }
+        if (action === 'cancel') {
+          const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
+          if (!runId) return { success: false, error: 'INVALID_ARGUMENTS: "runId" is required for cancel' };
+          const cancelled = swarm.cancelSwarmRun(runId, { customBaseDir: baseDir, customRoot: options?.customRoot });
+          return { success: cancelled, data: { cancelled, runId } };
+        }
+        if (action === 'start') {
+          const workers = Array.isArray(args.workers) ? args.workers : [];
+          if (workers.length === 0) {
+            return { success: false, error: 'INVALID_ARGUMENTS: "workers" must be a non-empty array' };
+          }
+          const run = await swarm.startSwarmRun({
+            objective: typeof args.objective === 'string' ? args.objective : 'Background multi-worker analysis',
+            workers,
+            maxConcurrency: typeof args.maxConcurrency === 'number' ? args.maxConcurrency : 3,
+            waitForCompletion: Boolean(args.waitForCompletion),
+            customBaseDir: baseDir,
+            customRoot: options?.customRoot
+          });
+          return { success: true, data: { run } };
+        }
+        return { success: false, error: 'INVALID_ARGUMENTS: action must be start, status, list, or cancel' };
+      }
+
+      case 'larua_run_sandbox': {
+        const targetFiles = Array.isArray(args.targetFiles)
+          ? args.targetFiles.map((x: any) => String(x || '').trim()).filter(Boolean)
+          : [];
+        const command = typeof args.command === 'string' ? args.command.trim() : '';
+        const cmdArgs = Array.isArray(args.args) ? args.args.map((x: any) => String(x ?? '')) : [];
+        if (targetFiles.length === 0 || !['node', 'npm', 'npx', 'tsx'].includes(command)) {
+          return {
+            success: false,
+            error: 'INVALID_ARGUMENTS: Provide targetFiles array and allowlisted command (node, npm, npx, tsx)'
+          };
+        }
+        const baseDir =
+          options?.customBaseDir ||
+          (options?.customRoot ? path.join(options.customRoot, '.sovereign_state') : undefined);
+        const { runSandboxedSelfCorrection } = await import('./sandbox_runner.js');
+        const result = await runSandboxedSelfCorrection({
+          targetFiles,
+          verifyCommand: {
+            command: command as 'node' | 'npm' | 'npx' | 'tsx',
+            args: cmdArgs,
+            timeoutMs:
+              typeof args.timeoutMs === 'number'
+                ? Math.max(1000, Math.min(args.timeoutMs, 60_000))
+                : undefined
+          },
+          maxIterations:
+            typeof args.maxIterations === 'number'
+              ? Math.max(1, Math.min(Math.round(args.maxIterations), 3))
+              : 1,
+          promoteOnSuccess: Boolean(args.promoteOnSuccess && options?.explicitStepApproval),
+          explicitApproval: Boolean(options?.explicitStepApproval),
+          customRoot: options?.customRoot,
+          customBaseDir: baseDir,
+          actor: clientIdentity
+        });
+        return { success: true, data: result };
       }
 
       default:

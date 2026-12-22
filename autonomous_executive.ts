@@ -69,7 +69,9 @@ import {
 import { setWorkingMemory } from './unified_memory_service.js';
 import {
   buildSituationalDecisionContext,
-  getEffectiveUserTemporalProfile
+  getEffectiveUserTemporalProfile,
+  getLocalDateParts,
+  isWithinQuietHours
 } from './temporal_context.js';
 import {
   loadBoundedTasks,
@@ -1383,7 +1385,19 @@ export function runProactiveScheduledTriggers(options: {
     utcOffsetMinutes: options.utcOffsetMinutes,
     customBaseDir: options.customBaseDir
   });
-  const localClock = getLocalClockForOffset(nowMs, tzProfile.utcOffsetMinutes);
+  const localParts = getLocalDateParts(nowMs, tzProfile.timezone, tzProfile.utcOffsetMinutes);
+  const localClock = {
+    localHour: localParts.hour,
+    localDateKey: `${localParts.year}-${String(localParts.month).padStart(2, '0')}-${String(localParts.day).padStart(2, '0')}`
+  };
+  const morningStartHour = tzProfile.routinePreferences.morningBriefHour;
+  const quietNow =
+    !options.forceAll &&
+    isWithinQuietHours(nowMs, {
+      timezone: tzProfile.timezone,
+      utcOffsetMinutes: tzProfile.utcOffsetMinutes,
+      prefs: tzProfile.routinePreferences
+    });
   const allowedSet = options.includeTriggers ? new Set(options.includeTriggers) : null;
   const triggerState = loadProactiveTriggerState(options.customBaseDir);
   const outcomes: ProactiveTriggerOutcome[] = [];
@@ -1392,18 +1406,20 @@ export function runProactiveScheduledTriggers(options: {
 
   const shouldRunKind = (kind: ProactiveTriggerKind) => !allowedSet || allowedSet.has(kind);
 
-  // 1. Morning Scan (once per local day >= 6am unless forceAll)
+  // 1. Morning Scan (once per local day >= routine morningBriefHour unless forceAll)
   if (shouldRunKind('morning_scan')) {
     const windowBucket = `morning:${localClock.localDateKey}`;
-    const isMorningWindow = options.forceAll || localClock.localHour >= 6;
+    const isMorningWindow = options.forceAll || localClock.localHour >= morningStartHour;
     if (!isMorningWindow) {
+      const hh = String(morningStartHour).padStart(2, '0');
+      const mm = String(tzProfile.routinePreferences.morningBriefMinute).padStart(2, '0');
       outcomes.push({
         kind: 'morning_scan',
         ran: false,
         skippedWindow: true,
         needsAttention: false,
         surfaced: false,
-        summary: 'Waiting for morning window (06:00 local).',
+        summary: `Waiting for morning window (${hh}:${mm} local).`,
         findings: [],
         checkedAt,
         windowBucket
@@ -1462,13 +1478,17 @@ export function runProactiveScheduledTriggers(options: {
         }
 
         const needsAttention = findings.length > 0;
+        const severity: 'critical' | 'attention' = openIncidents.some((i) => i.authorityTier === 'critical')
+          ? 'critical'
+          : 'attention';
+        const deferredByQuietHours = quietNow && severity !== 'critical';
         let surfaced = false;
-        if (needsAttention) {
+        if (needsAttention && !deferredByQuietHours) {
           const noticeRes = publishAssistantNotice(
             {
               dedupeKey: `proactive:morning_scan:${localClock.localDateKey}`,
               category: 'proactive_deliverable',
-              severity: openIncidents.some((i) => i.authorityTier === 'critical') ? 'critical' : 'attention',
+              severity,
               title: `Morning Scan (${localClock.localDateKey})`,
               summary: findings.join(' • '),
               sourceModule: 'autonomous_executive.morning_scan'
@@ -1481,13 +1501,18 @@ export function runProactiveScheduledTriggers(options: {
             publishedNotices.push(noticeRes.notice);
           }
         }
+        const summary = needsAttention
+          ? deferredByQuietHours
+            ? `${findings.join(' • ')} (deferred during quiet hours)`
+            : findings.join(' • ')
+          : 'Quiet morning — nothing needs attention.';
         if (!options.forceAll) {
           recordScheduledExecutionOutcome({
             jobKind: 'morning_scan',
             targetKey: localClock.localDateKey,
             windowBucket: claim.windowBucket,
             status: 'completed',
-            summary: needsAttention ? findings.join('; ') : 'Quiet morning — nothing needs attention.',
+            summary,
             customBaseDir: options.customBaseDir
           });
         }
@@ -1497,7 +1522,7 @@ export function runProactiveScheduledTriggers(options: {
           skippedWindow: false,
           needsAttention,
           surfaced,
-          summary: needsAttention ? findings.join(' • ') : 'Quiet morning — nothing needs attention.',
+          summary,
           findings,
           checkedAt,
           windowBucket: claim.windowBucket
@@ -1570,13 +1595,17 @@ export function runProactiveScheduledTriggers(options: {
       }
 
       const needsAttention = findings.length > 0;
+      const severity: 'critical' | 'attention' = unresolvedIncidents.some((i) => i.authorityTier === 'critical')
+        ? 'critical'
+        : 'attention';
+      const deferredByQuietHours = quietNow && severity !== 'critical';
       let surfaced = false;
-      if (needsAttention) {
+      if (needsAttention && !deferredByQuietHours) {
         const noticeRes = publishAssistantNotice(
           {
             dedupeKey: `proactive:repo_health:${findings.join('|').slice(0, 80)}`,
             category: 'error_pattern',
-            severity: unresolvedIncidents.some((i) => i.authorityTier === 'critical') ? 'critical' : 'attention',
+            severity,
             title: 'Repo / Runtime Health Needs Attention',
             summary: findings.join(' • '),
             sourceModule: 'autonomous_executive.repo_health_monitor'
@@ -1589,12 +1618,17 @@ export function runProactiveScheduledTriggers(options: {
           publishedNotices.push(noticeRes.notice);
         }
       }
+      const summary = needsAttention
+        ? deferredByQuietHours
+          ? `${findings.join(' • ')} (deferred during quiet hours)`
+          : findings.join(' • ')
+        : 'Repo health nominal — nothing surfaced.';
       if (!options.forceAll) {
         recordScheduledExecutionOutcome({
           jobKind: 'repo_health_monitor',
           windowBucket: claim.windowBucket,
           status: 'completed',
-          summary: needsAttention ? findings.join('; ') : 'Repo health nominal.',
+          summary,
           customBaseDir: options.customBaseDir
         });
       }
@@ -1604,7 +1638,7 @@ export function runProactiveScheduledTriggers(options: {
         skippedWindow: false,
         needsAttention,
         surfaced,
-        summary: needsAttention ? findings.join(' • ') : 'Repo health nominal — nothing surfaced.',
+        summary,
         findings,
         checkedAt,
         windowBucket: claim.windowBucket
@@ -1657,13 +1691,19 @@ export function runProactiveScheduledTriggers(options: {
       }
 
       const needsAttention = findings.length > 0;
+      const severity: 'critical' | 'attention' = conflicts.some(
+        (c) => c.severity === 'critical' && c.type === 'overlap'
+      )
+        ? 'critical'
+        : 'attention';
+      const deferredByQuietHours = quietNow && severity !== 'critical';
       let surfaced = false;
-      if (needsAttention) {
+      if (needsAttention && !deferredByQuietHours) {
         const noticeRes = publishAssistantNotice(
           {
             dedupeKey: `proactive:schedule:${upcomingSoon.map((r) => r.id).join(',')}:${conflicts.length}`,
             category: 'reminder_due',
-            severity: conflicts.some((c) => c.severity === 'critical') ? 'critical' : 'attention',
+            severity,
             title: 'Quiet Schedule Check-In',
             summary: findings.join(' • '),
             sourceModule: 'autonomous_executive.quiet_schedule_checkin'
@@ -1676,12 +1716,17 @@ export function runProactiveScheduledTriggers(options: {
           publishedNotices.push(noticeRes.notice);
         }
       }
+      const summary = needsAttention
+        ? deferredByQuietHours
+          ? `${findings.join(' • ')} (deferred during quiet hours)`
+          : findings.join(' • ')
+        : 'Schedule clear for next 60m — stayed silent.';
       if (!options.forceAll) {
         recordScheduledExecutionOutcome({
           jobKind: 'quiet_schedule_checkin',
           windowBucket: claim.windowBucket,
           status: 'completed',
-          summary: needsAttention ? findings.join('; ') : 'Schedule clear for the next 60 minutes.',
+          summary,
           customBaseDir: options.customBaseDir
         });
       }
@@ -1691,7 +1736,7 @@ export function runProactiveScheduledTriggers(options: {
         skippedWindow: false,
         needsAttention,
         surfaced,
-        summary: needsAttention ? findings.join(' • ') : 'Schedule clear for next 60m — stayed silent.',
+        summary,
         findings,
         checkedAt,
         windowBucket: claim.windowBucket

@@ -15,11 +15,20 @@ const RECENT_CLIENT_ERROR_WINDOW_MS = 60_000;
 const recentClientErrorTimestamps = new Map<string, number>();
 let listenersInstalled = false;
 
+function isBenignDevHmrError(message: string, stack?: string): boolean {
+  const s = String(stack || '');
+  const m = String(message || '');
+  const isViteClient = /\/@vite\/client\b|vite\/dist\/client/i.test(s) || /\[vite\]/i.test(m);
+  const isHmrSocketClose = /websocket closed without opened|failed to connect to websocket|hmr/i.test(m);
+  return isViteClient && isHmrSocketClose;
+}
+
 export function reportClientError(payload: ClientErrorTelemetryPayload): void {
   try {
     if (typeof window === 'undefined' || typeof fetch !== 'function') return;
     const message = String(payload?.message || '').trim().slice(0, 500);
     if (!message) return;
+    if (isBenignDevHmrError(message, payload?.stack)) return;
 
     const component = String(payload?.component || 'BrowserUI').trim().slice(0, 100);
     const dedupKey = `${component}|${message.slice(0, 160)}`;

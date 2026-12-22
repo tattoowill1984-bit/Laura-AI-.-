@@ -301,10 +301,12 @@ export function getCommunicationProviderStatus(customBaseDir?: string): Communic
 export function upsertContact(
   input: {
     name?: string;
+    nickname?: string;
     email?: string;
     phone?: string;
     telegramChatId?: string;
     relationship?: string;
+    importantDates?: Array<{ label: string; date: string }>;
     notes?: string;
     incrementInteraction?: boolean;
   },
@@ -338,7 +340,20 @@ export function upsertContact(
     if (normTelegram && !existing.telegramChatId) {
       existing.telegramChatId = normTelegram;
     }
+    if (input.nickname) existing.nickname = input.nickname.trim().slice(0, 60);
     if (input.relationship) existing.relationship = input.relationship.trim();
+    if (Array.isArray(input.importantDates) && input.importantDates.length > 0) {
+      const merged = [...(existing.importantDates || [])];
+      for (const d of input.importantDates) {
+        const label = String(d?.label || '').trim().slice(0, 60);
+        const date = String(d?.date || '').trim().slice(0, 40);
+        if (!label || !date) continue;
+        const idx = merged.findIndex((m) => m.label.toLowerCase() === label.toLowerCase());
+        if (idx >= 0) merged[idx] = { label, date };
+        else merged.push({ label, date });
+      }
+      existing.importantDates = merged.slice(0, 12);
+    }
     if (input.notes) existing.notes = sanitizeCredentialText(input.notes).slice(0, 400);
     if (input.incrementInteraction) {
       existing.interactionCount += 1;
@@ -352,10 +367,19 @@ export function upsertContact(
   const created: AssistantContact = {
     id: `cnt_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
     name: cleanName || normEmail || normPhone || normTelegram || 'Unnamed Contact',
+    ...(input.nickname ? { nickname: input.nickname.trim().slice(0, 60) } : {}),
     emails: normEmail ? [normEmail] : [],
     phones: normPhone ? [normPhone] : [],
     ...(normTelegram ? { telegramChatId: normTelegram } : {}),
     relationship: input.relationship?.trim(),
+    ...(Array.isArray(input.importantDates) && input.importantDates.length > 0
+      ? {
+          importantDates: input.importantDates
+            .map((d) => ({ label: String(d?.label || '').trim().slice(0, 60), date: String(d?.date || '').trim().slice(0, 40) }))
+            .filter((d) => d.label && d.date)
+            .slice(0, 12)
+        }
+      : {}),
     notes: input.notes ? sanitizeCredentialText(input.notes).slice(0, 400) : undefined,
     lastContactAt: input.incrementInteraction ? now : undefined,
     interactionCount: input.incrementInteraction ? 1 : 0,
@@ -380,10 +404,12 @@ export function findContacts(query: string, customBaseDir?: string): AssistantCo
   return all.filter(
     (c) =>
       c.name.toLowerCase().includes(q) ||
+      (c.nickname && c.nickname.toLowerCase().includes(q)) ||
       c.emails.some((e) => e.toLowerCase().includes(q)) ||
       c.phones.some((p) => p.includes(q) || (normPhone ? p === normPhone : false)) ||
       (c.telegramChatId && (c.telegramChatId.toLowerCase().includes(q) || (normTg ? c.telegramChatId === normTg : false))) ||
-      (c.relationship && c.relationship.toLowerCase().includes(q))
+      (c.relationship && c.relationship.toLowerCase().includes(q)) ||
+      (c.importantDates || []).some((d) => d.label.toLowerCase().includes(q) || d.date.toLowerCase().includes(q))
   );
 }
 

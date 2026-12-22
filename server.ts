@@ -104,6 +104,23 @@ import {
 import { runSandboxedSelfCorrection } from './sandbox_runner';
 import { cancelSwarmRun, getSwarmRun, listSwarmRuns, startSwarmRun } from './worker_swarm';
 import {
+  addItemsToEverydayList,
+  clearCompletedEverydayListItems,
+  deleteEverydayList,
+  listAllEverydayLists,
+  removeItemFromEverydayList,
+  resetEverydayList,
+  setEverydayListItemDone
+} from './everyday_lists';
+import {
+  approveInstructionRefinement,
+  buildInstructionRefinementsPromptBlock,
+  listInstructionRefinements,
+  proposeInstructionRefinement,
+  rejectInstructionRefinement,
+  rollbackInstructionRefinement
+} from './instruction_refinements';
+import {
   loadKnowledgeBase,
   getWorkingMemory,
   updateWorkingMemory,
@@ -273,7 +290,8 @@ import {
   getOverdueReminders,
   deleteReminder,
   runReminderMonitorTick,
-  registerReminderTriggeredListener
+  registerReminderTriggeredListener,
+  applyQuickReminderReplyAction
 } from './reminders_engine';
 import {
   getOrCreateVapidKeys,
@@ -770,6 +788,17 @@ async function handleInboundTelegramMessage(msg: TelegramInboundMessage): Promis
     }
 
     if (!hasAttachments && trimmed) {
+      const quickReply = applyQuickReminderReplyAction(trimmed);
+      if (quickReply.handled) {
+        await sendTelegramBotMessage({
+          chatId: msg.chatId,
+          text: `✓ ${quickReply.message}`
+        });
+        return;
+      }
+    }
+
+    if (!hasAttachments && trimmed) {
       const parsedReminder = parseNaturalLanguageReminder(
         trimmed,
         profile.timezone,
@@ -801,6 +830,8 @@ async function handleInboundTelegramMessage(msg: TelegramInboundMessage): Promis
       .map((r) => `- ${r.title} (${r.status}, due ${r.dueAt})`)
       .join('\n');
     const nowLocal = formatInTimezone(Date.now(), profile.timezone, profile.utcOffsetMinutes);
+    const tgVerbosity = profile.routinePreferences?.replyVerbosity || 'balanced';
+    const tgRefinementsBlock = buildInstructionRefinementsPromptBlock('telegram');
 
     const turn = await executeSwappableReasoningTurn({
       prompt: trimmed || 'Please inspect this attached image.',
@@ -809,9 +840,11 @@ async function handleInboundTelegramMessage(msg: TelegramInboundMessage): Promis
       systemInstructionOverride: [
         'You are Larua AI responding directly to the owner over Telegram.',
         `Current local time (${profile.timezone}): ${nowLocal}.`,
+        `Preferred reply verbosity: ${tgVerbosity} (${tgVerbosity === 'terse' ? 'keep replies very short and direct' : tgVerbosity === 'detailed' ? 'provide thorough context and clear steps' : 'be concise yet complete'}).`,
         activeReminders ? `Active reminders:\n${activeReminders}` : 'Active reminders: none.',
-        'Be concise, helpful, practical, and honest about what actions were or were not taken.'
-      ].join('\n\n')
+        tgRefinementsBlock,
+        'Be practical and honest about what actions were or were not taken.'
+      ].filter(Boolean).join('\n\n')
     });
 
     const replyText = (turn.responseText || '').trim();
@@ -2087,6 +2120,15 @@ async function startServer() {
 
       const activeStandingPolicy = loadStandingPermissionPolicy();
       const handsOffModeEnabled = activeStandingPolicy.handsOffMode !== false;
+      const effectiveRoutineProfile = getEffectiveUserTemporalProfile();
+      const replyVerbosity = effectiveRoutineProfile.routinePreferences.replyVerbosity;
+      const verbosityInstruction =
+        replyVerbosity === 'terse'
+          ? 'Keep responses crisp, direct, and concise unless the user explicitly asks for deep detail.'
+          : replyVerbosity === 'detailed'
+          ? 'Provide thorough explanations, reasoning, and complete actionable steps.'
+          : 'Balance brevity with enough helpful clarity to act immediately.';
+      const chatRefinementsBlock = buildInstructionRefinementsPromptBlock('chat');
 
       const systemInstruction = `You are ${identity.name}, a warm, highly capable, and attentive personal assistant.
 Active Specialist Mode: ${activeSpecialist.name}
@@ -2117,8 +2159,10 @@ CONVERSATIONAL RULES (NATURAL, WARM & STRAIGHTFORWARD):
 
 Core Directives:
 ${identity.coreDirectives.map(d => `• ${d}`).join('\n')}
+• Reply Verbosity Preference (${replyVerbosity}): ${verbosityInstruction}
+• Controlled Self-Editing: You DO have a controlled self-editing workflow via larua_self_improve (propose_instruction, list_instructions, approve_instruction, reject_instruction, rollback_instruction, run_cycle, rollback) and sandbox verification (larua_run_sandbox). Use it to propose, review, apply (with owner authorization), and roll back prompt directives or non-protected code refinements. Core security/auth/Nightwatch files remain immutable by design.
 
-${perceptionEnvironmentBlock}
+${chatRefinementsBlock ? `${chatRefinementsBlock}\n\n` : ''}${perceptionEnvironmentBlock}
 
 ${temporalBlock}
 
@@ -5055,6 +5099,74 @@ Persistent Knowledge & Memory Principles:
     }
   });
 
+  // Controlled System-Instruction Refinement Endpoints (propose -> review -> approve/reject -> rollback)
+  app.get('/api/self-improvement/instructions', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    const records = listInstructionRefinements();
+    res.json({
+      success: true,
+      instructions: records,
+      pendingCount: records.filter((r) => r.status === 'pending_review').length,
+      activeCount: records.filter((r) => r.status === 'active').length
+    });
+  });
+
+  app.post('/api/self-improvement/instructions/propose', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const directive = typeof body.directive === 'string' ? body.directive.trim() : '';
+    if (!title || !directive) {
+      return res.status(400).json({ success: false, error: 'INVALID_PAYLOAD', message: 'title and directive are required.' });
+    }
+    const result = proposeInstructionRefinement({
+      title,
+      directive,
+      rationale: typeof body.rationale === 'string' ? body.rationale : undefined,
+      scope: typeof body.scope === 'string' ? body.scope : 'all',
+      proposedBy: 'owner_api'
+    });
+    res.status(result.allowed ? 201 : 403).json({ success: result.allowed, ...result });
+  });
+
+  app.post('/api/self-improvement/instructions/:id/approve', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    const result = approveInstructionRefinement(req.params.id, {
+      approvedBy: 'owner_api',
+      authorizedByOwner: true
+    });
+    res.status(result.success ? 200 : 400).json({ success: result.success, instruction: result.record, error: result.error });
+  });
+
+  app.post('/api/self-improvement/instructions/:id/reject', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = rejectInstructionRefinement(req.params.id, {
+      reason: typeof body.reason === 'string' ? body.reason : undefined,
+      actor: 'owner_api'
+    });
+    res.status(result.success ? 200 : 404).json({ success: result.success, instruction: result.record, error: result.error });
+  });
+
+  app.post('/api/self-improvement/instructions/:id/rollback', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    const result = rollbackInstructionRefinement(req.params.id, {
+      actor: 'owner_api',
+      authorizedByOwner: true
+    });
+    res.status(result.success ? 200 : 400).json({ success: result.success, instruction: result.record, error: result.error });
+  });
+
   // Autonomous Error Recovery & Browser Telemetry Endpoints
   app.post('/api/telemetry/client-error', async (req, res) => {
     if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
@@ -5085,6 +5197,17 @@ Persistent Knowledge & Memory Principles:
           success: false,
           error: 'INVALID_PAYLOAD',
           message: 'Non-empty error message is required.'
+        });
+      }
+      const stackStr = typeof body.stack === 'string' ? body.stack : '';
+      if (
+        (/\/@vite\/client\b|vite\/dist\/client/i.test(stackStr) || /\[vite\]/i.test(message)) &&
+        /websocket closed without opened|failed to connect to websocket|hmr/i.test(message)
+      ) {
+        return res.status(202).json({
+          success: true,
+          ignored: true,
+          reason: 'benign_vite_hmr_disabled'
         });
       }
       const errObj = new Error(message);
@@ -5303,6 +5426,157 @@ Persistent Knowledge & Memory Principles:
     }
     const cancelled = cancelSwarmRun(req.params.id);
     res.status(cancelled ? 200 : 404).json({ success: cancelled, cancelled });
+  });
+
+  // 4. Routine Preferences & Quiet Hours Endpoints
+  app.get('/api/preferences/routine', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      const effective = getEffectiveUserTemporalProfile();
+      res.json({ success: true, ...effective });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read routine preferences' });
+    }
+  });
+
+  app.put('/api/preferences/routine', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const routinePatch: Record<string, any> = {};
+      if (typeof body.quietHoursEnabled === 'boolean') routinePatch.quietHoursEnabled = body.quietHoursEnabled;
+      if (typeof body.quietHoursStartHour === 'number') routinePatch.quietHoursStartHour = body.quietHoursStartHour;
+      if (typeof body.quietHoursEndHour === 'number') routinePatch.quietHoursEndHour = body.quietHoursEndHour;
+      if (typeof body.morningBriefHour === 'number') routinePatch.morningBriefHour = body.morningBriefHour;
+      if (typeof body.morningBriefMinute === 'number') routinePatch.morningBriefMinute = body.morningBriefMinute;
+      if (typeof body.replyVerbosity === 'string') routinePatch.replyVerbosity = body.replyVerbosity;
+
+      saveUserTemporalProfile({
+        timezone: typeof body.timezone === 'string' && body.timezone.trim() ? body.timezone.trim() : undefined,
+        utcOffsetMinutes:
+          typeof body.utcOffsetMinutes === 'number' && Number.isFinite(body.utcOffsetMinutes)
+            ? body.utcOffsetMinutes
+            : undefined,
+        routinePreferences: Object.keys(routinePatch).length > 0 ? routinePatch : undefined,
+        source: 'api'
+      });
+      res.json({ success: true, ...getEffectiveUserTemporalProfile() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to update routine preferences' });
+    }
+  });
+
+  // 5. Lightweight Everyday Checklists Endpoints
+  app.get('/api/lists', (req, res) => {
+    if (!isAuthorizedCaller(req, 'INSPECT') && !isTrustedDevWorkspaceRequest(req)) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'INSPECT authorization required.' });
+    }
+    try {
+      const lists = listAllEverydayLists();
+      res.json({ success: true, lists, count: lists.length });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to list checklists' });
+    }
+  });
+
+  app.post('/api/lists/:name/items', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const items = Array.isArray(body.items)
+        ? body.items.map((x: any) => String(x || '')).filter(Boolean)
+        : typeof body.item === 'string' && body.item.trim()
+        ? [body.item.trim()]
+        : [];
+      if (items.length === 0) {
+        return res.status(400).json({ success: false, error: 'INVALID_PAYLOAD', message: 'Provide items array or item string.' });
+      }
+      const result = addItemsToEverydayList(req.params.name, items, {
+        category: typeof body.category === 'string' ? body.category : undefined
+      });
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to add items' });
+    }
+  });
+
+  app.post('/api/lists/:name/toggle', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const item = typeof body.item === 'string' ? body.item.trim() : '';
+      if (!item) {
+        return res.status(400).json({ success: false, error: 'INVALID_PAYLOAD', message: 'item is required.' });
+      }
+      if (body.remove === true) {
+        const result = removeItemFromEverydayList(req.params.name, item);
+        return result.list
+          ? res.json({ success: true, ...result })
+          : res.status(404).json({ success: false, error: 'LIST_NOT_FOUND' });
+      }
+      const done = typeof body.done === 'boolean' ? body.done : true;
+      const result = setEverydayListItemDone(req.params.name, item, done);
+      return result.list
+        ? res.json({ success: true, ...result })
+        : res.status(404).json({ success: false, error: 'LIST_NOT_FOUND' });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to toggle checklist item' });
+    }
+  });
+
+  app.post('/api/lists/:name/clear-completed', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    const result = clearCompletedEverydayListItems(req.params.name);
+    return result.list
+      ? res.json({ success: true, ...result })
+      : res.status(404).json({ success: false, error: 'LIST_NOT_FOUND' });
+  });
+
+  app.post('/api/lists/:name/reset', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    const list = resetEverydayList(req.params.name);
+    return list
+      ? res.json({ success: true, list })
+      : res.status(404).json({ success: false, error: 'LIST_NOT_FOUND' });
+  });
+
+  app.delete('/api/lists/:name', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    const deleted = deleteEverydayList(req.params.name);
+    res.status(deleted ? 200 : 404).json({ success: deleted, deleted });
+  });
+
+  // 6. Quick Reminder Reply-to-Act Endpoint
+  app.post('/api/reminders/quick-action', (req, res) => {
+    if (!isAuthorizedCaller(req, 'OPERATE')) {
+      return res.status(403).json({ success: false, error: 'FORBIDDEN', message: 'OPERATE authorization required.' });
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const text = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!text) {
+        return res.status(400).json({ success: false, error: 'INVALID_PAYLOAD', message: 'text is required.' });
+      }
+      const reminderId = typeof body.reminderId === 'string' && body.reminderId.trim() ? body.reminderId.trim() : undefined;
+      const result = applyQuickReminderReplyAction(text, { reminderId });
+      res.status(result.handled ? 200 : 404).json({ success: result.handled, ...result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to apply quick reminder action' });
+    }
   });
 
   // Proactive Planning & Logistics Endpoints
