@@ -2,6 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import {
+  atomicWriteJsonSync,
+  ensureDir as ensureStateDir,
+  readJsonSync,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
 export type RuntimeEventType =
   | 'conversation'
@@ -75,7 +81,6 @@ export interface RuntimeWorkItem {
 
 const DEFAULT_WORK_LEASE_MS = 120_000;
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const EVENTS_FILENAME = 'runtime_events.json';
 const QUEUE_FILENAME = 'runtime_queue.json';
 const MAX_EVENTS = 500;
@@ -89,36 +94,27 @@ function resolvePaths(customBaseDir?: string): {
   eventsFile: string;
   queueFile: string;
 } {
-  const baseDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
+  const events = resolveStatePaths(EVENTS_FILENAME, { customBaseDir });
+  const queue = resolveStatePaths(QUEUE_FILENAME, { customBaseDir });
   return {
-    baseDir,
-    eventsFile: path.join(baseDir, EVENTS_FILENAME),
-    queueFile: path.join(baseDir, QUEUE_FILENAME)
+    baseDir: events.baseDir,
+    eventsFile: events.filePath,
+    queueFile: queue.filePath
   };
 }
 
 function ensureDir(dir: string): void {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  ensureStateDir(dir);
 }
 
 function safeWriteJsonAtomic(filePath: string, data: unknown): void {
-  ensureDir(path.dirname(filePath));
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: true });
 }
 
 function readJsonArray<T>(filePath: string): T[] {
-  if (!fs.existsSync(filePath)) return [];
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
-  } catch {
-    return [];
-  }
+  return readJsonSync<T[]>(filePath, () => [], {
+    validate: (value): value is T[] => Array.isArray(value)
+  });
 }
 
 export function emitRuntimeEvent(

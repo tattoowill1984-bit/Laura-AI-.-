@@ -7,6 +7,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { GoogleGenAI, Type } from '@google/genai';
 import { isolateUntrusted } from './nightwatch/isolation';
+import {
+  atomicWriteJsonSync,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
 export type ProviderCapability = 'text' | 'vision' | 'stt' | 'tts' | 'image_generation';
 export type CapabilityProviderId = 'gemini';
@@ -198,20 +202,11 @@ export function getTtsGeminiClient(override?: GoogleGenAI | null): GoogleGenAI |
 }
 
 function getPrefsFilePath(customBaseDir?: string): string {
-  const baseDir = customBaseDir
-    ? path.resolve(customBaseDir)
-    : path.resolve(process.cwd(), '.sovereign_state');
-  return path.join(baseDir, 'capability_providers.json');
+  return resolveStatePaths('capability_providers.json', { customBaseDir }).filePath;
 }
 
 function safeWriteJson(filePath: string, data: unknown): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  const tmpPath = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: true });
 }
 
 const VALID_PROVIDER_IDS: ReadonlySet<CapabilityProviderId> = new Set([

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import vm from 'node:vm';
+import { atomicWriteJsonSync } from './server/core/stateStore.js';
 import type { GoogleGenAI } from '@google/genai';
 import type {
   AutonomousLearningState,
@@ -140,9 +141,7 @@ function saveAutonomousLearningState(
     cycles: state.cycles.slice(0, MAX_CYCLES_STORED),
     learnedRules: (state.learnedRules || []).slice(0, MAX_LEARNED_RULES)
   };
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(normalized, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, normalized, { spaces: 2, ensureParent: true });
   return normalized;
 }
 

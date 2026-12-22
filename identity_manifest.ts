@@ -8,6 +8,7 @@ import type {
   IdentityChainVerification
 } from './src/types.js';
 import { recordActionReceipt } from './action_receipts.js';
+import { atomicWriteTextSync } from './server/core/stateStore.js';
 
 const DEFAULT_MANIFEST_JSON = path.resolve(process.cwd(), 'identity_manifest.json');
 const DEFAULT_MANIFEST_MD = path.resolve(process.cwd(), 'identity_manifest.md');
@@ -40,13 +41,7 @@ function computeChangelogEntryHash(entry: Omit<IdentityChangelogEntry, 'entryHas
 }
 
 function safeWriteAtomic(filePath: string, content: string): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, content, 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteTextSync(filePath, content, { ensureParent: true });
 }
 
 export function buildGenesisIdentityManifest(): IdentityManifest {

@@ -4,8 +4,12 @@ import crypto from 'node:crypto';
 import type { ReminderItem } from './src/types.js';
 import { gatedFetch } from './nightwatch/integration.js';
 import { recordActionReceipt } from './action_receipts.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir as ensureStateDir,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const VAPID_KEYS_FILE = 'vapid_keys.json';
 const PUSH_SUBS_FILE = 'push_subscriptions.json';
 const MAX_SUBSCRIPTIONS = 50;
@@ -48,22 +52,17 @@ export interface PushDispatchSummary {
 }
 
 function ensureDir(dir: string): void {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  ensureStateDir(dir);
 }
 
 function resolveStatePath(filename: string, customBaseDir?: string): string {
-  const baseDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
-  ensureDir(baseDir);
-  return path.join(baseDir, filename);
+  const { baseDir, filePath } = resolveStatePaths(filename, { customBaseDir });
+  ensureStateDir(baseDir);
+  return filePath;
 }
 
 function atomicWriteJson(filePath: string, data: unknown): void {
-  ensureDir(path.dirname(filePath));
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, mode: 0o600, ensureParent: true });
 }
 
 export function generateVapidKeyPair(subject = 'mailto:larua-assistant@localhost.invalid'): VapidKeyPair {

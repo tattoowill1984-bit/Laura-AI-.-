@@ -17,8 +17,13 @@ import {
 } from './android_companion_bridge.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { emitRuntimeEvent } from './assistant_runtime_bus.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir as ensureStateDir,
+  readJsonSync,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const BLUETOOTH_STATE_FILE = 'bluetooth_bridge.json';
 const MAX_DEVICES_STORED = 250;
 const MAX_JOBS_STORED = 300;
@@ -35,41 +40,29 @@ export interface BluetoothStoreData {
 }
 
 function ensureDir(dir: string): void {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  ensureStateDir(dir);
 }
 
 function getBluetoothStorePath(customBaseDir?: string): string {
-  const dir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
-  ensureDir(dir);
-  return path.join(dir, BLUETOOTH_STATE_FILE);
+  const { baseDir, filePath } = resolveStatePaths(BLUETOOTH_STATE_FILE, { customBaseDir });
+  ensureStateDir(baseDir);
+  return filePath;
 }
 
 function safeWriteJson(filePath: string, data: unknown): void {
-  ensureDir(path.dirname(filePath));
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: true });
 }
 
 export function loadBluetoothStore(customBaseDir?: string): BluetoothStoreData {
   const filePath = getBluetoothStorePath(customBaseDir);
-  if (!fs.existsSync(filePath)) {
-    return { devices: [], jobs: [], updatedAt: new Date().toISOString() };
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return {
-      devices: Array.isArray(parsed?.devices) ? parsed.devices : [],
-      jobs: Array.isArray(parsed?.jobs) ? parsed.jobs : [],
-      lastScanAt: typeof parsed?.lastScanAt === 'string' ? parsed.lastScanAt : undefined,
-      lastResultAt: typeof parsed?.lastResultAt === 'string' ? parsed.lastResultAt : undefined,
-      updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
-    };
-  } catch {
-    return { devices: [], jobs: [], updatedAt: new Date().toISOString() };
-  }
+  const parsed = readJsonSync<Partial<BluetoothStoreData> | null>(filePath, null);
+  return {
+    devices: Array.isArray(parsed?.devices) ? parsed.devices : [],
+    jobs: Array.isArray(parsed?.jobs) ? parsed.jobs : [],
+    lastScanAt: typeof parsed?.lastScanAt === 'string' ? parsed.lastScanAt : undefined,
+    lastResultAt: typeof parsed?.lastResultAt === 'string' ? parsed.lastResultAt : undefined,
+    updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
+  };
 }
 
 export function saveBluetoothStore(store: BluetoothStoreData, customBaseDir?: string): void {

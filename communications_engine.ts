@@ -21,10 +21,10 @@ import { appendExperientialEntry, appendHistoricalEntry } from './open_memory_st
 import { searchMemories } from './larua_memory_engine.js';
 import { sanitizeCredentialText } from './llm_connection_manager.js';
 import {
+  computeAndroidBridgeStatus,
   enqueueAndroidOutboundSms,
-  getAndroidBridgeStatus,
   loadAndroidStore
-} from './android_companion_bridge.js';
+} from './server/comms/androidStore.js';
 import {
   getAllowedTelegramChatIds,
   getEffectiveTelegramDefaultChatId,
@@ -43,8 +43,12 @@ import {
   resolveLocalCalendarToUtcMs,
   resolveLocalDayOffsetToUtcMs
 } from './temporal_context.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir as ensureStateDir,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const COMMS_FILE = 'communications.json';
 const MAX_MESSAGES = 300;
 const MAX_CONTACTS = 250;
@@ -81,22 +85,38 @@ export interface CommunicationsStoreData {
 }
 
 function ensureDir(dir: string): void {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  ensureStateDir(dir);
 }
 
 function getCommsPath(customBaseDir?: string): string {
-  const dir = customBaseDir || DEFAULT_STATE_DIR;
-  ensureDir(dir);
-  return path.join(dir, COMMS_FILE);
+  const { baseDir, filePath } = resolveStatePaths(COMMS_FILE, { customBaseDir });
+  ensureStateDir(baseDir);
+  return filePath;
 }
 
 function safeWriteJson(filePath: string, data: unknown): void {
-  ensureDir(path.dirname(filePath));
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: true });
+}
+
+function getAndroidBridgeStatus(customBaseDir?: string): AndroidCompanionBridgeStatus {
+  return computeAndroidBridgeStatus(customBaseDir, (failedCommsIds, nowIso) => {
+    const commsStore = loadCommunicationsStore(customBaseDir);
+    let dirty = false;
+    for (const msg of commsStore.messages) {
+      const errMsg = failedCommsIds.get(msg.id);
+      if (errMsg) {
+        msg.status = 'failed';
+        msg.deliveryState = 'failed';
+        msg.deliveryVerified = false;
+        msg.error = errMsg;
+        msg.updatedAt = nowIso;
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      saveCommunicationsStore(commsStore, customBaseDir);
+    }
+  });
 }
 
 export function loadCommunicationsStore(customBaseDir?: string): CommunicationsStoreData {

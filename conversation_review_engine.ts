@@ -7,6 +7,11 @@ import { emitRuntimeEvent } from './assistant_runtime_bus.js';
 import { isGeminiQuotaExhausted } from './gemini_quota_guard.js';
 import { withCenturyMemory, nowUtcTs } from './century_memory.js';
 import { isDeveloperOrAssistantNoise } from './larua_memory_engine.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir as ensureStateDir,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
 export type UnderstandingObservationKind =
   | 'stated_preference'
@@ -118,7 +123,6 @@ export interface ReviewSessionInput {
   messages: ReviewSessionMessageInput[];
 }
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const UNDERSTANDING_FILENAME = 'user_understanding.json';
 const CHAT_SESSIONS_FILENAME = 'chat_sessions.json';
 const LEGACY_CONVO_FILENAME = 'conversation_history.json';
@@ -131,26 +135,23 @@ function resolvePaths(customBaseDir?: string): {
   sessionsFile: string;
   legacyConvoFile: string;
 } {
-  const baseDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
+  const understanding = resolveStatePaths(UNDERSTANDING_FILENAME, { customBaseDir });
+  const sessions = resolveStatePaths(CHAT_SESSIONS_FILENAME, { customBaseDir });
+  const legacy = resolveStatePaths(LEGACY_CONVO_FILENAME, { customBaseDir });
   return {
-    baseDir,
-    understandingFile: path.join(baseDir, UNDERSTANDING_FILENAME),
-    sessionsFile: path.join(baseDir, CHAT_SESSIONS_FILENAME),
-    legacyConvoFile: path.join(baseDir, LEGACY_CONVO_FILENAME)
+    baseDir: understanding.baseDir,
+    understandingFile: understanding.filePath,
+    sessionsFile: sessions.filePath,
+    legacyConvoFile: legacy.filePath
   };
 }
 
 function ensureDir(dir: string): void {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  ensureStateDir(dir);
 }
 
 function safeWriteAtomic(filePath: string, data: unknown): void {
-  ensureDir(path.dirname(filePath));
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: true });
 }
 
 export function loadUserUnderstandingStore(customBaseDir?: string): UserUnderstandingStore {

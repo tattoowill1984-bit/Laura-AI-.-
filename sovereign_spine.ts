@@ -6,6 +6,7 @@ import { withCenturyMemory, nowUtcTs } from './century_memory.js';
 import { getActionReceipts } from './action_receipts.js';
 import { classifyWorkspaceTarget } from './workspace_inspection_policy.js';
 import { isDeveloperOrAssistantNoise } from './larua_memory_engine.js';
+import { atomicWriteJsonSync } from './server/core/stateStore.js';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 
@@ -420,10 +421,8 @@ export function saveChatSessions(sessions: any[]): boolean {
   try {
     initStorage();
     const filePath = path.join(STORAGE_PATH, 'chat_sessions.json');
-    const tmpPath = `${filePath}.tmp.${Math.random().toString(36).slice(2, 10)}`;
     const sanitized = sanitizeSessionsForDisk(sessions);
-    fs.writeFileSync(tmpPath, JSON.stringify(sanitized, null, 2), 'utf8');
-    fs.renameSync(tmpPath, filePath);
+    atomicWriteJsonSync(filePath, sanitized, { spaces: 2, ensureParent: false });
     return true;
   } catch (err: any) {
     console.warn('[Spine] Notice saving chat sessions:', err?.message || err);

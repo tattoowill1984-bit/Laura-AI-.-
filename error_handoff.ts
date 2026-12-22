@@ -2,6 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  atomicWriteJsonSync,
+  ensureDir as ensureStateDir,
+  readJsonSync,
+  resolveStateBaseDir,
+  resolveStatePaths
+} from './server/core/stateStore.js';
+import {
   consumePersistentRateLimit,
   gatedFetch,
   redactSecrets,
@@ -160,7 +167,6 @@ export interface ApplyIncidentPatchResult {
   error?: string;
 }
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const INCIDENTS_FILENAME = 'recovery_incidents.json';
 const INCIDENTS_LOCK_NAME = 'recovery_incidents.lock';
 const MAX_STORED_INCIDENTS = 200;
@@ -174,34 +180,30 @@ let telegramSendingGuard = false;
 const activeRecoverySignatures = new Set<string>();
 
 function resolveIncidentsStateDir(customBaseDir?: string, customRoot?: string): string {
-  if (customBaseDir) return path.resolve(customBaseDir);
-  if (customRoot) return path.join(path.resolve(customRoot), '.sovereign_state');
-  return DEFAULT_STATE_DIR;
+  return resolveStateBaseDir({ customBaseDir, customRoot });
 }
 
 function resolveIncidentsFilePath(customBaseDir?: string, customRoot?: string): string {
-  return path.join(resolveIncidentsStateDir(customBaseDir, customRoot), INCIDENTS_FILENAME);
+  return resolveStatePaths(INCIDENTS_FILENAME, { customBaseDir, customRoot }).filePath;
 }
 
 function resolveIncidentsLockPath(customBaseDir?: string, customRoot?: string): string {
-  return path.join(resolveIncidentsStateDir(customBaseDir, customRoot), INCIDENTS_LOCK_NAME);
+  return resolveStatePaths(INCIDENTS_FILENAME, {
+    customBaseDir,
+    customRoot,
+    lockFilename: INCIDENTS_LOCK_NAME
+  }).lockPath!;
 }
 
 function ensureDir(dir: string): void {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  ensureStateDir(dir);
 }
 
 function readIncidentsStore(customBaseDir?: string, customRoot?: string): RecoveryIncidentRecord[] {
   const filePath = resolveIncidentsFilePath(customBaseDir, customRoot);
-  if (!fs.existsSync(filePath)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return Array.isArray(parsed) ? (parsed as RecoveryIncidentRecord[]) : [];
-  } catch {
-    return [];
-  }
+  return readJsonSync<RecoveryIncidentRecord[]>(filePath, () => [], {
+    validate: (value): value is RecoveryIncidentRecord[] => Array.isArray(value)
+  });
 }
 
 function writeIncidentsStoreAtomic(
@@ -210,10 +212,10 @@ function writeIncidentsStoreAtomic(
   customRoot?: string
 ): void {
   const filePath = resolveIncidentsFilePath(customBaseDir, customRoot);
-  ensureDir(path.dirname(filePath));
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(incidents.slice(0, MAX_STORED_INCIDENTS), null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, incidents.slice(0, MAX_STORED_INCIDENTS), {
+    spaces: 2,
+    ensureParent: true
+  });
 }
 
 function mutateIncidentsStore<T>(

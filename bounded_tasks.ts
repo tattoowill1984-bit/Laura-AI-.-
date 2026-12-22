@@ -26,6 +26,11 @@ import { executeSwappableReasoningTurn } from './swappable_engine.js';
 import { upsertSemanticKnowledgeNote } from './open_memory_store.js';
 import { recordUnifiedMemory } from './larua_memory_engine.js';
 import { sanitizeCredentialText } from './llm_connection_manager.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir,
+  resolveStatePaths as resolveSharedStatePaths
+} from './server/core/stateStore.js';
 
 const DEFAULT_TASK_LEASE_MS = 120_000;
 const DEFAULT_MAX_RETRIES_PER_STEP = 3;
@@ -34,25 +39,21 @@ const DEFAULT_MAX_STEP_RUNTIME_MS = 60_000;
 const STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 
 function resolveStatePaths(customBaseDir?: string): { baseDir: string; tasksFile: string } {
-  const baseDir = customBaseDir ? path.resolve(customBaseDir) : STATE_DIR;
+  const { baseDir, filePath } = resolveSharedStatePaths('bounded_tasks.json', { customBaseDir });
   return {
     baseDir,
-    tasksFile: path.join(baseDir, 'bounded_tasks.json')
+    tasksFile: filePath
   };
 }
 
 function ensureStateDir(customBaseDir?: string): void {
   const { baseDir } = resolveStatePaths(customBaseDir);
-  if (!fs.existsSync(baseDir)) {
-    fs.mkdirSync(baseDir, { recursive: true });
-  }
+  ensureDir(baseDir);
 }
 
 function safeWriteJsonSync(filePath: string, data: unknown, customBaseDir?: string): void {
   ensureStateDir(customBaseDir);
-  const tempPath = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tempPath, filePath);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: true });
 }
 
 // In-process atomic claim lock to prevent duplicate concurrent execution of the same task step

@@ -3,6 +3,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import type { GoogleGenAI } from '@google/genai';
+import {
+  atomicWriteJsonSync,
+  ensureDir
+} from './server/core/stateStore.js';
 import type {
   ActionReceipt,
   OperationalPolicyTuning,
@@ -140,28 +144,18 @@ export function resolveSelfImprovementStateDir(customBaseDir?: string, customRoo
 
 function resolveStateFilePath(customBaseDir?: string, customRoot?: string): string {
   const dir = resolveSelfImprovementStateDir(customBaseDir, customRoot);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  ensureDir(dir);
   return path.join(dir, SELF_IMPROVEMENT_FILENAME);
 }
 
 function resolveOperationalPolicyPath(customBaseDir?: string, customRoot?: string): string {
   const dir = resolveSelfImprovementStateDir(customBaseDir, customRoot);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  ensureDir(dir);
   return path.join(dir, OPERATIONAL_POLICY_FILENAME);
 }
 
 function atomicWriteJson(filePath: string, data: unknown): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: true });
 }
 
 export function createDefaultOperationalPolicy(): OperationalPolicyTuning {

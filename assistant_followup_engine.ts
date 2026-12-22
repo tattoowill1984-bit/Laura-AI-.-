@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {
+  atomicWriteJsonSync,
+  readJsonSync
+} from './server/core/stateStore.js';
 import type {
   AssistantBriefingSnapshot,
   AssistantCommitment,
@@ -80,20 +84,13 @@ function getStorePath(customBaseDir?: string): string {
 
 export function loadFollowUpStore(customBaseDir?: string): FollowUpStoreData {
   const filePath = getStorePath(customBaseDir);
-  if (!fs.existsSync(filePath)) {
-    return { notices: [], commitments: [] };
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return {
-      notices: Array.isArray(parsed?.notices) ? parsed.notices : [],
-      commitments: Array.isArray(parsed?.commitments) ? parsed.commitments : [],
-      lastObservationAt: typeof parsed?.lastObservationAt === 'string' ? parsed.lastObservationAt : undefined,
-      lastFollowThroughAt: typeof parsed?.lastFollowThroughAt === 'string' ? parsed.lastFollowThroughAt : undefined
-    };
-  } catch {
-    return { notices: [], commitments: [] };
-  }
+  const parsed = readJsonSync<Partial<FollowUpStoreData> | null>(filePath, null);
+  return {
+    notices: Array.isArray(parsed?.notices) ? parsed.notices : [],
+    commitments: Array.isArray(parsed?.commitments) ? parsed.commitments : [],
+    lastObservationAt: typeof parsed?.lastObservationAt === 'string' ? parsed.lastObservationAt : undefined,
+    lastFollowThroughAt: typeof parsed?.lastFollowThroughAt === 'string' ? parsed.lastFollowThroughAt : undefined
+  };
 }
 
 export function saveFollowUpStore(data: FollowUpStoreData, customBaseDir?: string): FollowUpStoreData {
@@ -104,9 +101,7 @@ export function saveFollowUpStore(data: FollowUpStoreData, customBaseDir?: strin
     lastObservationAt: data.lastObservationAt,
     lastFollowThroughAt: data.lastFollowThroughAt
   };
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(safe, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, safe, { spaces: 2, ensureParent: false });
   return safe;
 }
 

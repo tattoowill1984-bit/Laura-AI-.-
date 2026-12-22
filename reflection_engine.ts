@@ -2,6 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { ActionReceipt } from './src/types.js';
+import {
+  atomicWriteJsonSync,
+  readJsonSync
+} from './server/core/stateStore.js';
 
 const DEFAULT_STORAGE_DIR = path.join(process.cwd(), '.sovereign_state');
 const REFLECTIONS_FILENAME = 'turn_reflections.json';
@@ -48,20 +52,14 @@ function getReflectionsPath(customStorageDir?: string): string {
 
 export function loadTurnReflections(customStorageDir?: string): TurnReflectionEntry[] {
   const filePath = getReflectionsPath(customStorageDir);
-  if (!fs.existsSync(filePath)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  return readJsonSync<TurnReflectionEntry[]>(filePath, () => [], {
+    validate: (value): value is TurnReflectionEntry[] => Array.isArray(value)
+  });
 }
 
 function saveTurnReflections(entries: TurnReflectionEntry[], customStorageDir?: string): void {
   const filePath = getReflectionsPath(customStorageDir);
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(entries.slice(0, MAX_REFLECTIONS), null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, entries.slice(0, MAX_REFLECTIONS), { spaces: 2, ensureParent: true });
 }
 
 export function evaluateAndRecordTurnReflection(input: EvaluateTurnReflectionInput): TurnReflectionEntry {
@@ -399,9 +397,7 @@ export function recordOperationalOutcome(
   };
 
   existing.unshift(record);
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(existing.slice(0, MAX_OUTCOMES), null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, existing.slice(0, MAX_OUTCOMES), { spaces: 2, ensureParent: true });
   return record;
 }
 
@@ -415,13 +411,9 @@ export interface SessionCatchUpBrief {
 }
 
 function readJsonArraySafe<T>(filePath: string): T[] {
-  if (!fs.existsSync(filePath)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  return readJsonSync<T[]>(filePath, () => [], {
+    validate: (value): value is T[] => Array.isArray(value)
+  });
 }
 
 /**

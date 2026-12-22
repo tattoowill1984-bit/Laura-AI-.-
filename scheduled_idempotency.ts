@@ -6,8 +6,13 @@ import type {
   RuntimeHeartbeatStatusSnapshot,
   ScheduledIdempotencyRecord
 } from './src/types.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir as ensureStateDir,
+  readJsonSync,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const IDEMPOTENCY_FILENAME = 'scheduled_idempotency.json';
 const HEARTBEAT_LEDGER_FILENAME = 'runtime_heartbeat_ledger.json';
 const MAX_IDEMPOTENCY_RECORDS = 250;
@@ -40,35 +45,27 @@ function resolvePaths(customBaseDir?: string): {
   idempotencyFile: string;
   heartbeatFile: string;
 } {
-  const baseDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
+  const idempotency = resolveStatePaths(IDEMPOTENCY_FILENAME, { customBaseDir });
+  const heartbeat = resolveStatePaths(HEARTBEAT_LEDGER_FILENAME, { customBaseDir });
   return {
-    baseDir,
-    idempotencyFile: path.join(baseDir, IDEMPOTENCY_FILENAME),
-    heartbeatFile: path.join(baseDir, HEARTBEAT_LEDGER_FILENAME)
+    baseDir: idempotency.baseDir,
+    idempotencyFile: idempotency.filePath,
+    heartbeatFile: heartbeat.filePath
   };
 }
 
 function ensureDir(dir: string): void {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  ensureStateDir(dir);
 }
 
 function atomicWriteJson(filePath: string, data: unknown): void {
-  ensureDir(path.dirname(filePath));
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: true });
 }
 
 function readIdempotencyList(filePath: string): ScheduledIdempotencyRecord[] {
-  if (!fs.existsSync(filePath)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return Array.isArray(parsed) ? (parsed as ScheduledIdempotencyRecord[]) : [];
-  } catch {
-    return [];
-  }
+  return readJsonSync<ScheduledIdempotencyRecord[]>(filePath, () => [], {
+    validate: (value): value is ScheduledIdempotencyRecord[] => Array.isArray(value)
+  });
 }
 
 function readHeartbeatLedger(filePath: string): HeartbeatLedgerFile {

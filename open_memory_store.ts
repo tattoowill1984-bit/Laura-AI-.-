@@ -24,6 +24,7 @@ import {
 import { recordActionReceipt } from './action_receipts.js';
 import { setWorkingMemory } from './unified_memory_service.js';
 import { withCenturyMemory, nowUtcTs } from './century_memory.js';
+import { atomicWriteTextSync } from './server/core/stateStore.js';
 
 const DEFAULT_PORTABLE_DIR = path.resolve(process.cwd(), '.sovereign_state', 'portable_memory');
 
@@ -61,13 +62,7 @@ export function getPortableStorePaths(customBaseDir?: string): PortableStorePath
 }
 
 function safeWriteAtomic(filePath: string, content: string): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, content, 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteTextSync(filePath, content, { ensureParent: true });
 }
 
 function sha256(text: string): string {

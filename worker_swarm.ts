@@ -11,6 +11,13 @@ import { searchUnifiedAndCenturyMemories } from './larua_memory_engine.js';
 import { autonomousSearch } from './autonomous_web_engine.js';
 import { listRecoveryIncidents } from './error_handoff.js';
 import { appendToLedger } from './sovereign_spine.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir,
+  readJsonSync,
+  resolveStateBaseDir,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
 export type SwarmWorkerRole =
   | 'code_auditor'
@@ -56,7 +63,6 @@ export interface SwarmRunRecord {
   synthesis?: string;
 }
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const SWARM_FILE = 'swarm_runs.json';
 const SWARM_LOCK = 'swarm_runs.lock';
 const MAX_STORED_RUNS = 40;
@@ -65,20 +71,14 @@ const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.sovereign_
 const activeControllers = new Map<string, AbortController>();
 
 function resolveDir(customBaseDir?: string, customRoot?: string): string {
-  if (customBaseDir) return path.resolve(customBaseDir);
-  if (customRoot) return path.join(path.resolve(customRoot), '.sovereign_state');
-  return DEFAULT_STATE_DIR;
+  return resolveStateBaseDir({ customBaseDir, customRoot });
 }
 
 function readRuns(customBaseDir?: string, customRoot?: string): SwarmRunRecord[] {
-  const filePath = path.join(resolveDir(customBaseDir, customRoot), SWARM_FILE);
-  if (!fs.existsSync(filePath)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return Array.isArray(parsed) ? (parsed as SwarmRunRecord[]) : [];
-  } catch {
-    return [];
-  }
+  const { filePath } = resolveStatePaths(SWARM_FILE, { customBaseDir, customRoot });
+  return readJsonSync<SwarmRunRecord[]>(filePath, () => [], {
+    validate: (value): value is SwarmRunRecord[] => Array.isArray(value)
+  });
 }
 
 function mutateRuns<T>(
@@ -86,16 +86,16 @@ function mutateRuns<T>(
   customBaseDir?: string,
   customRoot?: string
 ): T {
-  const dir = resolveDir(customBaseDir, customRoot);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  const filePath = path.join(dir, SWARM_FILE);
-  const lockPath = path.join(dir, SWARM_LOCK);
-  return withNightwatchFileLock(lockPath, () => {
+  const { baseDir, filePath, lockPath } = resolveStatePaths(SWARM_FILE, {
+    customBaseDir,
+    customRoot,
+    lockFilename: SWARM_LOCK
+  });
+  ensureDir(baseDir);
+  return withNightwatchFileLock(lockPath!, () => {
     const current = readRuns(customBaseDir, customRoot);
     const { next, result } = fn(current);
-    const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-    fs.writeFileSync(tmp, JSON.stringify(next.slice(0, MAX_STORED_RUNS), null, 2), 'utf8');
-    fs.renameSync(tmp, filePath);
+    atomicWriteJsonSync(filePath, next.slice(0, MAX_STORED_RUNS), { spaces: 2, ensureParent: false });
     return result;
   });
 }

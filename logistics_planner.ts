@@ -33,8 +33,13 @@ import {
   formatInTimezone,
   getEffectiveUserTemporalProfile
 } from './temporal_context.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir,
+  readJsonSync,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const PLANS_FILE_NAME = 'logistics_plans.json';
 const MAX_PLANS = 120;
 
@@ -45,38 +50,23 @@ interface LogisticsStoreData {
 }
 
 function getPlansFilePath(customBaseDir?: string): string {
-  const dir = customBaseDir || DEFAULT_STATE_DIR;
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  return path.join(dir, PLANS_FILE_NAME);
+  const { baseDir, filePath } = resolveStatePaths(PLANS_FILE_NAME, { customBaseDir });
+  ensureDir(baseDir);
+  return filePath;
 }
 
 function safeWriteJsonSync(filePath: string, data: unknown): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  const tempPath = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tempPath, filePath);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: true });
 }
 
 function loadStore(customBaseDir?: string): LogisticsStoreData {
   const filePath = getPlansFilePath(customBaseDir);
-  if (!fs.existsSync(filePath)) {
-    return { plans: [], updatedAt: new Date().toISOString() };
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return {
-      plans: Array.isArray(parsed?.plans) ? parsed.plans : [],
-      lastScanAt: typeof parsed?.lastScanAt === 'string' ? parsed.lastScanAt : undefined,
-      updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
-    };
-  } catch {
-    return { plans: [], updatedAt: new Date().toISOString() };
-  }
+  const parsed = readJsonSync<Partial<LogisticsStoreData> | null>(filePath, null);
+  return {
+    plans: Array.isArray(parsed?.plans) ? parsed.plans : [],
+    lastScanAt: typeof parsed?.lastScanAt === 'string' ? parsed.lastScanAt : undefined,
+    updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
+  };
 }
 
 function saveStore(store: LogisticsStoreData, customBaseDir?: string): void {

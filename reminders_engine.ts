@@ -9,9 +9,13 @@ import {
   parseExplicitCalendarDate,
   resolveLocalCalendarToUtcMs,
   resolveLocalDayOffsetToUtcMs
-} from './temporal_context.js';
-
-const STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
+} from './server/core/temporalMath.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir,
+  readJsonSync,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
 export type ReminderTriggeredListener = (
   newlyTriggered: ReminderItem[],
@@ -28,40 +32,29 @@ export function registerReminderTriggeredListener(listener: ReminderTriggeredLis
 }
 
 function resolveRemindersPaths(customBaseDir?: string): { baseDir: string; remindersFile: string } {
-  const baseDir = customBaseDir ? path.resolve(customBaseDir) : STATE_DIR;
+  const { baseDir, filePath } = resolveStatePaths('reminders.json', { customBaseDir });
   return {
     baseDir,
-    remindersFile: path.join(baseDir, 'reminders.json')
+    remindersFile: filePath
   };
 }
 
 function ensureStateDir(customBaseDir?: string): void {
   const { baseDir } = resolveRemindersPaths(customBaseDir);
-  if (!fs.existsSync(baseDir)) {
-    fs.mkdirSync(baseDir, { recursive: true });
-  }
+  ensureDir(baseDir);
 }
 
 function safeWriteJsonSync(filePath: string, data: unknown, customBaseDir?: string): void {
   ensureStateDir(customBaseDir);
-  const tempPath = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tempPath, filePath);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: true });
 }
 
 export function loadAllReminders(customBaseDir?: string): ReminderItem[] {
   ensureStateDir(customBaseDir);
   const { remindersFile } = resolveRemindersPaths(customBaseDir);
-  if (!fs.existsSync(remindersFile)) {
-    return [];
-  }
-  try {
-    const raw = fs.readFileSync(remindersFile, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  return readJsonSync<ReminderItem[]>(remindersFile, () => [], {
+    validate: (value): value is ReminderItem[] => Array.isArray(value)
+  });
 }
 
 function saveAllReminders(items: ReminderItem[], customBaseDir?: string): void {

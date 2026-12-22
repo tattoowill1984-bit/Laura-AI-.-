@@ -12,6 +12,7 @@ import {
 } from './src/types.js';
 import { withCenturyMemory, nowUtcTs, type LayerName } from './century_memory.js';
 import { recordActionReceipt } from './action_receipts.js';
+import { atomicWriteJsonSync, ensureDir } from './server/core/stateStore.js';
 
 // ==========================================
 // 1. STORAGE PATHS & CONSTANTS
@@ -98,17 +99,13 @@ export interface MemoryStoreData {
 let cachedStore: MemoryStoreData | null = null;
 
 function ensureStateDir(baseDir: string = STATE_DIR): void {
-  if (!fs.existsSync(baseDir)) {
-    fs.mkdirSync(baseDir, { recursive: true });
-  }
+  ensureDir(baseDir);
 }
 
 // Atomic file write using temporary file & rename
 function safeWriteJsonSync(filePath: string, data: any, baseDir: string = path.dirname(filePath)): void {
-  ensureStateDir(baseDir);
-  const tempPath = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tempPath, filePath);
+  ensureDir(baseDir);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: false });
 }
 
 // ==========================================

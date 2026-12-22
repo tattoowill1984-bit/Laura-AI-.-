@@ -2,43 +2,37 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { ActionReceipt } from './src/types.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir,
+  readJsonSync,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const MAX_RECEIPTS = 1000;
 
 function resolveReceiptsFile(customBaseDir?: string): { stateDir: string; receiptsFile: string } {
-  const stateDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
+  const { baseDir, filePath } = resolveStatePaths('action_receipts.json', { customBaseDir });
   return {
-    stateDir,
-    receiptsFile: path.join(stateDir, 'action_receipts.json')
+    stateDir: baseDir,
+    receiptsFile: filePath
   };
 }
 
 function ensureStateDir(stateDir: string): void {
-  if (!fs.existsSync(stateDir)) {
-    fs.mkdirSync(stateDir, { recursive: true });
-  }
+  ensureDir(stateDir);
 }
 
 function safeWriteJsonSync(filePath: string, stateDir: string, data: unknown): void {
-  ensureStateDir(stateDir);
-  const tempPath = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tempPath, filePath);
+  ensureDir(stateDir);
+  atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: false });
 }
 
 export function loadAllActionReceipts(customBaseDir?: string): ActionReceipt[] {
   const { receiptsFile } = resolveReceiptsFile(customBaseDir);
-  if (!fs.existsSync(receiptsFile)) {
-    return [];
-  }
-  try {
-    const raw = fs.readFileSync(receiptsFile, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  return readJsonSync<ActionReceipt[]>(receiptsFile, () => [], {
+    validate: (value): value is ActionReceipt[] => Array.isArray(value)
+  });
 }
 
 export interface RecordReceiptInput {

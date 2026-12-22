@@ -3,6 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { redactSecrets, withNightwatchFileLock } from './nightwatch/index.js';
 import { recordActionReceipt } from './action_receipts.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir,
+  readJsonSync,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
 export type InstructionRefinementScope = 'all' | 'chat' | 'telegram';
 
@@ -37,7 +43,6 @@ interface InstructionRefinementStore {
   updatedAt: string;
 }
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const STORE_FILE = 'instruction_refinements.json';
 const STORE_LOCK = 'instruction_refinements.lock';
 const MAX_RECORDS = 60;
@@ -63,30 +68,22 @@ const GUARDRAIL_BYPASS_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
 ];
 
 function resolvePaths(customBaseDir?: string): { dir: string; filePath: string; lockPath: string } {
-  const dir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
-  return {
-    dir,
-    filePath: path.join(dir, STORE_FILE),
-    lockPath: path.join(dir, STORE_LOCK)
-  };
+  const { baseDir, filePath, lockPath } = resolveStatePaths(STORE_FILE, {
+    customBaseDir,
+    lockFilename: STORE_LOCK
+  });
+  return { dir: baseDir, filePath, lockPath: lockPath! };
 }
 
 function readStore(customBaseDir?: string): InstructionRefinementStore {
   const { filePath } = resolvePaths(customBaseDir);
-  if (!fs.existsSync(filePath)) {
-    return { version: 0, records: [], updatedAt: new Date().toISOString() };
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (parsed && Array.isArray(parsed.records)) {
-      return {
-        version: typeof parsed.version === 'number' ? parsed.version : 0,
-        records: parsed.records as InstructionRefinementRecord[],
-        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString()
-      };
-    }
-  } catch {
-    // recover with empty store
+  const raw = readJsonSync<Partial<InstructionRefinementStore> | null>(filePath, null);
+  if (raw && Array.isArray(raw.records)) {
+    return {
+      version: typeof raw.version === 'number' ? raw.version : 0,
+      records: raw.records as InstructionRefinementRecord[],
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString()
+    };
   }
   return { version: 0, records: [], updatedAt: new Date().toISOString() };
 }
@@ -96,7 +93,7 @@ function mutateStore<T>(
   customBaseDir?: string
 ): T {
   const { dir, filePath, lockPath } = resolvePaths(customBaseDir);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  ensureDir(dir);
   return withNightwatchFileLock(lockPath, () => {
     const current = readStore(customBaseDir);
     const { next, result } = fn(current);
@@ -105,9 +102,7 @@ function mutateStore<T>(
       records: next.records.slice(0, MAX_RECORDS),
       updatedAt: new Date().toISOString()
     };
-    const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-    fs.writeFileSync(tmp, JSON.stringify(trimmed, null, 2), 'utf8');
-    fs.renameSync(tmp, filePath);
+    atomicWriteJsonSync(filePath, trimmed, { spaces: 2, ensureParent: false });
     return result;
   });
 }

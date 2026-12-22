@@ -5,8 +5,13 @@ import type { BoundedTask, ReminderItem } from './src/types.js';
 import { gatedFetch } from './nightwatch/integration.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { formatInTimezone, getEffectiveUserTemporalProfile } from './temporal_context.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir as ensureStateDir,
+  readJsonSync,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const TELEGRAM_STATE_FILE = 'telegram_state.json';
 
 export interface TelegramStateData {
@@ -60,15 +65,13 @@ export interface TelegramInboundMessage {
 }
 
 function ensureDir(dir: string): void {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  ensureStateDir(dir);
 }
 
 function getTelegramStatePath(customBaseDir?: string): string {
-  const baseDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
-  ensureDir(baseDir);
-  return path.join(baseDir, TELEGRAM_STATE_FILE);
+  const { baseDir, filePath } = resolveStatePaths(TELEGRAM_STATE_FILE, { customBaseDir });
+  ensureStateDir(baseDir);
+  return filePath;
 }
 
 export function loadTelegramState(customBaseDir?: string): TelegramStateData {
@@ -115,7 +118,6 @@ export function loadTelegramState(customBaseDir?: string): TelegramStateData {
 
 export function saveTelegramState(state: TelegramStateData, customBaseDir?: string): void {
   const filePath = getTelegramStatePath(customBaseDir);
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
   const safe: TelegramStateData = {
     lastUpdateId: state.lastUpdateId,
     processedUpdateIds: state.processedUpdateIds.slice(-200),
@@ -131,8 +133,7 @@ export function saveTelegramState(state: TelegramStateData, customBaseDir?: stri
     ...(state.lastError ? { lastError: state.lastError } : {}),
     updatedAt: new Date().toISOString()
   };
-  fs.writeFileSync(tmp, JSON.stringify(safe, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  atomicWriteJsonSync(filePath, safe, { spaces: 2, mode: 0o600, ensureParent: false });
 }
 
 function maskChatId(raw: string): string | undefined {
@@ -154,23 +155,17 @@ export interface TelegramConfigData {
 }
 
 export function loadTelegramConfig(customBaseDir?: string): TelegramConfigData {
-  const baseDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
-  const filePath = path.join(baseDir, 'telegram_config.json');
-  if (!fs.existsSync(filePath)) return {};
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch {
-    return {};
-  }
+  const { filePath } = resolveStatePaths('telegram_config.json', { customBaseDir });
+  return readJsonSync<TelegramConfigData>(filePath, () => ({}));
 }
 
 export function saveTelegramConfig(config: TelegramConfigData, customBaseDir?: string): void {
-  const baseDir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
-  ensureDir(baseDir);
-  const filePath = path.join(baseDir, 'telegram_config.json');
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify({ ...config, updatedAt: new Date().toISOString() }, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  const { filePath } = resolveStatePaths('telegram_config.json', { customBaseDir });
+  atomicWriteJsonSync(filePath, { ...config, updatedAt: new Date().toISOString() }, {
+    spaces: 2,
+    mode: 0o600,
+    ensureParent: true
+  });
 }
 
 export function getEffectiveTelegramBotToken(customBaseDir?: string): string {

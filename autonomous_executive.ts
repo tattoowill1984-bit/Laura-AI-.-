@@ -8,6 +8,11 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'events';
 import { GoogleGenAI } from '@google/genai';
 import {
+  atomicWriteJsonSync,
+  ensureDir,
+  resolveStatePaths
+} from './server/core/stateStore.js';
+import {
   RuntimeHeartbeatDeliveryRecord,
   RuntimeHeartbeatStatusSnapshot,
   UnifiedExecutiveState,
@@ -193,9 +198,7 @@ function savePersistedExecutiveData(data: ExecutivePersistedData, customBaseDir?
   const { baseDir, filePath } = resolveExecutivePaths(customBaseDir);
   ensureStorage(baseDir);
   try {
-    const tmpPath = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
-    fs.renameSync(tmpPath, filePath);
+    atomicWriteJsonSync(filePath, data, { spaces: 2, ensureParent: false });
   } catch (err) {
     console.warn('[AutonomousExecutive] Notice saving state:', err);
   }
@@ -1330,12 +1333,9 @@ function loadProactiveTriggerState(customBaseDir?: string): ProactiveTriggerStat
 }
 
 function saveProactiveTriggerState(state: ProactiveTriggerStatusSnapshot, customBaseDir?: string): void {
-  const dir = customBaseDir ? path.resolve(customBaseDir) : path.resolve(process.cwd(), '.sovereign_state');
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  const filePath = path.join(dir, PROACTIVE_TRIGGER_STATE_FILE);
-  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  const { baseDir, filePath } = resolveStatePaths(PROACTIVE_TRIGGER_STATE_FILE, { customBaseDir });
+  ensureDir(baseDir);
+  atomicWriteJsonSync(filePath, state, { spaces: 2, ensureParent: false });
 }
 
 export function getProactiveTriggerStatus(customBaseDir?: string): ProactiveTriggerStatusSnapshot {

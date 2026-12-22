@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { redactSecrets, withNightwatchFileLock } from './nightwatch/index.js';
+import {
+  atomicWriteJsonSync,
+  ensureDir,
+  readJsonSync,
+  resolveStatePaths
+} from './server/core/stateStore.js';
 
 export type EverydayListCategory = 'groceries' | 'errands' | 'packing' | 'shopping' | 'checklist';
 
@@ -23,17 +29,15 @@ export interface EverydayListRecord {
   updatedAt: string;
 }
 
-const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const LISTS_FILE = 'everyday_lists.json';
 const LISTS_LOCK = 'everyday_lists.lock';
 
 function resolvePaths(customBaseDir?: string): { dir: string; filePath: string; lockPath: string } {
-  const dir = customBaseDir ? path.resolve(customBaseDir) : DEFAULT_STATE_DIR;
-  return {
-    dir,
-    filePath: path.join(dir, LISTS_FILE),
-    lockPath: path.join(dir, LISTS_LOCK)
-  };
+  const { baseDir, filePath, lockPath } = resolveStatePaths(LISTS_FILE, {
+    customBaseDir,
+    lockFilename: LISTS_LOCK
+  });
+  return { dir: baseDir, filePath, lockPath: lockPath! };
 }
 
 function slugifyListName(name: string): string {
@@ -60,13 +64,9 @@ function inferCategory(name: string, explicit?: string): EverydayListCategory {
 
 function readLists(customBaseDir?: string): EverydayListRecord[] {
   const { filePath } = resolvePaths(customBaseDir);
-  if (!fs.existsSync(filePath)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return Array.isArray(parsed) ? (parsed as EverydayListRecord[]) : [];
-  } catch {
-    return [];
-  }
+  return readJsonSync<EverydayListRecord[]>(filePath, () => [], {
+    validate: (value): value is EverydayListRecord[] => Array.isArray(value)
+  });
 }
 
 function mutateLists<T>(
@@ -74,13 +74,11 @@ function mutateLists<T>(
   customBaseDir?: string
 ): T {
   const { dir, filePath, lockPath } = resolvePaths(customBaseDir);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  ensureDir(dir);
   return withNightwatchFileLock(lockPath, () => {
     const current = readLists(customBaseDir);
     const { next, result } = fn(current);
-    const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
-    fs.renameSync(tmp, filePath);
+    atomicWriteJsonSync(filePath, next, { spaces: 2, ensureParent: false });
     return result;
   });
 }
