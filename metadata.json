@@ -1,6 +1,6 @@
 {
   "name": "LARUA AI",
-  "description": "Autonomous Personal AI Assistant for reminders, scheduling, memory, communications, and research.",
-  "requestFramePermissions": [],
+  "description": "Autonomous Personal AI Assistant with memory, reminders, scheduling, live web search, and optional camera and microphone access for live voice and vision conversations (browser permission required).",
+  "requestFramePermissions": ["camera", "microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

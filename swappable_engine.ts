@@ -898,20 +898,29 @@ export async function executeGeminiStreamingTurn(
       }
 
       const hasMoreCapableFallback = i + 1 < modelsToRun.length;
+      const isShortBurst429 =
+        classified.category === 'quota_exhausted' &&
+        typeof classified.retryAfterSec === 'number' &&
+        classified.retryAfterSec <= 3;
+      const isTransient503 = classified.category === 'temporary_outage';
       const canRetryToolFree =
-        classified.category !== 'quota_exhausted' &&
-        classified.category !== 'auth_failure' &&
-        classified.category !== 'model_unavailable' &&
-        classified.category !== 'temporary_outage' &&
-        classified.category !== 'unconfigured' &&
-        !(hasActionTools && hasMoreCapableFallback) &&
+        (isTransient503 ||
+          isShortBurst429 ||
+          (classified.category !== 'quota_exhausted' &&
+            classified.category !== 'auth_failure' &&
+            classified.category !== 'model_unavailable' &&
+            classified.category !== 'unconfigured' &&
+            !(hasActionTools && hasMoreCapableFallback))) &&
         !streamedSuccessfully &&
         !isClientDisconnected?.();
 
       if (canRetryToolFree) {
         try {
-          if (classified.category === 'temporary_outage') {
-            await new Promise((r) => setTimeout(r, 750));
+          if (isTransient503 || isShortBurst429) {
+            const delayMs = isShortBurst429
+              ? Math.min(3500, Math.max(500, (classified.retryAfterSec || 1) * 1000))
+              : 650 + Math.floor(Math.random() * 450);
+            await new Promise((r) => setTimeout(r, delayMs));
           }
           if (isClientDisconnected?.()) break;
           const plainStream = await ai.models.generateContentStream({

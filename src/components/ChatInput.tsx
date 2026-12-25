@@ -14,7 +14,8 @@ import {
   Loader2,
   Maximize2,
   Check,
-  Monitor
+  Monitor,
+  Radio
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { MessageAttachment } from '../types';
@@ -25,6 +26,12 @@ import {
   loadAndClearSharedTextDraft,
   clearPendingAttachmentsDraft
 } from '../lib/pendingAttachmentsStore';
+import {
+  LivePresenceController,
+  LivePresenceSnapshot,
+  MediaStreamLike,
+  isExplicitSnapshotRequest
+} from '../lib/livePresenceController';
 
 interface ChatInputProps {
   onSend: (message: string, attachments?: MessageAttachment[]) => void;
@@ -33,6 +40,7 @@ interface ChatInputProps {
   onClearInsertedText?: () => void;
   droppedBatch?: { id: number; files: File[] } | null;
   onDroppedBatchHandled?: () => void;
+  pauseLiveListening?: boolean;
 }
 
 interface AttachmentFile {
@@ -89,6 +97,7 @@ function getEffectiveMimeType(file: File): string {
     case 'webm': return 'video/webm';
     case 'doc': return 'application/msword';
     case 'docx': return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    case 'zip': return 'application/zip';
     case 'svg': return 'image/svg+xml';
     default: return file.type || 'text/plain';
   }
@@ -184,7 +193,8 @@ export function ChatInput({
   insertedText,
   onClearInsertedText,
   droppedBatch,
-  onDroppedBatchHandled
+  onDroppedBatchHandled,
+  pauseLiveListening = false
 }: ChatInputProps) {
   const [input, setInput] = useState(() => {
     try {
@@ -244,6 +254,30 @@ export function ChatInput({
   const audioContextRef = useRef<AudioContext | null>(null);
   const levelRafRef = useRef<number | null>(null);
   const speechFallbackTextRef = useRef('');
+
+  // Live Voice & Vision Session State (direct from chat bar, explicit-only snapshots, audio-only recovery)
+  const [liveState, setLiveState] = useState<LivePresenceSnapshot>({
+    status: 'idle',
+    hasAudio: false,
+    hasVideo: false,
+    cameraError: null,
+    error: null,
+    speechSupported: true,
+    caption: ''
+  });
+  const [isRetryingCamera, setIsRetryingCamera] = useState(false);
+  const liveVideoRef = useRef<HTMLVideoElement>(null);
+  const liveStreamRef = useRef<MediaStreamLike | null>(null);
+  const liveControllerRef = useRef<LivePresenceController | null>(null);
+  const isBusyRef = useRef(isLoading || pauseLiveListening);
+  const onSendRef = useRef(onSend);
+
+  useEffect(() => {
+    isBusyRef.current = isLoading || pauseLiveListening;
+  }, [isLoading, pauseLiveListening]);
+  useEffect(() => {
+    onSendRef.current = onSend;
+  }, [onSend]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -469,11 +503,87 @@ export function ChatInput({
     setAudioLevel(0);
   }, []);
 
+  const captureLiveVideoFrame = useCallback((): MessageAttachment | null => {
+    const video = liveVideoRef.current;
+    if (!video || !liveStreamRef.current) return null;
+    if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return null;
+    try {
+      const maxDim = 640;
+      const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+      const targetW = Math.max(1, Math.round(video.videoWidth * scale));
+      const targetH = Math.max(1, Math.round(video.videoHeight * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(video, 0, 0, targetW, targetH);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+      const base64 = dataUrl.split(',')[1] || '';
+      if (!base64) return null;
+      return {
+        mimeType: 'image/jpeg',
+        data: base64,
+        name: `snapshot_${Date.now()}.jpg`,
+        size: Math.round((base64.length * 3) / 4)
+      };
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const getLiveController = useCallback(() => {
+    if (liveControllerRef.current) return liveControllerRef.current;
+    const ctrl = new LivePresenceController({
+      getUserMedia: navigator.mediaDevices?.getUserMedia
+        ? (constraints) => navigator.mediaDevices.getUserMedia(constraints)
+        : undefined,
+      createRecognition: () => {
+        const Ctor = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+        return Ctor ? new Ctor() : null;
+      },
+      language: typeof navigator !== 'undefined' ? navigator.language || 'en-US' : 'en-US',
+      isBusy: () => isBusyRef.current,
+      captureFrame: () => captureLiveVideoFrame(),
+      onUtterance: (text, snapshotAttachment) => {
+        onSendRef.current(text, snapshotAttachment ? [snapshotAttachment] : undefined);
+      },
+      onStateChange: (next) => {
+        setLiveState(next);
+      },
+      onStreamChange: (stream, hasVideo) => {
+        liveStreamRef.current = stream;
+        if (liveVideoRef.current) {
+          if (stream && hasVideo) {
+            liveVideoRef.current.srcObject = stream as unknown as MediaStream;
+            liveVideoRef.current.play().catch(() => {});
+          } else {
+            liveVideoRef.current.srcObject = null;
+          }
+        }
+      }
+    });
+    liveControllerRef.current = ctrl;
+    return ctrl;
+  }, [captureLiveVideoFrame]);
+
+  const stopLiveMode = useCallback(() => {
+    liveControllerRef.current?.stop();
+  }, []);
+
+  useEffect(() => {
+    if (liveState.status === 'active' && liveState.hasVideo && liveVideoRef.current && liveStreamRef.current) {
+      liveVideoRef.current.srcObject = liveStreamRef.current as unknown as MediaStream;
+      liveVideoRef.current.play().catch(() => {});
+    }
+  }, [liveState.status, liveState.hasVideo]);
+
   useEffect(() => {
     const urls = activeObjectUrlsRef.current;
     return () => {
       stopCameraStream();
       cleanupListeningResources();
+      liveControllerRef.current?.stop();
       urls.forEach((url) => {
         try {
           URL.revokeObjectURL(url);
@@ -991,6 +1101,59 @@ export function ChatInput({
     }
   };
 
+  const handleToggleLiveMode = async () => {
+    setFileError(null);
+    const ctrl = getLiveController();
+    const currentStatus = ctrl.getSnapshot().status;
+    if (currentStatus === 'active' || currentStatus === 'starting') {
+      ctrl.stop();
+      return;
+    }
+    if (isListening) {
+      stopListening(true);
+    }
+    const result = await ctrl.start();
+    if (result.status === 'error' && result.error) {
+      setFileError(result.error);
+    }
+  };
+
+  const handleRetryLiveCamera = async () => {
+    const ctrl = liveControllerRef.current;
+    if (!ctrl || isRetryingCamera) return;
+    setIsRetryingCamera(true);
+    try {
+      await ctrl.retryCamera();
+    } finally {
+      setIsRetryingCamera(false);
+    }
+  };
+
+  const handleLiveExplicitSnapshot = () => {
+    const ctrl = liveControllerRef.current;
+    if (!ctrl) return;
+    const frame = ctrl.captureSnapshot();
+    if (!frame) {
+      setFileError('Camera frame is not ready yet. Try again in a moment.');
+      return;
+    }
+    const previewUrl = `data:${frame.mimeType};base64,${frame.data}`;
+    const snapAtt: AttachmentFile = {
+      id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      name: frame.name || `snapshot_${Date.now()}.jpg`,
+      mimeType: frame.mimeType,
+      base64: frame.data,
+      size: frame.size || Math.round((frame.data.length * 3) / 4),
+      preview: previewUrl
+    };
+    setAttachments((prev) => {
+      const next = [...prev, snapAtt];
+      attachmentsRef.current = next;
+      return next;
+    });
+    textareaRef.current?.focus();
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (isListening) {
@@ -998,16 +1161,22 @@ export function ChatInput({
     }
 
     if ((input.trim() || attachments.length > 0) && !isLoading && !isProcessingFiles) {
+      const outgoingAttachments: MessageAttachment[] = attachments.map((a) => ({
+        mimeType: a.mimeType,
+        data: a.stagedId ? '' : a.base64,
+        name: a.name,
+        size: a.size,
+        ...(a.stagedId ? { stagedId: a.stagedId } : {})
+      }));
+      // Camera access alone never authorizes capture: only snap if the user explicitly asked in text.
+      if (liveState.status === 'active' && liveState.hasVideo && isExplicitSnapshotRequest(input)) {
+        const requestedFrame = liveControllerRef.current?.captureSnapshot();
+        if (requestedFrame) outgoingAttachments.push(requestedFrame);
+      }
       onSend(
         input,
-        attachments.length > 0
-          ? attachments.map((a) => ({
-              mimeType: a.mimeType,
-              data: a.stagedId ? '' : a.base64,
-              name: a.name,
-              size: a.size,
-              ...(a.stagedId ? { stagedId: a.stagedId } : {})
-            }))
+        outgoingAttachments.length > 0
+          ? outgoingAttachments
           : undefined
       );
       attachments.forEach((a) => {
@@ -1299,6 +1468,88 @@ export function ChatInput({
           >
             <X className="w-3.5 h-3.5" />
           </button>
+        </div>
+      )}
+
+      {(liveState.status === 'starting' || liveState.status === 'active') && (
+        <div className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl bg-emerald-950/40 border border-emerald-400/30 text-xs text-emerald-100">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {liveState.status === 'starting' ? (
+              <Loader2 className="w-3.5 h-3.5 text-emerald-300 animate-spin shrink-0" />
+            ) : liveState.hasVideo ? (
+              <div className="relative w-12 h-8 rounded-md overflow-hidden border border-emerald-400/40 bg-black shrink-0">
+                <video
+                  ref={liveVideoRef}
+                  muted
+                  playsInline
+                  autoPlay
+                  className="w-full h-full object-cover -scale-x-100"
+                />
+                <span className="absolute top-1 left-1 w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              </div>
+            ) : (
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+            )}
+            <div className="min-w-0 flex flex-col">
+              <span className="font-medium whitespace-nowrap text-emerald-100">
+                {liveState.status === 'starting'
+                  ? 'Starting voice & vision...'
+                  : liveState.hasVideo
+                  ? 'Live voice & vision · Snap on request'
+                  : 'Live voice active'}
+              </span>
+              <span className="text-[11px] text-emerald-200/80 truncate italic">
+                {liveState.status === 'starting'
+                  ? 'Waiting for browser permission...'
+                  : pauseLiveListening
+                  ? 'LARUA is speaking...'
+                  : isLoading
+                  ? 'LARUA is thinking...'
+                  : liveState.caption
+                  ? `“${liveState.caption}”`
+                  : liveState.cameraError
+                  ? liveState.cameraError
+                  : liveState.speechSupported
+                  ? liveState.hasVideo
+                    ? 'Listening — say “take a photo” or tap Snap to share a frame'
+                    : 'Listening naturally — speak anytime...'
+                  : liveState.hasVideo
+                  ? 'Camera live — tap Snap to share a frame'
+                  : 'Use the mic button to record a message'}
+              </span>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {liveState.status === 'active' && liveState.hasVideo && (
+              <button
+                type="button"
+                onClick={handleLiveExplicitSnapshot}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600/80 hover:bg-emerald-500 text-white text-[11px] font-medium cursor-pointer"
+                title="Capture & attach a snapshot now"
+              >
+                <Camera className="w-3 h-3" />
+                <span>Snap</span>
+              </button>
+            )}
+            {liveState.status === 'active' && !liveState.hasVideo && liveState.cameraError && (
+              <button
+                type="button"
+                onClick={handleRetryLiveCamera}
+                disabled={isRetryingCamera}
+                className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-emerald-100 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                title="Retry camera without interrupting voice"
+              >
+                {isRetryingCamera ? 'Retrying...' : 'Retry cam'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={stopLiveMode}
+              className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-medium cursor-pointer"
+            >
+              Stop
+            </button>
+          </div>
         </div>
       )}
 
@@ -1609,6 +1860,40 @@ export function ChatInput({
           />
 
           <div className="flex items-center gap-1 pb-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleToggleLiveMode}
+              disabled={isTranscribing}
+              className={cn(
+                'min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/60',
+                liveState.status === 'active'
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                  : liveState.status === 'starting'
+                  ? 'bg-emerald-500/15 text-emerald-200 border border-emerald-400/30'
+                  : liveState.status === 'error'
+                  ? 'bg-amber-500/15 text-amber-300 border border-amber-400/30'
+                  : 'text-slate-400 hover:text-slate-100 hover:bg-white/8'
+              )}
+              title={
+                liveState.status === 'active'
+                  ? 'Stop live voice & vision'
+                  : liveState.status === 'starting'
+                  ? 'Cancel starting live voice & vision'
+                  : 'Start live voice & vision (captures images only when asked)'
+              }
+              aria-label={
+                liveState.status === 'active' || liveState.status === 'starting'
+                  ? 'Stop live voice and vision'
+                  : 'Start live voice and vision'
+              }
+              aria-pressed={liveState.status === 'active'}
+            >
+              {liveState.status === 'starting' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Radio className={cn('w-4 h-4', liveState.status === 'active' && 'animate-pulse')} />
+              )}
+            </button>
             <button
               type="button"
               onClick={handleToggleVoice}

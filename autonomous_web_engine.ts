@@ -8,6 +8,17 @@ import { gatedFetch, gateOutboundUrlWithNightwatch } from './nightwatch/integrat
 import { reportNightwatchSignal } from './nightwatch/core';
 import { quarantineArtifact } from './nightwatch/defense';
 import { isolateUntrusted } from './nightwatch/isolation';
+import {
+  InternetInfraHealth,
+  WebProviderId,
+  fenceUntrustedWebText,
+  getInternetInfraHealth,
+  recordProviderFailure,
+  recordProviderSuccess,
+  runWithSmartRetry,
+  shouldSkipProvider,
+  smartGatedFetch
+} from './server/core/webInfrastructure';
 
 const STORAGE_PATH = path.join(process.cwd(), '.sovereign_state');
 const AUDIT_LOG_PATH = path.join(STORAGE_PATH, 'web_audit.json');
@@ -20,6 +31,8 @@ export interface WebSearchResultItem {
   domain: string;
   source?: string;
   publishedDate?: string;
+  trustBoundary?: 'untrusted_external_web';
+  injectionSignalsDetected?: number;
 }
 
 export interface WebBrowseResult {
@@ -40,6 +53,8 @@ export interface WebBrowseResult {
   ethicsNotice?: string;
   privacyScrubbedCount: number;
   injectionSignalsDetected?: number;
+  untrusted?: boolean;
+  trustBoundary?: 'untrusted_external_web';
   fromCache: boolean;
   latencyMs: number;
 }
@@ -155,6 +170,7 @@ export interface InternetGatewayStatus {
     totalRequests: number;
     hitRatePercent: number;
   };
+  infrastructure?: InternetInfraHealth;
   recentAuditLogs: WebAuditEntry[];
 }
 
@@ -168,8 +184,8 @@ const hostRequestTimestamps = new Map<string, number[]>();
 const RATE_LIMIT_WINDOW_MS = 10000;
 const RATE_LIMIT_MAX_PER_WINDOW = 6;
 
-// Robots.txt Cache: Map<hostname, { timestamp: number; disallows: string[] }>
-const robotsCache = new Map<string, { timestamp: number; disallows: string[] }>();
+// Robots.txt Cache: Map<hostname, { timestamp: number; disallows: string[]; allows: string[] }>
+const robotsCache = new Map<string, { timestamp: number; disallows: string[]; allows: string[] }>();
 const ROBOTS_CACHE_TTL_MS = 1000 * 60 * 60; // 1 hour
 
 // Response Cache: Map<cacheKey, { timestamp: number; data: any; bytes: number }>
@@ -540,16 +556,18 @@ function enforceRateLimit(hostname: string): boolean {
   return true;
 }
 
-// Fetch and evaluate robots.txt
+// Fetch and evaluate robots.txt (RFC 9309 group matching + longest-match Allow/Disallow precedence)
 async function checkRobotsTxtCompliance(urlObj: URL): Promise<{ allowed: boolean; reason?: string }> {
   const hostname = urlObj.hostname.toLowerCase();
   const cached = robotsCache.get(hostname);
   const now = Date.now();
 
   let disallowRules: string[] = [];
+  let allowRules: string[] = [];
 
   if (cached && now - cached.timestamp < ROBOTS_CACHE_TTL_MS) {
     disallowRules = cached.disallows;
+    allowRules = cached.allows;
   } else {
     try {
       const robotsUrl = `${urlObj.protocol}//${urlObj.host}/robots.txt`;
@@ -562,38 +580,107 @@ async function checkRobotsTxtCompliance(urlObj: URL): Promise<{ allowed: boolean
 
       if (res.ok) {
         const text = await res.text();
-        const lines = text.split('\n');
-        let isRelevantAgent = false;
+        const lines = text.split(/\r?\n/);
 
-        for (const line of lines) {
-          const clean = line.trim();
-          if (!clean || clean.startsWith('#')) continue;
+        const specificDisallows: string[] = [];
+        const specificAllows: string[] = [];
+        const wildcardDisallows: string[] = [];
+        const wildcardAllows: string[] = [];
 
-          const [key, ...vals] = clean.split(':');
-          const field = key?.trim().toLowerCase();
-          const value = vals.join(':')?.trim();
+        let currentGroupHasSpecific = false;
+        let currentGroupHasWildcard = false;
+        let sawRuleInGroup = false;
+        let sawSpecificGroup = false;
+
+        for (const rawLine of lines) {
+          const withoutComment = rawLine.replace(/#.*$/, '').trim();
+          if (!withoutComment) continue;
+
+          const colonIdx = withoutComment.indexOf(':');
+          if (colonIdx === -1) continue;
+          const field = withoutComment.slice(0, colonIdx).trim().toLowerCase();
+          const value = withoutComment.slice(colonIdx + 1).trim();
 
           if (field === 'user-agent') {
+            if (sawRuleInGroup) {
+              currentGroupHasSpecific = false;
+              currentGroupHasWildcard = false;
+              sawRuleInGroup = false;
+            }
             const agent = value.toLowerCase();
-            isRelevantAgent = agent === '*' || agent.includes('larua') || agent.includes('bot');
-          } else if (isRelevantAgent && field === 'disallow' && value) {
-            disallowRules.push(value);
+            if (agent === '*') {
+              currentGroupHasWildcard = true;
+            } else if (agent === 'larua' || agent === 'larua-autonomousagent' || agent.startsWith('larua-')) {
+              currentGroupHasSpecific = true;
+              sawSpecificGroup = true;
+            }
+          } else if (field === 'disallow' || field === 'allow') {
+            sawRuleInGroup = true;
+            if (!value) continue;
+            if (currentGroupHasSpecific) {
+              if (field === 'disallow') specificDisallows.push(value);
+              else specificAllows.push(value);
+            } else if (currentGroupHasWildcard) {
+              if (field === 'disallow') wildcardDisallows.push(value);
+              else wildcardAllows.push(value);
+            }
           }
         }
+
+        if (sawSpecificGroup) {
+          disallowRules = specificDisallows;
+          allowRules = specificAllows;
+        } else {
+          disallowRules = wildcardDisallows;
+          allowRules = wildcardAllows;
+        }
       }
-      robotsCache.set(hostname, { timestamp: now, disallows: disallowRules });
+      robotsCache.set(hostname, { timestamp: now, disallows: disallowRules, allows: allowRules });
     } catch {
       // If robots.txt cannot be fetched or doesn't exist, assume standard polite browsing is allowed
-      robotsCache.set(hostname, { timestamp: now, disallows: [] });
+      robotsCache.set(hostname, { timestamp: now, disallows: [], allows: [] });
     }
   }
 
-  const pathname = urlObj.pathname || '/';
-  for (const rule of disallowRules) {
-    if (rule === '/') return { allowed: false, reason: 'Site disallows all bot access in robots.txt.' };
-    if (pathname.startsWith(rule)) {
-      return { allowed: false, reason: `Path "${pathname}" is disallowed by robots.txt rule: "${rule}".` };
+  const matchesRobotsRule = (target: string, rule: string): number => {
+    if (!rule) return -1;
+    const anchoredEnd = rule.endsWith('$');
+    const patternBody = anchoredEnd ? rule.slice(0, -1) : rule;
+    if (!patternBody.includes('*') && !anchoredEnd) {
+      return target.startsWith(patternBody) ? patternBody.length : -1;
     }
+    const escaped = patternBody.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    const re = new RegExp(`^${escaped}${anchoredEnd ? '$' : ''}`);
+    return re.test(target) ? patternBody.length : -1;
+  };
+
+  const pathAndSearch = `${urlObj.pathname || '/'}${urlObj.search || ''}`;
+  let longestDisallow = -1;
+  let matchedDisallowRule = '';
+  for (const rule of disallowRules) {
+    const len = matchesRobotsRule(pathAndSearch, rule);
+    if (len > longestDisallow) {
+      longestDisallow = len;
+      matchedDisallowRule = rule;
+    }
+  }
+
+  let longestAllow = -1;
+  for (const rule of allowRules) {
+    const len = matchesRobotsRule(pathAndSearch, rule);
+    if (len > longestAllow) {
+      longestAllow = len;
+    }
+  }
+
+  if (longestDisallow >= 0 && longestDisallow > longestAllow) {
+    if (matchedDisallowRule === '/') {
+      return { allowed: false, reason: 'Site disallows all bot access in robots.txt.' };
+    }
+    return {
+      allowed: false,
+      reason: `Path "${urlObj.pathname || '/'}" is disallowed by robots.txt rule: "${matchedDisallowRule}".`
+    };
   }
 
   return { allowed: true };
@@ -1052,12 +1139,14 @@ export async function autonomousSearch(
             }
           }
 
-          const results = Array.from(resultsByUrl.values()).slice(0, limit);
+          const results = fenceSearchResults(Array.from(resultsByUrl.values()).slice(0, limit));
+          const summaryFenced = fenceUntrustedWebText(summary, 'google_grounding', cleanQuery);
+          recordProviderSuccess('google_grounding', Date.now() - startTime, 200);
           const out = {
             success: true,
             query: cleanQuery,
             results,
-            summary,
+            summary: summaryFenced.text,
             source: 'google_grounding' as const,
             latencyMs: Date.now() - startTime,
             privacyScrubbedCount: redactions
@@ -1111,34 +1200,38 @@ export async function autonomousSearch(
           }
 
           const seenUrls = new Set<string>();
-          const results: WebSearchResultItem[] = groundingChunks
-            .map((c: any, idx: number) => {
-              const uri = c.web?.uri || '';
-              if (!uri) return null;
-              const norm = normalizeCandidateUrl(uri);
-              if (seenUrls.has(norm)) return null;
-              seenUrls.add(norm);
-              let domain = 'Web';
-              try {
-                domain = new URL(uri).hostname.replace(/^www\./, '');
-              } catch {}
-              const perChunkSnippet = chunkSnippetMap.get(idx);
-              return {
-                title: c.web?.title || 'Web Reference',
-                url: uri,
-                snippet: perChunkSnippet || (summary.length > 160 ? `${summary.slice(0, 160)}...` : summary),
-                domain,
-                source: 'Google Search'
-              };
-            })
-            .filter((item: WebSearchResultItem | null): item is WebSearchResultItem => Boolean(item && item.url))
-            .slice(0, limit);
+          const results = fenceSearchResults(
+            groundingChunks
+              .map((c: any, idx: number) => {
+                const uri = c.web?.uri || '';
+                if (!uri) return null;
+                const norm = normalizeCandidateUrl(uri);
+                if (seenUrls.has(norm)) return null;
+                seenUrls.add(norm);
+                let domain = 'Web';
+                try {
+                  domain = new URL(uri).hostname.replace(/^www\./, '');
+                } catch {}
+                const perChunkSnippet = chunkSnippetMap.get(idx);
+                return {
+                  title: c.web?.title || 'Web Reference',
+                  url: uri,
+                  snippet: perChunkSnippet || (summary.length > 160 ? `${summary.slice(0, 160)}...` : summary),
+                  domain,
+                  source: 'Google Search'
+                };
+              })
+              .filter((item: WebSearchResultItem | null): item is WebSearchResultItem => Boolean(item && item.url))
+              .slice(0, limit)
+          );
+          const summaryFenced = fenceUntrustedWebText(summary, 'google_grounding', cleanQuery);
+          recordProviderSuccess('google_grounding', Date.now() - startTime, 200);
 
           const out = {
             success: true,
             query: cleanQuery,
             results,
-            summary,
+            summary: summaryFenced.text,
             source: 'google_grounding' as const,
             latencyMs: Date.now() - startTime,
             privacyScrubbedCount: redactions
@@ -1169,51 +1262,214 @@ export async function autonomousSearch(
     }
   }
 
-  // 4. Secondary: Autonomous Web Search Synthesis (Polite Public Meta-Search)
-  try {
-    const encoded = encodeURIComponent(cleanQuery);
-    const searchUrl = `https://html.duckduckgo.com/html/?q=${encoded}`;
-    const searchRes = await gatedFetch(
-      searchUrl,
-      {
-        headers: {
-          'User-Agent': USER_AGENT,
-          'Accept': 'text/html,application/xhtml+xml',
-          'Accept-Language': 'en-US,en;q=0.9'
-        }
-      },
-      { purpose: 'web', timeoutMs: REQUEST_TIMEOUT_MS }
-    );
+  // 4. Secondary: Multi-provider Autonomous Web Search (DuckDuckGo HTML -> Bing full-web -> Wikipedia API -> DDG Instant Answer)
+  const encoded = encodeURIComponent(cleanQuery);
+  const browserLikeUa =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
 
-    if (searchRes.ok) {
-      const html = await searchRes.text();
-      const results = parseDuckDuckGoSearchHtml(html, cleanQuery, limit);
-
-      const out = {
-        success: true,
-        query: cleanQuery,
-        results,
-        summary: results.length > 0
-          ? `Autonomous search retrieved ${results.length} verified listings for "${cleanQuery}". Grounded in live internet crawl.`
-          : `Search completed for query "${cleanQuery}". No matching results found.`,
-        source: 'autonomous_crawler' as const,
-        latencyMs: Date.now() - startTime,
-        privacyScrubbedCount: redactions
-      };
-
-      memoryCache.set(cacheKey, { timestamp: Date.now(), data: out, bytes: JSON.stringify(out).length });
-      logWebAudit({
-        operation: 'search',
-        target: cleanQuery,
-        status: 'success',
-        latencyMs: out.latencyMs,
-        privacyScrubbedCount: redactions
-      });
-
-      return out;
+  const finalizeCrawlerResults = (
+    results: WebSearchResultItem[],
+    providerLabel: string,
+    providerId?: WebProviderId
+  ) => {
+    const fencedResults = fenceSearchResults(results);
+    const injectionHits = fencedResults.reduce((acc, r) => acc + (r.injectionSignalsDetected || 0), 0);
+    if (providerId) {
+      recordProviderSuccess(providerId, Date.now() - startTime, 200);
     }
-  } catch {
-    // Secondary search provider encountered an error
+    const out = {
+      success: true,
+      query: cleanQuery,
+      results: fencedResults,
+      summary: `Autonomous search retrieved ${fencedResults.length} verified listing(s) for "${cleanQuery}" via ${providerLabel}. External content is treated as untrusted input.`,
+      source: 'autonomous_crawler' as const,
+      latencyMs: Date.now() - startTime,
+      privacyScrubbedCount: redactions,
+      ...(injectionHits > 0 ? { injectionSignalsDetected: injectionHits } : {})
+    };
+    memoryCache.set(cacheKey, { timestamp: Date.now(), data: out, bytes: JSON.stringify(out).length });
+    logWebAudit({
+      operation: 'search',
+      target: cleanQuery,
+      status: 'success',
+      latencyMs: out.latencyMs,
+      privacyScrubbedCount: redactions,
+      details: `provider=${providerLabel}, results=${fencedResults.length}, injectionHits=${injectionHits}`
+    });
+    return out;
+  };
+
+  // Never skip every provider simultaneously (if all are in cooldown, allow probing again)
+  const crawlerIds: WebProviderId[] = ['duckduckgo_html', 'bing_web', 'wikipedia_api', 'duckduckgo_instant'];
+  const allCrawlerCoolingDown = crawlerIds.every((id) => shouldSkipProvider(id));
+  const allowProvider = (id: WebProviderId) => allCrawlerCoolingDown || !shouldSkipProvider(id);
+
+  // 4a. DuckDuckGo HTML (cools down immediately on HTTP 202 anti-bot challenge; retries transient errors)
+  if (allowProvider('duckduckgo_html')) {
+    const pStart = Date.now();
+    try {
+      const searchUrl = `https://html.duckduckgo.com/html/?q=${encoded}`;
+      const searchRes = await smartGatedFetch(
+        searchUrl,
+        {
+          headers: {
+            'User-Agent': USER_AGENT,
+            'Accept': 'text/html,application/xhtml+xml',
+            'Accept-Language': 'en-US,en;q=0.9'
+          }
+        },
+        { purpose: 'web_discovery', timeoutMs: REQUEST_TIMEOUT_MS },
+        { maxAttempts: 2, baseDelayMs: 250, maxDelayMs: 1200 }
+      );
+      if (searchRes.status === 200) {
+        const html = await searchRes.text();
+        const results = parseDuckDuckGoSearchHtml(html, cleanQuery, limit);
+        if (results.length > 0) {
+          return finalizeCrawlerResults(results, 'DuckDuckGo HTML', 'duckduckgo_html');
+        }
+        recordProviderFailure('duckduckgo_html', 'Returned HTTP 200 with 0 parsed results', 200);
+      } else {
+        recordProviderFailure(
+          'duckduckgo_html',
+          searchRes.status === 202 ? 'HTTP 202 anti-bot challenge' : `HTTP ${searchRes.status}`,
+          searchRes.status,
+          { immediateCooldown: searchRes.status === 202 }
+        );
+      }
+    } catch (err: any) {
+      recordProviderFailure('duckduckgo_html', err?.message || 'Request failed', null);
+    }
+    void pStart;
+  }
+
+  // 4b. Bing Full-Web Organic Search (broad live WWW coverage with smart retry)
+  if (allowProvider('bing_web')) {
+    try {
+      const bingUrl = `https://www.bing.com/search?q=${encoded}&cc=US&mkt=en-US&setlang=en`;
+      const bingRes = await smartGatedFetch(
+        bingUrl,
+        {
+          headers: {
+            'User-Agent': browserLikeUa,
+            'Accept': 'text/html,application/xhtml+xml',
+            'Accept-Language': 'en-US,en;q=0.9'
+          }
+        },
+        { purpose: 'web_discovery', timeoutMs: REQUEST_TIMEOUT_MS },
+        { maxAttempts: 2, baseDelayMs: 300, maxDelayMs: 1800 }
+      );
+      if (bingRes.status === 200) {
+        const html = await bingRes.text();
+        const results = parseBingSearchHtml(html, limit);
+        if (results.length > 0) {
+          return finalizeCrawlerResults(results, 'Bing Web Search', 'bing_web');
+        }
+        recordProviderFailure('bing_web', 'Returned HTTP 200 with 0 parsed results', 200);
+      } else {
+        recordProviderFailure('bing_web', `HTTP ${bingRes.status}`, bingRes.status);
+      }
+    } catch (err: any) {
+      recordProviderFailure('bing_web', err?.message || 'Request failed', null);
+    }
+  }
+
+  // 4c. Wikipedia Open Search API + DuckDuckGo Instant Answer JSON fallback
+  const combinedFallback: WebSearchResultItem[] = [];
+  const seenFallback = new Set<string>();
+  const pushFallback = (item: WebSearchResultItem) => {
+    if (combinedFallback.length >= limit) return;
+    const norm = normalizeCandidateUrl(item.url);
+    if (!item.url || seenFallback.has(norm)) return;
+    if (!validateUrlSafety(item.url).safe) return;
+    seenFallback.add(norm);
+    combinedFallback.push(item);
+  };
+
+  if (allowProvider('wikipedia_api')) {
+    const tWiki = Date.now();
+    try {
+      const wikiRes = await smartGatedFetch(
+        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&srlimit=${Math.min(limit, 5)}&format=json`,
+        { headers: { 'User-Agent': USER_AGENT, 'Accept': 'application/json' } },
+        { purpose: 'web_discovery', timeoutMs: 6000 },
+        { maxAttempts: 2, baseDelayMs: 250, maxDelayMs: 1500 }
+      );
+      if (wikiRes.status === 200) {
+        const wikiJson = (await wikiRes.json()) as any;
+        const items: any[] = wikiJson?.query?.search || [];
+        for (const it of items) {
+          const title = String(it?.title || '').trim();
+          if (!title) continue;
+          const snippet = decodeHtmlEntities(String(it?.snippet || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+          pushFallback({
+            title,
+            url: `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/\s+/g, '_'))}`,
+            snippet: snippet || title,
+            domain: 'en.wikipedia.org',
+            source: 'Wikipedia'
+          });
+        }
+        recordProviderSuccess('wikipedia_api', Date.now() - tWiki, 200);
+      } else {
+        recordProviderFailure('wikipedia_api', `HTTP ${wikiRes.status}`, wikiRes.status);
+      }
+    } catch (err: any) {
+      recordProviderFailure('wikipedia_api', err?.message || 'Request failed', null);
+    }
+  }
+
+  if (allowProvider('duckduckgo_instant')) {
+    const tDdg = Date.now();
+    try {
+      const ddgApiRes = await smartGatedFetch(
+        `https://api.duckduckgo.com/?q=${encoded}&format=json&no_html=1&skip_disambig=1`,
+        { headers: { 'User-Agent': USER_AGENT, 'Accept': 'application/json' } },
+        { purpose: 'web_discovery', timeoutMs: 6000 },
+        { maxAttempts: 2, baseDelayMs: 250, maxDelayMs: 1500 }
+      );
+      if (ddgApiRes.status === 200) {
+        const data = (await ddgApiRes.json()) as any;
+        if (data?.AbstractURL && data?.AbstractText) {
+          let domain = 'web';
+          try {
+            domain = new URL(data.AbstractURL).hostname.replace(/^www\./, '');
+          } catch {}
+          pushFallback({
+            title: String(data.Heading || cleanQuery),
+            url: String(data.AbstractURL),
+            snippet: String(data.AbstractText).slice(0, 260),
+            domain,
+            source: String(data.AbstractSource || 'DuckDuckGo Instant Answer')
+          });
+        }
+        const topics: any[] = Array.isArray(data?.RelatedTopics) ? data.RelatedTopics : [];
+        for (const t of topics) {
+          const firstUrl = t?.FirstURL || t?.Topics?.[0]?.FirstURL;
+          const text = t?.Text || t?.Topics?.[0]?.Text;
+          if (!firstUrl || !text) continue;
+          let domain = 'web';
+          try {
+            domain = new URL(firstUrl).hostname.replace(/^www\./, '');
+          } catch {}
+          pushFallback({
+            title: String(text).split(' - ')[0].slice(0, 90),
+            url: String(firstUrl),
+            snippet: String(text).slice(0, 240),
+            domain,
+            source: 'DuckDuckGo Instant Answer'
+          });
+        }
+        recordProviderSuccess('duckduckgo_instant', Date.now() - tDdg, 200);
+      } else {
+        recordProviderFailure('duckduckgo_instant', `HTTP ${ddgApiRes.status}`, ddgApiRes.status);
+      }
+    } catch (err: any) {
+      recordProviderFailure('duckduckgo_instant', err?.message || 'Request failed', null);
+    }
+  }
+
+  if (combinedFallback.length > 0) {
+    return finalizeCrawlerResults(combinedFallback, 'Wikipedia / Instant Answer');
   }
 
   const failureResult = {
@@ -1239,6 +1495,21 @@ export async function autonomousSearch(
   return failureResult;
 }
 
+function fenceSearchResults(results: WebSearchResultItem[]): WebSearchResultItem[] {
+  return results.map((item) => {
+    const fencedTitle = fenceUntrustedWebText(item.title, item.domain || 'web', item.url);
+    const fencedSnippet = fenceUntrustedWebText(item.snippet, item.domain || 'web', item.url);
+    const signals = fencedTitle.signalsDetected.length + fencedSnippet.signalsDetected.length;
+    return {
+      ...item,
+      title: fencedTitle.text,
+      snippet: fencedSnippet.text,
+      trustBoundary: 'untrusted_external_web',
+      ...(signals > 0 ? { injectionSignalsDetected: signals } : {})
+    };
+  });
+}
+
 function decodeSearchRedirectUrl(rawUrl: string): string {
   const unescaped = decodeHtmlEntities(rawUrl.trim());
   if (unescaped.includes('uddg=')) {
@@ -1255,6 +1526,64 @@ function decodeSearchRedirectUrl(rawUrl: string): string {
     return `https:${unescaped}`;
   }
   return unescaped;
+}
+
+function decodeBingRedirectUrl(rawUrl: string): string {
+  const unescaped = decodeHtmlEntities(rawUrl.trim());
+  try {
+    const parsed = new URL(unescaped);
+    if (parsed.hostname.endsWith('bing.com') && parsed.pathname.startsWith('/ck/')) {
+      const uParam = parsed.searchParams.get('u');
+      if (uParam && uParam.startsWith('a1') && uParam.length > 4) {
+        const b64 = uParam.slice(2).replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+        const decoded = Buffer.from(padded, 'base64').toString('utf8');
+        if (/^https?:\/\//i.test(decoded)) {
+          return decoded;
+        }
+      }
+    }
+  } catch {
+    return unescaped;
+  }
+  return unescaped;
+}
+
+export function parseBingSearchHtml(html: string, limit = 6): WebSearchResultItem[] {
+  const results: WebSearchResultItem[] = [];
+  const seenUrls = new Set<string>();
+  const blocks = html.match(/<li[^>]*class="[^"]*\bb_algo\b[^"]*"[\s\S]*?<\/li>/gi) || [];
+
+  for (const block of blocks) {
+    if (results.length >= limit) break;
+    const anchor = block.match(/<h2[^>]*>[\s\S]*?<a[^>]*href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+    if (!anchor) continue;
+    const decodedUrl = decodeBingRedirectUrl(anchor[1]);
+    if (!decodedUrl || !/^https?:\/\//i.test(decodedUrl)) continue;
+    if (!validateUrlSafety(decodedUrl).safe) continue;
+    const norm = normalizeCandidateUrl(decodedUrl);
+    if (seenUrls.has(norm)) continue;
+    seenUrls.add(norm);
+
+    const title = decodeHtmlEntities(anchor[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    const captionMatch = block.match(/<p[^>]*class="[^"]*b_lineclamp[^"]*"[^>]*>([\s\S]*?)<\/p>/i)
+      || block.match(/<div[^>]*class="[^"]*b_caption[^"]*"[^>]*>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/i);
+    const snippet = captionMatch
+      ? decodeHtmlEntities(captionMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()).slice(0, 260)
+      : title;
+    let domain = 'web';
+    try {
+      domain = new URL(decodedUrl).hostname.replace(/^www\./, '');
+    } catch {}
+    results.push({
+      title: title || domain,
+      url: decodedUrl,
+      snippet: snippet || title,
+      domain,
+      source: 'Bing Web Search'
+    });
+  }
+  return results;
 }
 
 export function parseDuckDuckGoSearchHtml(html: string, query: string, limit = 6): WebSearchResultItem[] {
@@ -1400,19 +1729,24 @@ export async function autonomousBrowse(
     throw new Error(`[Ethical Browsing] ${robotsCheck.reason}`);
   }
 
-  // 5. Fetch Content with Polite Headers, Strict Timeout & Safe Redirect Validation
+  // 5. Fetch Content with Polite Headers, Strict Timeout, Smart Transient Retry & Safe Redirect Validation
   let response: Response;
   let finalUrl = cleanUrl;
   try {
-    const fetchResult = await safeFetchWithRedirects(cleanUrl, {
-      headers: {
-        'User-Agent': USER_AGENT,
-        'Accept': 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9',
-        'Accept-Language': 'en-US,en;q=0.8'
-      },
-      timeoutMs: REQUEST_TIMEOUT_MS,
-      maxRedirects: 5
-    });
+    const { result: fetchResult } = await runWithSmartRetry(
+      () =>
+        safeFetchWithRedirects(cleanUrl, {
+          headers: {
+            'User-Agent': USER_AGENT,
+            'Accept': 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9',
+            'Accept-Language': 'en-US,en;q=0.8'
+          },
+          timeoutMs: REQUEST_TIMEOUT_MS,
+          maxRedirects: 5
+        }),
+      (r) => r.response,
+      { maxAttempts: 2, baseDelayMs: 350, maxDelayMs: 2000 }
+    );
     response = fetchResult.response;
     finalUrl = fetchResult.finalUrl;
   } catch (netErr: any) {
@@ -1554,6 +1888,8 @@ export async function autonomousBrowse(
     ethicsNotice: 'Content fetched strictly adhering to robots.txt and privacy redactions.',
     privacyScrubbedCount: totalRedactions,
     injectionSignalsDetected: signalCount,
+    untrusted: true,
+    trustBoundary: 'untrusted_external_web',
     fromCache: false,
     latencyMs: Date.now() - startTime
   };
@@ -2220,6 +2556,7 @@ export function getInternetGatewayStatus(): InternetGatewayStatus {
       totalRequests: totalRequestsCount,
       hitRatePercent: hitRate
     },
+    infrastructure: getInternetInfraHealth(),
     recentAuditLogs: auditLogs
   };
 }

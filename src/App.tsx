@@ -2479,6 +2479,7 @@ export default function App() {
             <ChatInput
               onSend={handleSendMessage}
               isLoading={isLoading}
+              pauseLiveListening={Boolean(speakingMessageId || speechLoadingMessageId)}
               droppedBatch={droppedBatch}
               onDroppedBatchHandled={() => setDroppedBatch(null)}
             />

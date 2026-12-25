@@ -54,6 +54,10 @@ import {
   scrubSensitiveData
 } from './autonomous_web_engine';
 import {
+  startInternetHealthMonitor,
+  stopInternetHealthMonitor
+} from './server/core/webInfrastructure';
+import {
   analyzeInternetImage,
   analyzeImageBuffer,
   analyzeVisualBatch,
@@ -508,6 +512,11 @@ import {
   isSafeRasterImageMime,
   isValidPdfBuffer
 } from './document_analyzer';
+import { createAgenticRouter } from './server/routes/agenticRoutes';
+import {
+  recordAndLearnFromTurn,
+  runConversationalWorkflow
+} from './server/agentic/index';
 
 export interface StagedBinaryAttachment {
   id: string;
@@ -832,6 +841,13 @@ async function handleInboundTelegramMessage(msg: TelegramInboundMessage): Promis
     const nowLocal = formatInTimezone(Date.now(), profile.timezone, profile.utcOffsetMinutes);
     const tgVerbosity = profile.routinePreferences?.replyVerbosity || 'balanced';
     const tgRefinementsBlock = buildInstructionRefinementsPromptBlock('telegram');
+    const tgWorkflow = await runConversationalWorkflow({
+      prompt: trimmed || 'Please inspect this attached image.',
+      sessionId: `telegram_${msg.chatId}`,
+      hasAttachments,
+      ownerAuthorized: true,
+      handsOffModeEnabled: true
+    });
 
     const turn = await executeSwappableReasoningTurn({
       prompt: trimmed || 'Please inspect this attached image.',
@@ -843,6 +859,7 @@ async function handleInboundTelegramMessage(msg: TelegramInboundMessage): Promis
         `Preferred reply verbosity: ${tgVerbosity} (${tgVerbosity === 'terse' ? 'keep replies very short and direct' : tgVerbosity === 'detailed' ? 'provide thorough context and clear steps' : 'be concise yet complete'}).`,
         activeReminders ? `Active reminders:\n${activeReminders}` : 'Active reminders: none.',
         tgRefinementsBlock,
+        tgWorkflow.systemPromptBlock,
         'Be practical and honest about what actions were or were not taken.'
       ].filter(Boolean).join('\n\n')
     });
@@ -918,6 +935,8 @@ if (process.env.NODE_ENV !== 'test') {
     getAiClient: () => getGenAI(),
     getGoogleAccessToken: () => getActiveBackgroundGoogleToken()
   });
+  // Persistent internet infrastructure monitor (independent of Gmail / Google OAuth sessions)
+  startInternetHealthMonitor(5 * 60 * 1000);
 
   // Register HTTPS Telegram webhook only when APP_URL is an unauthenticated public HTTPS endpoint; AI Studio preview URLs sit behind Google auth, so keep polling active instead.
   const tgStatusAtBoot = getTelegramBotStatus();
@@ -1557,6 +1576,7 @@ async function startServer() {
     const clientKey = getClientIpKey(req);
     const rate = checkAuthRateLimit(clientKey);
     if (!rate.allowed) {
+      res.setHeader('Retry-After', String(Math.max(1, rate.retryAfterSec || 10)));
       return res.status(429).json({
         success: false,
         error: 'RATE_LIMITED',
@@ -1596,6 +1616,7 @@ async function startServer() {
     const clientKey = getClientIpKey(req);
     const rate = checkAuthRateLimit(clientKey);
     if (!rate.allowed) {
+      res.setHeader('Retry-After', String(Math.max(1, rate.retryAfterSec || 10)));
       return res.status(429).json({
         success: false,
         error: 'RATE_LIMITED',
@@ -2129,6 +2150,19 @@ async function startServer() {
           ? 'Provide thorough explanations, reasoning, and complete actionable steps.'
           : 'Balance brevity with enough helpful clarity to act immediately.';
       const chatRefinementsBlock = buildInstructionRefinementsPromptBlock('chat');
+      const chatWorkflow = await runConversationalWorkflow({
+        prompt: prompt || '',
+        history: Array.isArray(history) ? history : [],
+        sessionId: typeof (req.body as any)?.sessionId === 'string' ? (req.body as any).sessionId : 'web_chat_default',
+        hasAttachments: Array.isArray(attachments) && attachments.length > 0,
+        ownerAuthorized: chatOwnerAuthorized,
+        handsOffModeEnabled
+      });
+      if (chatWorkflow.delegationExecuted && chatWorkflow.trace) {
+        turnActionsTaken.push(
+          `Auto-delegated ${chatWorkflow.intent.kind} across ${chatWorkflow.trace.spans.length - 1} specialist(s) (verified ${chatWorkflow.verification.score}/100)`
+        );
+      }
 
       const systemInstruction = `You are ${identity.name}, a warm, highly capable, and attentive personal assistant.
 Active Specialist Mode: ${activeSpecialist.name}
@@ -2162,7 +2196,7 @@ ${identity.coreDirectives.map(d => `• ${d}`).join('\n')}
 • Reply Verbosity Preference (${replyVerbosity}): ${verbosityInstruction}
 • Controlled Self-Editing: You DO have a controlled self-editing workflow via larua_self_improve (propose_instruction, list_instructions, approve_instruction, reject_instruction, rollback_instruction, run_cycle, rollback) and sandbox verification (larua_run_sandbox). Use it to propose, review, apply (with owner authorization), and roll back prompt directives or non-protected code refinements. Core security/auth/Nightwatch files remain immutable by design.
 
-${chatRefinementsBlock ? `${chatRefinementsBlock}\n\n` : ''}${perceptionEnvironmentBlock}
+${chatRefinementsBlock ? `${chatRefinementsBlock}\n\n` : ''}${chatWorkflow.systemPromptBlock ? `${chatWorkflow.systemPromptBlock}\n\n` : ''}${perceptionEnvironmentBlock}
 
 ${temporalBlock}
 
@@ -2266,15 +2300,13 @@ Persistent Knowledge & Memory Principles:
         return parts;
       }
 
-      // Prepare contents array
+      // Prepare contents array (using auto-compacted history when long)
       const contents: any[] = [];
-      if (Array.isArray(history)) {
-        for (const msg of history) {
-          if (!msg.content && (!msg.attachments || msg.attachments.length === 0)) continue;
-          const parts = buildParts(msg.content, msg.attachments);
-          if (parts.length > 0) {
-            contents.push({ role: msg.role === 'model' ? 'model' : 'user', parts });
-          }
+      for (const msg of chatWorkflow.effectiveHistory) {
+        if (!msg.content && (!msg.attachments || msg.attachments.length === 0)) continue;
+        const parts = buildParts(msg.content, msg.attachments);
+        if (parts.length > 0) {
+          contents.push({ role: msg.role === 'model' ? 'model' : 'user', parts });
         }
       }
 
@@ -3681,6 +3713,17 @@ Persistent Knowledge & Memory Principles:
         });
       } catch (reflErr) {
         console.warn('[ReflectionEngine] Turn reflection warning:', reflErr);
+      }
+
+      try {
+        recordAndLearnFromTurn({
+          domain: activeSpecialistId,
+          receipts: turnReceipts,
+          claimDiscrepancyCount: claimValidation.discrepancies.length,
+          streamedSuccessfully
+        });
+      } catch (learnErr) {
+        console.warn('[AgenticAutoLearn] Background feedback warning:', learnErr);
       }
 
       // Stage 6: Epistemic Consolidation & Persistent Knowledge Distillation
@@ -10387,6 +10430,14 @@ Persistent Knowledge & Memory Principles:
     }
   });
 
+  app.use(
+    '/api/agentic',
+    createAgenticRouter({
+      authorizeRead: (req) => isAuthorizedCaller(req, 'INSPECT') || isTrustedDevWorkspaceRequest(req),
+      authorizeWrite: (req) => isAuthorizedCaller(req, 'OPERATE') || isTrustedDevWorkspaceRequest(req)
+    })
+  );
+
   // 10. Vite Dev / Production Static Middleware
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -10458,6 +10509,7 @@ Persistent Knowledge & Memory Principles:
     shuttingDown = true;
     console.log(`[Larua Shutdown] Received ${signal}; draining autonomous runtime...`);
     stopNightwatchPeriodicIntegrity();
+    stopInternetHealthMonitor();
     stopTelegramPollingLoop();
     try {
       await shutdownAutonomousRuntime();

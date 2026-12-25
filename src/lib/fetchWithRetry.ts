@@ -37,8 +37,21 @@ export async function fetchWithRetry(
         return response;
       }
 
-      const jitter = Math.floor(Math.random() * 200);
-      await new Promise((resolve) => setTimeout(resolve, baseDelayMs * Math.pow(2, attempt) + jitter));
+      const retryAfterRaw = response.headers.get('Retry-After');
+      let waitMs = baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
+      if (retryAfterRaw) {
+        const asSec = Number(retryAfterRaw.trim());
+        if (Number.isFinite(asSec) && asSec >= 0) {
+          waitMs = Math.min(8000, Math.max(250, Math.ceil(asSec * 1000)));
+        } else {
+          const asDate = Date.parse(retryAfterRaw);
+          if (Number.isFinite(asDate)) {
+            const diff = asDate - Date.now();
+            if (diff > 0) waitMs = Math.min(8000, Math.max(250, diff));
+          }
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
     } catch (err) {
       lastError = err;
       if (attempt === maxRetries) {

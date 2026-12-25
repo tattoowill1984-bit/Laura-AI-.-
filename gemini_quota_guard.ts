@@ -35,8 +35,40 @@ let lastProviderStatus: {
 } | null = null;
 const modelCooldowns = new Map<
   string,
-  { until: number; category: ProviderFailureCategory; reason: string }
+  { until: number; category: ProviderFailureCategory; reason: string; streak: number }
 >();
+
+export function parseRetryAfterSeconds(errOrText: unknown): number | undefined {
+  if (!errOrText) return undefined;
+  // Inspect structured HTTP headers if present
+  const anyErr = errOrText as any;
+  const headerVal =
+    anyErr?.headers?.get?.('retry-after') ??
+    anyErr?.headers?.['retry-after'] ??
+    anyErr?.response?.headers?.get?.('retry-after') ??
+    anyErr?.response?.headers?.['retry-after'];
+  if (headerVal !== undefined && headerVal !== null) {
+    const rawH = String(headerVal).trim();
+    const asNum = Number(rawH);
+    if (Number.isFinite(asNum) && asNum >= 0) {
+      return Math.min(180, Math.max(1, Math.ceil(asNum)));
+    }
+    const asDate = Date.parse(rawH);
+    if (Number.isFinite(asDate)) {
+      const diffSec = Math.ceil((asDate - Date.now()) / 1000);
+      if (diffSec > 0) return Math.min(180, Math.max(1, diffSec));
+    }
+  }
+  const text = typeof errOrText === 'string' ? errOrText : String(anyErr?.message || '');
+  const match = text.match(/retry[-_\s]*(?:after|delay|in)?[:\s="']+([0-9]+(?:\.[0-9]+)?)\s*s?/i);
+  if (match && match[1]) {
+    const parsed = Number(match[1]);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.min(180, Math.max(1, Math.ceil(parsed)));
+    }
+  }
+  return undefined;
+}
 
 export function isModelInCooldown(model: string): boolean {
   const clean = String(model || '').trim();
@@ -81,16 +113,26 @@ export function recordModelFailureCooldown(
     return;
   }
 
-  let ttlSec = overrideSec ?? 45;
+  const prevEntry = modelCooldowns.get(clean);
+  const nextStreak = prevEntry && prevEntry.category === classified.category ? prevEntry.streak + 1 : 1;
+
+  let ttlSec = overrideSec ?? 15;
   if (!overrideSec) {
     if (classified.category === 'model_unavailable') {
       ttlSec = 300;
     } else if (classified.category === 'quota_exhausted') {
-      ttlSec = classified.retryAfterSec ? Math.min(180, Math.max(30, classified.retryAfterSec)) : 60;
+      const progressive = Math.min(180, 15 * Math.pow(2, Math.min(nextStreak - 1, 3)));
+      ttlSec = classified.retryAfterSec
+        ? Math.min(180, Math.max(5, classified.retryAfterSec))
+        : progressive;
     } else if (classified.category === 'temporary_outage' || classified.category === 'timeout') {
-      ttlSec = 45;
+      // Progressive short backoff so a single 503 blip recovers quickly instead of locking out for 45s.
+      const progressive = Math.min(120, 15 * Math.pow(2, Math.min(nextStreak - 1, 3)));
+      ttlSec = classified.retryAfterSec
+        ? Math.min(120, Math.max(5, classified.retryAfterSec))
+        : progressive;
     } else if (classified.category === 'disconnected') {
-      ttlSec = 30;
+      ttlSec = Math.min(60, 10 * nextStreak);
     } else {
       return;
     }
@@ -99,7 +141,8 @@ export function recordModelFailureCooldown(
   modelCooldowns.set(clean, {
     until: Date.now() + ttlSec * 1000,
     category: classified.category,
-    reason: classified.summary
+    reason: classified.summary,
+    streak: nextStreak
   });
 }
 
@@ -173,8 +216,7 @@ export function classifyProviderError(
         })();
 
   if (isQuotaError(err)) {
-    const retryMatch = safeSummary.match(/retry(?:Delay| in)?[:\s]+(\d+)/i);
-    const retryAfterSec = retryMatch && retryMatch[1] ? Math.min(180, Math.max(10, parseInt(retryMatch[1], 10))) : undefined;
+    const retryAfterSec = parseRetryAfterSeconds(err) ?? parseRetryAfterSeconds(safeSummary);
     return {
       category: 'quota_exhausted',
       httpStatus: numericStatus || 429,
@@ -237,13 +279,15 @@ export function classifyProviderError(
     numericStatus === 504 ||
     /UNAVAILABLE|high demand|overloaded|service unavailable|bad gateway/i.test(safeSummary)
   ) {
+    const retryAfterSec = parseRetryAfterSeconds(err) ?? parseRetryAfterSeconds(safeSummary);
     return {
       category: 'temporary_outage',
       httpStatus: numericStatus || 503,
       provider,
       model,
       summary: safeSummary,
-      retryable: true
+      retryable: true,
+      retryAfterSec
     };
   }
 
@@ -303,12 +347,9 @@ export function recordGeminiQuotaError(err: any): boolean {
   const is429 = isQuotaError(err);
 
   if (is429) {
-    // Free-tier RPM resets per minute; default to 60s (cap at 180s unless explicit larger retryDelay needed)
-    let cooldownSec = 60;
-    const retryMatch = errStr.match(/retry(?:Delay| in)?[:\s]+(\d+)/i);
-    if (retryMatch && retryMatch[1]) {
-      cooldownSec = Math.min(180, Math.max(30, parseInt(retryMatch[1], 10)));
-    }
+    // Respect explicit Retry-After / retryDelay when present; otherwise default to a concise 30s cooldown (cap 180s).
+    const parsedDelay = parseRetryAfterSeconds(err) ?? parseRetryAfterSeconds(errStr);
+    const cooldownSec = parsedDelay ? Math.min(180, Math.max(10, parsedDelay)) : 30;
     quotaCooldownUntil = Date.now() + cooldownSec * 1000;
     lastQuotaReason = `Quota rate limit: cooling down for ${cooldownSec}s`;
     lastProviderStatus = {
