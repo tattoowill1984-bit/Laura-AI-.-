@@ -1030,7 +1030,10 @@ export function confirmUserUnderstandingContext(
 
 export function buildUserUnderstandingPromptContext(customBaseDir?: string): string {
   const store = loadUserUnderstandingStore(customBaseDir);
-  const activeConfirmed = store.confirmedContext.filter((c) => c.status === 'active').slice(0, 6);
+  const activeConfirmed = store.confirmedContext
+    .filter((c) => c.status === 'active')
+    .sort((a, b) => Date.parse(b.confirmedAt || '') - Date.parse(a.confirmedAt || ''))
+    .slice(0, 12);
   const stylePatterns = store.patterns
     .filter((p) => p.category === 'communication_style')
     .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))

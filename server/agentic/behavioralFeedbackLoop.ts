@@ -383,8 +383,7 @@ export function runBehavioralFeedbackCycle(options: {
 
       const proposal = deriveRuleProposal(cluster);
       const boundary = validateInstructionDirectiveBoundary(proposal.directive);
-      const shouldActivate =
-        boundary.allowed && autoActivateSafeRules && proposal.targetSurface !== 'instructions';
+      const shouldActivate = boundary.allowed && autoActivateSafeRules;
 
       let linkedInstructionProposalId: string | undefined;
       if (

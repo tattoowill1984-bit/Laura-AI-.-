@@ -1092,7 +1092,7 @@ export async function autonomousSearch(
   // Prefers modern Interactions API (`interactions.create`) when available, falling back to `models.generateContent`
   // for legacy/mock clients.
   if (geminiClient && !isGeminiQuotaExhausted()) {
-    const searchModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
+    const searchModels = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'] as const;
     let lastQuotaErr: unknown = null;
 
     if (typeof geminiClient.interactions?.create === 'function') {
@@ -1102,6 +1102,9 @@ export async function autonomousSearch(
             model,
             input: `Search the web for: "${cleanQuery}". Provide a structured, factual breakdown with key findings, latest data points, and direct references.`,
             tools: [{ type: 'google_search' }],
+            ...(model.startsWith('gemini-4-') || model === 'gemini-helium'
+              ? { generation_config: { thinking_level: 'low' as const } }
+              : {}),
             store: false
           });
 
@@ -2010,7 +2013,7 @@ async function synthesizeWithGemini(
     `Synthesize a clear, direct, well-structured answer with inline source citations ([1], [2], ...).`;
 
   const candidateModels = Array.from(
-    new Set([preferredModel || 'gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'])
+    new Set([preferredModel || 'gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'])
   );
 
   if (typeof geminiClient.interactions?.create === 'function') {
@@ -2020,6 +2023,9 @@ async function synthesizeWithGemini(
           model,
           input: userPrompt,
           system_instruction: systemInstruction,
+          ...(model.startsWith('gemini-4-') || model === 'gemini-helium'
+            ? { generation_config: { thinking_level: 'low' as const } }
+            : {}),
           store: false
         });
         const text = (interaction?.output_text || '').trim();

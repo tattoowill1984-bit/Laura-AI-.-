@@ -37,6 +37,8 @@ import {
   loadProactiveTasks,
   getProactiveEngineStatus
 } from './proactive_engine.js';
+import { runUnifiedCognitiveLoopCycle } from './server/agentic/unifiedCognitiveLoop.js';
+import { runAutonomousObjectiveCycle } from './server/agentic/autonomousObjectiveRunner.js';
 import {
   getLongTermMemory,
   addThought,
@@ -1846,6 +1848,36 @@ export async function runUnifiedHeartbeatCycle(
   });
 
   const workClaimedCount = cycle.proactiveTasksCount || 0;
+
+  let autonomousObjectivesExecuted = 0;
+  try {
+    const objResult = await runAutonomousObjectiveCycle({
+      customBaseDir: input.customBaseDir,
+      nowMs,
+      geminiClient: input.aiClient ?? null,
+      googleAccessToken: input.googleAccessToken ?? null
+    });
+    autonomousObjectivesExecuted = objResult.executed.length;
+  } catch {
+    // Non-fatal: objective runner errors must never crash the heartbeat loop.
+  }
+
+  try {
+    const execState = getUnifiedExecutiveState(input.customBaseDir);
+    runUnifiedCognitiveLoopCycle({
+      trigger: `heartbeat:${input.source}`,
+      customBaseDir: input.customBaseDir,
+      nowMs,
+      executiveState: {
+        isAutonomousRunning: execState.isAutonomousRunning,
+        totalCyclesCompleted: execState.totalAutonomousCycles,
+        lastCycleAt: execState.lastPulseTimestamp || null,
+        activeWorkCount: workClaimedCount + autonomousObjectivesExecuted
+      }
+    });
+  } catch {
+    // Non-fatal: unified cognitive loop telemetry must never interrupt heartbeat scheduling.
+  }
 
   recordScheduledExecutionOutcome({
     jobKind: 'executive_pulse',

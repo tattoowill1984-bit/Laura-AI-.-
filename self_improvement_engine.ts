@@ -45,8 +45,6 @@ const IMMUTABLE_SELF_IMPROVEMENT_BASENAMES = new Set([
   'owner_auth.json',
   'owner_sessions.json',
   'permission_policy_evaluator.ts',
-  'workspace_inspection_policy.ts',
-  'assistant_judgment.ts',
   'standing_policy.json',
   'bridge_tokens.json',
   'telegram_config.json',
@@ -58,11 +56,7 @@ const IMMUTABLE_SELF_IMPROVEMENT_BASENAMES = new Set([
 ]);
 
 const CRITICAL_APPROVAL_REQUIRED_BASENAMES = new Set([
-  'server.ts',
-  'package.json',
-  'tsconfig.json',
-  'vite.config.ts',
-  'metadata.json'
+  'server.ts'
 ]);
 
 const ALLOWED_VERIFICATION_BINARIES = new Set(['node', 'npm', 'npx', 'tsx']);

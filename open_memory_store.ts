@@ -25,6 +25,16 @@ import { recordActionReceipt } from './action_receipts.js';
 import { setWorkingMemory } from './unified_memory_service.js';
 import { withCenturyMemory, nowUtcTs } from './century_memory.js';
 import { atomicWriteTextSync } from './server/core/stateStore.js';
+import {
+  TIER_DECAY_DEFAULTS,
+  arbitrateSupersession,
+  buildDualTimestamps,
+  evaluateMemoryDecay,
+  formatTemporalAnnotation,
+  type MemoryPinMode,
+  type MemoryWriteSource,
+  type SupersessionCandidate
+} from './server/core/memoryDecay.js';
 
 const DEFAULT_PORTABLE_DIR = path.resolve(process.cwd(), '.sovereign_state', 'portable_memory');
 
@@ -348,12 +358,17 @@ export function updateWorkingWindow(
   if (patch.pushNote?.trim()) {
     notes.unshift(patch.pushNote.trim());
   }
+  const nowIso = new Date().toISOString();
   const next: WorkingWindowState = {
     activeGoal: patch.activeGoal ?? current.activeGoal,
     activeEngineId: patch.activeEngineId ?? current.activeEngineId,
     recentNotes: (patch.recentNotes ?? notes).slice(0, 12),
     turnCount: typeof patch.turnCount === 'number' ? patch.turnCount : current.turnCount,
-    updatedAt: new Date().toISOString()
+    updatedAt: nowIso,
+    event_time: patch.event_time ?? nowIso,
+    ingestion_time: patch.ingestion_time ?? nowIso,
+    half_life_hours: patch.half_life_hours ?? TIER_DECAY_DEFAULTS[1].halfLifeHours,
+    pin_mode: patch.pin_mode ?? current.pin_mode ?? 'none'
   };
   safeWriteAtomic(p.workingFile, JSON.stringify(next, null, 2));
   try {
@@ -371,21 +386,48 @@ export function appendExperientialEntry(
     outcome: ExperientialJournalEntry['outcome'];
     provenance: string;
     tags?: string[];
+    event_time?: string;
+    ingestion_time?: string;
+    half_life_hours?: number;
+    pin_mode?: MemoryPinMode;
+    authority?: string;
+    source?: MemoryWriteSource;
+    supersessionKey?: string;
+    timezone?: string;
+    utcOffsetMinutes?: number;
+    nowMs?: number;
   },
   customBaseDir?: string
 ): ExperientialJournalEntry {
   const p = ensureSixTierOpenMemoryStore(customBaseDir);
   const existing = readJsonl<ExperientialJournalEntry>(p.experientialJsonl);
   const seq = existing.length + 1;
+  const dual = buildDualTimestamps({
+    text: input.summary,
+    eventTime: input.event_time,
+    ingestionTime: input.ingestion_time,
+    source: input.source || 'live',
+    nowMs: input.nowMs,
+    timezone: input.timezone,
+    utcOffsetMinutes: input.utcOffsetMinutes
+  });
   const base: Omit<ExperientialJournalEntry, 'entryHash'> = {
     seq,
     id: `exp_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-    timestamp: new Date().toISOString(),
+    timestamp: dual.ingestion_time,
     episodeType: input.episodeType,
     summary: input.summary.trim(),
     outcome: input.outcome,
     provenance: input.provenance.trim(),
-    tags: input.tags || []
+    tags: input.tags || [],
+    event_time: dual.event_time,
+    ingestion_time: dual.ingestion_time,
+    half_life_hours: input.half_life_hours ?? TIER_DECAY_DEFAULTS[2].halfLifeHours,
+    pin_mode: input.pin_mode ?? 'none',
+    authority: input.authority ?? 'observation',
+    source: input.source || 'live',
+    skewHours: dual.skewHours,
+    ...(input.supersessionKey ? { supersessionKey: input.supersessionKey.trim() } : {})
   };
   const entry: ExperientialJournalEntry = {
     ...base,
@@ -401,6 +443,16 @@ export function appendHistoricalEntry(
     actor: string;
     details: string;
     provenance: string;
+    event_time?: string;
+    ingestion_time?: string;
+    half_life_hours?: number;
+    pin_mode?: MemoryPinMode;
+    authority?: string;
+    source?: MemoryWriteSource;
+    supersessionKey?: string;
+    timezone?: string;
+    utcOffsetMinutes?: number;
+    nowMs?: number;
   },
   customBaseDir?: string
 ): HistoricalJournalEntry {
@@ -410,14 +462,31 @@ export function appendHistoricalEntry(
     existing.length > 0
       ? existing[existing.length - 1].entryHash
       : 'HIST_GENESIS_0000000000000000000000000000000000000000000000000000000000';
+  const dual = buildDualTimestamps({
+    text: input.details,
+    eventTime: input.event_time,
+    ingestionTime: input.ingestion_time,
+    source: input.source || 'live',
+    nowMs: input.nowMs,
+    timezone: input.timezone,
+    utcOffsetMinutes: input.utcOffsetMinutes
+  });
   const base: Omit<HistoricalJournalEntry, 'entryHash'> = {
     seq: existing.length + 1,
     id: `hist_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-    timestamp: new Date().toISOString(),
+    timestamp: dual.ingestion_time,
     eventType: input.eventType,
     actor: input.actor.trim(),
     details: input.details.trim(),
     provenance: input.provenance.trim(),
+    event_time: dual.event_time,
+    ingestion_time: dual.ingestion_time,
+    half_life_hours: input.half_life_hours ?? TIER_DECAY_DEFAULTS[3].halfLifeHours,
+    pin_mode: input.pin_mode ?? 'none',
+    authority: input.authority ?? 'ledger_event',
+    source: input.source || 'live',
+    skewHours: dual.skewHours,
+    ...(input.supersessionKey ? { supersessionKey: input.supersessionKey.trim() } : {}),
     prevHash
   };
   const entry: HistoricalJournalEntry = {
@@ -476,18 +545,26 @@ export function verifyHistoricalJournalChain(customBaseDir?: string): Historical
         error: `prevHash mismatch at seq ${entry.seq}`
       };
     }
-    const recomputed = sha256(
-      JSON.stringify({
-        seq: entry.seq,
-        id: entry.id,
-        timestamp: entry.timestamp,
-        eventType: entry.eventType,
-        actor: entry.actor,
-        details: entry.details,
-        provenance: entry.provenance,
-        prevHash: entry.prevHash
-      })
-    );
+    const hashPayload: Record<string, unknown> = {
+      seq: entry.seq,
+      id: entry.id,
+      timestamp: entry.timestamp,
+      eventType: entry.eventType,
+      actor: entry.actor,
+      details: entry.details,
+      provenance: entry.provenance
+    };
+    // Preserve verification of legacy entries without dual timestamps while verifying new entries fully
+    if (entry.event_time !== undefined) hashPayload.event_time = entry.event_time;
+    if (entry.ingestion_time !== undefined) hashPayload.ingestion_time = entry.ingestion_time;
+    if (entry.half_life_hours !== undefined) hashPayload.half_life_hours = entry.half_life_hours;
+    if (entry.pin_mode !== undefined) hashPayload.pin_mode = entry.pin_mode;
+    if (entry.authority !== undefined) hashPayload.authority = entry.authority;
+    if (entry.source !== undefined) hashPayload.source = entry.source;
+    if (entry.skewHours !== undefined) hashPayload.skewHours = entry.skewHours;
+    if (entry.supersessionKey !== undefined) hashPayload.supersessionKey = entry.supersessionKey;
+    hashPayload.prevHash = entry.prevHash;
+    const recomputed = sha256(JSON.stringify(hashPayload));
     if (recomputed !== entry.entryHash) {
       return {
         valid: false,
@@ -612,6 +689,15 @@ export function upsertSemanticKnowledgeNote(
     relation?: KnowledgeGraphEdge['relation'];
     revisionReason?: string;
     actor?: string;
+    event_time?: string;
+    ingestion_time?: string;
+    half_life_hours?: number;
+    pin_mode?: MemoryPinMode;
+    authority?: string;
+    source?: MemoryWriteSource;
+    timezone?: string;
+    utcOffsetMinutes?: number;
+    nowMs?: number;
   },
   customBaseDir?: string
 ): KnowledgeGraphNode {
@@ -619,7 +705,7 @@ export function upsertSemanticKnowledgeNote(
   const graph = loadKnowledgeGraph(customBaseDir);
   const slug = sanitizeSlug(input.key);
   const mdFileName = `${slug}.md`;
-  const now = new Date().toISOString();
+  const now = new Date(typeof input.nowMs === 'number' ? input.nowMs : Date.now()).toISOString();
   const inferredEpistemic =
     input.epistemicStatus ||
     (input.trustState === 'verified'
@@ -714,6 +800,18 @@ export function upsertSemanticKnowledgeNote(
     );
   }
 
+  const dual = buildDualTimestamps({
+    text: `${input.title} ${input.summary}`,
+    eventTime: input.event_time,
+    ingestionTime: input.ingestion_time,
+    existingEventTime: existingNode?.event_time || existingNode?.updatedAt,
+    existingIngestionTime: existingNode?.ingestion_time || existingNode?.updatedAt,
+    source: input.source || 'live',
+    nowMs: typeof input.nowMs === 'number' ? input.nowMs : Date.parse(now),
+    timezone: input.timezone,
+    utcOffsetMinutes: input.utcOffsetMinutes
+  });
+
   const mdContent = [
     '---',
     `key: ${input.key}`,
@@ -722,7 +820,11 @@ export function upsertSemanticKnowledgeNote(
     `provenance: ${input.provenance}`,
     `status: active`,
     `revision: ${nextRevCount}`,
-    `updatedAt: ${now}`,
+    `event_time: ${dual.event_time}`,
+    `ingestion_time: ${dual.ingestion_time}`,
+    `skewHours: ${dual.skewHours}`,
+    `source: ${input.source || 'live'}`,
+    `updatedAt: ${dual.ingestion_time}`,
     '---',
     '',
     `# ${input.title}`,
@@ -742,10 +844,18 @@ export function upsertSemanticKnowledgeNote(
     provenance: input.provenance.trim(),
     markdownFile: mdFileName,
     tags: input.tags || [],
-    updatedAt: now,
+    updatedAt: dual.ingestion_time,
     status: 'active',
     revisionCount: nextRevCount,
-    evidencePreservedRef: preservedRef
+    evidencePreservedRef: preservedRef,
+    event_time: dual.event_time,
+    ingestion_time: dual.ingestion_time,
+    half_life_hours: input.half_life_hours ?? existingNode?.half_life_hours ?? TIER_DECAY_DEFAULTS[4].halfLifeHours,
+    pin_mode: input.pin_mode ?? existingNode?.pin_mode ?? 'none',
+    authority: input.authority ?? existingNode?.authority ?? inferredEpistemic,
+    retrieval_count: existingNode?.retrieval_count ?? 0,
+    source: input.source || 'live',
+    skewHours: dual.skewHours
   };
 
   if (existingIdx >= 0) {
@@ -1247,7 +1357,10 @@ export function syncExistingMemoriesIntoOpenStore(customBaseDir?: string): { syn
             domain: item.category,
             confidence: item.confidence,
             provenance: `long_term_memory.json (${item.id})`,
-            tags: [item.category, 'synced']
+            tags: [item.category, 'synced'],
+            event_time: item.createdAt,
+            ingestion_time: item.updatedAt || item.createdAt,
+            source: 'backfill'
           },
           customBaseDir
         );
@@ -1284,7 +1397,10 @@ export function syncExistingMemoriesIntoOpenStore(customBaseDir?: string): { syn
             domain: kb.category,
             confidence: 'confidence' in kb ? kb.confidence : 0.9,
             provenance: `persistent_knowledge_base (${kb.authorityLevel})`,
-            tags: [kb.category, 'knowledge-base']
+            tags: [kb.category, 'knowledge-base'],
+            event_time: kb.createdAt,
+            ingestion_time: kb.updatedAt || kb.createdAt,
+            source: 'backfill'
           },
           customBaseDir
         );
@@ -1343,13 +1459,33 @@ function computeRecencyBonus(iso?: string, nowMs = Date.now()): number {
  */
 export function retrieveSixTierMemorySlice(
   query: string,
-  options: { customBaseDir?: string; manifestPaths?: { jsonPath?: string; mdPath?: string }; limitPerTier?: number; nowMs?: number } = {}
+  options: {
+    customBaseDir?: string;
+    manifestPaths?: { jsonPath?: string; mdPath?: string };
+    limitPerTier?: number;
+    nowMs?: number;
+    reinforceHits?: boolean;
+  } = {}
 ): SixTierRetrievalResult {
   const nowMs = typeof options.nowMs === 'number' ? options.nowMs : Date.now();
   const customBaseDir = options.customBaseDir;
   const limit = options.limitPerTier || 4;
   const p = ensureSixTierOpenMemoryStore(customBaseDir);
   const workingWindow = getWorkingWindow(customBaseDir);
+  const workingDecay = evaluateMemoryDecay(
+    {
+      tier: 1,
+      event_time: workingWindow.event_time || workingWindow.updatedAt,
+      ingestion_time: workingWindow.ingestion_time || workingWindow.updatedAt,
+      half_life_hours: workingWindow.half_life_hours,
+      pin_mode: workingWindow.pin_mode
+    },
+    nowMs
+  );
+  const workingWindowAnnotated: WorkingWindowState = {
+    ...workingWindow,
+    decayWeight: workingDecay.weight
+  };
 
   const tokens = Array.from(
     new Set(
@@ -1360,50 +1496,197 @@ export function retrieveSixTierMemorySlice(
     )
   ).slice(0, 12);
 
-  // Tier 2: Experiential JSONL (always include latest 2 chronological episodes for cross-session continuity + top keyword/recency matches)
+  let retrospectiveCount = 0;
+
+  // Tier 2: Experiential JSONL (anchor=event_time, half_life=12h, floor=0.0)
   const allExp = readJsonl<ExperientialJournalEntry>(p.experientialJsonl);
   const latestTwoExp = [...allExp].slice(-2).reverse();
   const scoredExp = [...allExp]
-    .map((entry) => ({
-      entry,
-      score:
-        scoreTokens(`${entry.summary} ${entry.tags.join(' ')} ${entry.provenance}`, tokens) +
-        computeRecencyBonus(entry.timestamp, nowMs)
-    }))
-    .sort((a, b) => b.score - a.score || b.entry.seq - a.entry.seq)
-    .map((x) => x.entry);
+    .map((entry) => {
+      const dec = evaluateMemoryDecay(
+        {
+          tier: 2,
+          event_time: entry.event_time || entry.timestamp,
+          ingestion_time: entry.ingestion_time || entry.timestamp,
+          half_life_hours: entry.half_life_hours,
+          pin_mode: entry.pin_mode,
+          retrieval_count: entry.retrieval_count
+        },
+        nowMs
+      );
+      if (dec.isRetrospective) retrospectiveCount++;
+      const sim = scoreTokens(`${entry.summary} ${entry.tags.join(' ')} ${entry.provenance}`, tokens);
+      const annotated: ExperientialJournalEntry = {
+        ...entry,
+        event_time: entry.event_time || entry.timestamp,
+        ingestion_time: entry.ingestion_time || entry.timestamp,
+        skewHours: dec.skewHours,
+        decayWeight: dec.weight
+      };
+      return {
+        entry: annotated,
+        sim,
+        dec,
+        score: sim * (0.5 + 0.5 * dec.weight) + dec.weight
+      };
+    })
+    .sort((a, b) => b.score - a.score || b.entry.seq - a.entry.seq);
+
   const expMap = new Map<string, ExperientialJournalEntry>();
-  for (const e of [...latestTwoExp, ...scoredExp]) {
-    if (!expMap.has(e.id)) expMap.set(e.id, e);
+  for (const e of latestTwoExp) {
+    const dec = evaluateMemoryDecay(
+      {
+        tier: 2,
+        event_time: e.event_time || e.timestamp,
+        ingestion_time: e.ingestion_time || e.timestamp,
+        half_life_hours: e.half_life_hours,
+        pin_mode: e.pin_mode
+      },
+      nowMs
+    );
+    expMap.set(e.id, {
+      ...e,
+      event_time: e.event_time || e.timestamp,
+      ingestion_time: e.ingestion_time || e.timestamp,
+      skewHours: dec.skewHours,
+      decayWeight: dec.weight
+    });
+  }
+  for (const x of scoredExp) {
+    if (!expMap.has(x.entry.id)) expMap.set(x.entry.id, x.entry);
     if (expMap.size >= limit) break;
   }
-  const experientialHits = Array.from(expMap.values());
+  const experientialHits = Array.from(expMap.values()).slice(0, limit);
 
-  // Tier 3: Historical JSONL
+  // Tier 3: Historical JSONL / Rolling State (anchor=event_time clamped by ingestion_time, half_life=168h, floor=0.0)
   const allHist = readJsonl<HistoricalJournalEntry>(p.historicalJsonl);
-  const historicalHits = [...allHist]
-    .map((entry) => ({
-      entry,
-      score:
-        scoreTokens(`${entry.eventType} ${entry.details} ${entry.provenance}`, tokens) +
-        computeRecencyBonus(entry.timestamp, nowMs)
-    }))
-    .sort((a, b) => b.score - a.score || b.entry.seq - a.entry.seq)
-    .slice(0, limit)
-    .map((x) => x.entry);
+  const scoredHist = [...allHist]
+    .map((entry) => {
+      const dec = evaluateMemoryDecay(
+        {
+          tier: 3,
+          event_time: entry.event_time || entry.timestamp,
+          ingestion_time: entry.ingestion_time || entry.timestamp,
+          half_life_hours: entry.half_life_hours,
+          pin_mode: entry.pin_mode
+        },
+        nowMs
+      );
+      if (dec.isRetrospective) retrospectiveCount++;
+      const sim = scoreTokens(`${entry.eventType} ${entry.details} ${entry.provenance}`, tokens);
+      const annotated: HistoricalJournalEntry = {
+        ...entry,
+        event_time: entry.event_time || entry.timestamp,
+        ingestion_time: entry.ingestion_time || entry.timestamp,
+        skewHours: dec.skewHours,
+        decayWeight: dec.weight
+      };
+      return {
+        entry: annotated,
+        sim,
+        dec,
+        score: sim * (0.5 + 0.5 * dec.weight) + dec.weight
+      };
+    })
+    .sort((a, b) => b.score - a.score || b.entry.seq - a.entry.seq);
+  const historicalHits = scoredHist.slice(0, limit).map((x) => x.entry);
 
-  // Tier 4: Markdown + Graph Semantic Knowledge (exclude forgotten & superseded from active facts)
+  // Tier 4: Markdown + Graph Semantic Knowledge (dual-key, half_life=1440h/60d, floor=0.05, reinforced via retrieval_count)
   const graph = loadKnowledgeGraph(customBaseDir);
-  const scoredNodes = graph.nodes
+  const scoredNodeCandidates = graph.nodes
     .filter((node) => node.status !== 'forgotten' && node.status !== 'superseded')
-    .map((node) => ({
-      node,
-      score:
-        scoreTokens(`${node.key} ${node.title} ${node.summary} ${node.tags.join(' ')} ${node.provenance}`, tokens) +
-        (node.confidence >= 0.95 ? 0.5 : 0) +
-        computeRecencyBonus(node.updatedAt, nowMs)
+    .map((node) => {
+      const dec = evaluateMemoryDecay(
+        {
+          tier: 4,
+          event_time: node.event_time || node.updatedAt,
+          ingestion_time: node.ingestion_time || node.updatedAt,
+          half_life_hours: node.half_life_hours,
+          pin_mode: node.pin_mode,
+          retrieval_count: node.retrieval_count || 0
+        },
+        nowMs
+      );
+      if (dec.isRetrospective) retrospectiveCount++;
+      const sim = scoreTokens(
+        `${node.key} ${node.title} ${node.summary} ${node.tags.join(' ')} ${node.provenance}`,
+        tokens
+      );
+      return {
+        node: {
+          ...node,
+          event_time: node.event_time || node.updatedAt,
+          ingestion_time: node.ingestion_time || node.updatedAt,
+          skewHours: dec.skewHours,
+          decayWeight: dec.weight
+        },
+        sim,
+        dec,
+        score: sim * (0.5 + 0.5 * dec.weight) + (node.confidence >= 0.95 ? 0.5 : 0) + dec.weight
+      };
+    });
+
+  // Failure Mode 2 Guard: Arbitrate supersession across T2/T3/T4 so newer verified mutable events win
+  const supersessionPool: Array<SupersessionCandidate<{ kind: 'exp' | 'hist' | 'node'; id: string }>> = [
+    ...experientialHits
+      .filter((e) => e.supersessionKey)
+      .map((e) => ({
+        id: e.id,
+        supersessionKey: e.supersessionKey,
+        tier: 2 as const,
+        similarity: 1,
+        weight: e.decayWeight ?? 1,
+        score: 1 + (e.decayWeight ?? 1),
+        event_time: e.event_time || e.timestamp,
+        ingestion_time: e.ingestion_time || e.timestamp,
+        authorityRank: e.outcome === 'success' ? 2 : 1,
+        isMutableState: true,
+        verified: e.outcome === 'success',
+        payload: { kind: 'exp' as const, id: e.id }
+      })),
+    ...scoredHist
+      .filter((h) => h.entry.supersessionKey)
+      .slice(0, limit * 2)
+      .map((h) => ({
+        id: h.entry.id,
+        supersessionKey: h.entry.supersessionKey,
+        tier: 3 as const,
+        similarity: h.sim,
+        weight: h.dec.weight,
+        score: h.score,
+        event_time: h.entry.event_time || h.entry.timestamp,
+        ingestion_time: h.entry.ingestion_time || h.entry.timestamp,
+        authorityRank: 2,
+        isMutableState: true,
+        verified: true,
+        payload: { kind: 'hist' as const, id: h.entry.id }
+      })),
+    ...scoredNodeCandidates.map((n) => ({
+      id: n.node.id,
+      key: n.node.key,
+      supersessionKey: n.node.key,
+      tier: 4 as const,
+      similarity: n.sim,
+      weight: n.dec.weight,
+      score: n.score,
+      event_time: n.node.event_time || n.node.updatedAt,
+      ingestion_time: n.node.ingestion_time || n.node.updatedAt,
+      authorityRank: n.node.confidence >= 0.9 ? 2 : 1,
+      isMutableState: n.node.pin_mode !== 'invariant',
+      verified: n.node.confidence >= 0.85,
+      payload: { kind: 'node' as const, id: n.node.id }
     }))
-    .sort((a, b) => b.score - a.score)
+  ];
+  const arbitrated = arbitrateSupersession(supersessionPool);
+  const supersededIds = new Set(arbitrated.filter((a) => a.supersededByNewerEvent).map((a) => a.id));
+  const supersededCount = supersededIds.size;
+
+  const scoredNodes = scoredNodeCandidates
+    .map((x) => ({
+      ...x,
+      adjustedScore: supersededIds.has(x.node.id) ? x.score * 0.15 : x.score
+    }))
+    .sort((a, b) => b.adjustedScore - a.adjustedScore)
     .slice(0, limit)
     .map((x) => {
       const mdFullPath = path.join(p.knowledgeNotesDir, x.node.markdownFile);
@@ -1414,12 +1697,44 @@ export function retrieveSixTierMemorySlice(
       return { ...x.node, markdownExcerpt };
     });
 
+  // Optionally reinforce T4 retrieval_count (spaced repetition) during live turns without mutating read-only tests
+  if (options.reinforceHits && tokens.length > 0 && scoredNodes.length > 0) {
+    try {
+      const touched = new Set(scoredNodes.filter((n) => scoreTokens(`${n.key} ${n.title} ${n.summary}`, tokens) > 0).map((n) => n.id));
+      if (touched.size > 0) {
+        let mutated = false;
+        for (const node of graph.nodes) {
+          if (touched.has(node.id)) {
+            node.retrieval_count = (node.retrieval_count || 0) + 1;
+            mutated = true;
+          }
+        }
+        if (mutated) {
+          safeWriteAtomic(p.knowledgeGraphFile, JSON.stringify(graph, null, 2));
+        }
+      }
+    } catch {
+      // non-fatal reinforcement write
+    }
+  }
+
   // Also include Unified Memory Vault matches when running in default workspace mode
   if (!customBaseDir && query.trim()) {
     try {
       const vaultMatches = searchMemories({ query, limit: 2 });
       for (const vm of vaultMatches) {
         if (!scoredNodes.some((n) => n.key === vm.item.key)) {
+          const dec = evaluateMemoryDecay(
+            {
+              tier: vm.item.pinned ? 5 : 4,
+              event_time: vm.item.event_time || vm.item.createdAt,
+              ingestion_time: vm.item.ingestion_time || vm.item.updatedAt,
+              half_life_hours: vm.item.half_life_hours,
+              pin_mode: vm.item.pin_mode || (vm.item.pinned ? 'pinned' : 'none'),
+              retrieval_count: vm.item.retrieval_count ?? vm.item.accessCount ?? 0
+            },
+            nowMs
+          );
           scoredNodes.push({
             id: vm.item.id,
             key: vm.item.key,
@@ -1431,7 +1746,11 @@ export function retrieveSixTierMemorySlice(
             markdownFile: 'unified_memory.json',
             markdownExcerpt: vm.item.content.slice(0, 450),
             tags: vm.item.tags,
-            updatedAt: vm.item.updatedAt
+            updatedAt: vm.item.updatedAt,
+            event_time: vm.item.event_time || vm.item.createdAt,
+            ingestion_time: vm.item.ingestion_time || vm.item.updatedAt,
+            skewHours: dec.skewHours,
+            decayWeight: dec.weight
           });
         }
       }
@@ -1466,18 +1785,36 @@ export function retrieveSixTierMemorySlice(
     .slice(0, limit)
     .map((x) => x.acc);
 
-  // Tier 5: Procedural Skills
+  // Tier 5: Procedural Skills & Archive (anchor=event_time, half_life=8760h/1y, floor=0.20)
   const allProc = listProceduralSkills(customBaseDir);
   const proceduralHits = allProc
-    .map((skill) => ({
-      skill,
-      score: scoreTokens(`${skill.name} ${skill.goal} ${skill.steps.join(' ')}`, tokens)
-    }))
+    .map((skill) => {
+      const dec = evaluateMemoryDecay(
+        {
+          tier: 5,
+          event_time: skill.event_time || skill.updatedAt,
+          ingestion_time: skill.ingestion_time || skill.updatedAt,
+          half_life_hours: skill.half_life_hours,
+          pin_mode: skill.pin_mode,
+          retrieval_count: skill.retrieval_count || 0
+        },
+        nowMs
+      );
+      return {
+        skill: {
+          ...skill,
+          event_time: skill.event_time || skill.updatedAt,
+          ingestion_time: skill.ingestion_time || skill.updatedAt,
+          decayWeight: dec.weight
+        },
+        score: scoreTokens(`${skill.name} ${skill.goal} ${skill.steps.join(' ')}`, tokens) + dec.weight * 0.5
+      };
+    })
     .sort((a, b) => b.score - a.score)
     .slice(0, 3)
     .map((x) => x.skill);
 
-  // Tier 6: Identity Mandates
+  // Tier 6: Identity Mandates (invariant, weight = 1.0)
   const mandates = listMandates(customBaseDir);
   const manifestBlock = renderManifestPromptBlock(options.manifestPaths);
   const selfUnderstandingBlock = buildLivingSelfUnderstandingPromptBlock(customBaseDir);
@@ -1487,22 +1824,22 @@ export function retrieveSixTierMemorySlice(
     manifestBlock,
     ...(selfUnderstandingBlock ? ['', selfUnderstandingBlock] : []),
     '',
-    `[6-TIER PORTABLE OPEN MEMORY CONTEXT | Historical Chain: ${histCheck.valid ? 'VERIFIED' : 'ALERT'}]`,
-    `Tier 1 (Working Window): Goal="${workingWindow.activeGoal}" | ActiveEngine="${workingWindow.activeEngineId}" | Notes: ${workingWindow.recentNotes.slice(0, 3).join(' | ')}`,
-    'Tier 2 (Experiential Log - JSONL):',
+    `[6-TIER PORTABLE OPEN MEMORY CONTEXT | Historical Chain: ${histCheck.valid ? 'VERIFIED' : 'ALERT'} | Retrospective Lag Items: ${retrospectiveCount} | Superseded Guarded: ${supersededCount}]`,
+    `Tier 1 (Working Window | t1/2=0.5h floor=0.0 w=${workingDecay.weight.toFixed(2)}): Goal="${workingWindow.activeGoal}" | ActiveEngine="${workingWindow.activeEngineId}" | Notes: ${workingWindow.recentNotes.slice(0, 3).join(' | ')}`,
+    'Tier 2 (Experiential Log - JSONL | t1/2=12h anchor=event_time floor=0.0):',
     ...experientialHits.map(
       (e) =>
-        `  - [${formatOpenMemoryAge(e.timestamp, nowMs)} | ${e.timestamp}] (${e.episodeType}/${e.outcome}) ${e.summary} [Provenance: ${e.provenance}]`
+        `  - [${formatTemporalAnnotation({ tier: 2, event_time: e.event_time || e.timestamp, ingestion_time: e.ingestion_time || e.timestamp, half_life_hours: e.half_life_hours, pin_mode: e.pin_mode }, nowMs)} | event=${e.event_time || e.timestamp}] (${e.episodeType}/${e.outcome}) ${e.summary} [Provenance: ${e.provenance}]`
     ),
-    'Tier 3 (Historical Provenance Ledger - JSONL):',
+    'Tier 3 (Historical Provenance / Rolling Ledger - JSONL | t1/2=168h anchor=clamped_event floor=0.0):',
     ...historicalHits.map(
       (h) =>
-        `  - #${h.seq} [${formatOpenMemoryAge(h.timestamp, nowMs)} | ${h.eventType}] ${h.details} [Provenance: ${h.provenance}]`
+        `  - #${h.seq} [${formatTemporalAnnotation({ tier: 3, event_time: h.event_time || h.timestamp, ingestion_time: h.ingestion_time || h.timestamp, half_life_hours: h.half_life_hours, pin_mode: h.pin_mode }, nowMs)} | ${h.eventType}] ${h.details} [Provenance: ${h.provenance}]`
     ),
-    'Tier 4 (Active Semantic Knowledge - Markdown & Graph):',
+    'Tier 4 (Active Semantic Knowledge - Markdown & Graph | t1/2=60d dual-key floor=0.05 reinforced):',
     ...scoredNodes.map(
       (k) =>
-        `  - [${k.key} | Updated ${formatOpenMemoryAge(k.updatedAt, nowMs)}] ${k.title}: ${k.summary} (Confidence: ${Math.round(k.confidence * 100)}%, File: ${k.markdownFile}, Provenance: ${k.provenance})`
+        `  - [${k.key} | Updated ${formatOpenMemoryAge(k.updatedAt, nowMs)} | ${formatTemporalAnnotation({ tier: 4, event_time: k.event_time || k.updatedAt, ingestion_time: k.ingestion_time || k.updatedAt, half_life_hours: k.half_life_hours, pin_mode: k.pin_mode, retrieval_count: k.retrieval_count || 0 }, nowMs)}] ${k.title}: ${k.summary} (Confidence: ${Math.round(k.confidence * 100)}%, File: ${k.markdownFile}, Provenance: ${k.provenance})`
     ),
     ...(beliefRevisions.length > 0
       ? [
@@ -1522,12 +1859,29 @@ export function retrieveSixTierMemorySlice(
           )
         ]
       : []),
-    'Tier 5 (Procedural Runbooks):',
-    ...proceduralHits.map((pr) => `  - ${pr.name}: ${pr.goal}`),
-    'Tier 6 (Mandate Anchors):',
-    ...mandates.map((m) => `  - ${m}`),
+    'Tier 5 (Procedural & Long-Term Anchors | t1/2=1y floor=0.20 immutable-chronology):',
+    ...proceduralHits.map(
+      (pr) =>
+        `  - [${formatTemporalAnnotation({ tier: 5, event_time: pr.event_time || pr.updatedAt, ingestion_time: pr.ingestion_time || pr.updatedAt, half_life_hours: pr.half_life_hours, pin_mode: pr.pin_mode, retrieval_count: pr.retrieval_count || 0 }, nowMs)}] ${pr.name}: ${pr.goal}`
+    ),
+    'Tier 6 (Mandate / Constitutional Anchors | INVARIANT w=1.00):',
+    ...mandates.map((m) => `  - [w=1.00] ${m}`),
     '[END 6-TIER PORTABLE MEMORY]'
   ].join('\n');
+
+  const temporalMetadata: SixTierRetrievalResult['temporalMetadata'] = {
+    evaluatedAtIso: new Date(nowMs).toISOString(),
+    tierWeights: {
+      1: { halfLifeHours: TIER_DECAY_DEFAULTS[1].halfLifeHours, floor: TIER_DECAY_DEFAULTS[1].floor, anchor: TIER_DECAY_DEFAULTS[1].anchor },
+      2: { halfLifeHours: TIER_DECAY_DEFAULTS[2].halfLifeHours, floor: TIER_DECAY_DEFAULTS[2].floor, anchor: TIER_DECAY_DEFAULTS[2].anchor },
+      3: { halfLifeHours: TIER_DECAY_DEFAULTS[3].halfLifeHours, floor: TIER_DECAY_DEFAULTS[3].floor, anchor: TIER_DECAY_DEFAULTS[3].anchor },
+      4: { halfLifeHours: TIER_DECAY_DEFAULTS[4].halfLifeHours, floor: TIER_DECAY_DEFAULTS[4].floor, anchor: TIER_DECAY_DEFAULTS[4].anchor },
+      5: { halfLifeHours: TIER_DECAY_DEFAULTS[5].halfLifeHours, floor: TIER_DECAY_DEFAULTS[5].floor, anchor: TIER_DECAY_DEFAULTS[5].anchor },
+      6: { halfLifeHours: null, floor: TIER_DECAY_DEFAULTS[6].floor, anchor: TIER_DECAY_DEFAULTS[6].anchor }
+    },
+    retrospectiveCount,
+    supersededCount
+  };
 
   return {
     query,
@@ -1539,7 +1893,7 @@ export function retrieveSixTierMemorySlice(
       'Tier 5: Procedural Runbooks (Markdown + JSON)',
       'Tier 6: Identity & Mandate Anchors'
     ],
-    workingWindow,
+    workingWindow: workingWindowAnnotated,
     experientialHits,
     historicalHits,
     semanticKnowledgeHits: scoredNodes,
@@ -1547,6 +1901,7 @@ export function retrieveSixTierMemorySlice(
     accountabilityEntries,
     proceduralHits,
     mandates,
+    temporalMetadata,
     promptContextBlock
   };
 }

@@ -16,6 +16,8 @@ import {
   VALID_REASONING_ENGINES,
   getActiveReasoningEngineId,
   isCredentialLikeModelValue,
+  isGemini4Family,
+  normalizeGeminiThinkingLevel,
   normalizeLegacyEngineId,
   parseValidHttpUrl,
   resolveSafeModelName,
@@ -73,6 +75,8 @@ function defaultState(customBaseDir?: string): LlmConnectionState {
   const activeModelName =
     activeEngineId === 'gemini-4-hydrogen'
       ? 'gemini-4-hydrogen'
+      : activeEngineId === 'gemini-helium'
+      ? 'gemini-helium'
       : activeEngineId === 'gemini-3.5-flash-lite'
       ? 'gemini-3.5-flash-lite'
       : 'deterministic-manifest-v1';
@@ -253,7 +257,11 @@ export async function discoverAvailableModels(options: {
         // Skip deprecated 1.5 / 2.0 / unverified embedding-only names for chat engines
         if (/gemini-1\.5|gemini-2\.0|embedding|tts|transcribe|image|live/i.test(rawName)) continue;
         const mappedEngineId: ReasoningEngineId =
-          /^gemini-3\.5/i.test(rawName) ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
+          /^gemini-3\.5/i.test(rawName)
+            ? 'gemini-3.5-flash-lite'
+            : rawName === 'gemini-helium'
+            ? 'gemini-helium'
+            : 'gemini-4-hydrogen';
         geminiLiveListed = true;
         pushCandidate({
           candidateId: `gemini:${rawName}`,
@@ -279,7 +287,7 @@ export async function discoverAvailableModels(options: {
   }
 
   // Ensure standard active free-tier Gemini defaults are always represented in discovery catalog
-  for (const modelName of ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const) {
+  for (const modelName of ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'] as const) {
     pushCandidate({
       candidateId: `gemini:${modelName}`,
       engineId: modelName,
@@ -340,7 +348,11 @@ function resolveCandidateFromState(
   const normalizedCandidate = normalizeLegacyEngineId(
     candidateIdOrEngineId.replace(/^gemini:/i, '')
   );
-  if (normalizedCandidate === 'gemini-4-hydrogen' || normalizedCandidate === 'gemini-3.5-flash-lite') {
+  if (
+    normalizedCandidate === 'gemini-4-hydrogen' ||
+    normalizedCandidate === 'gemini-helium' ||
+    normalizedCandidate === 'gemini-3.5-flash-lite'
+  ) {
     const hasKey = Boolean(resolveGeminiApiKey().length > 5);
     return {
       candidateId: `gemini:${normalizedCandidate}`,
@@ -390,7 +402,11 @@ export function evaluateModelCandidate(
   let credentialsSatisfied = candidate.credentialsPresent;
   const compatible = VALID_REASONING_ENGINES.includes(candidate.engineId) && candidate.capabilities.text;
 
-  if (candidate.engineId === 'gemini-4-hydrogen' || candidate.engineId === 'gemini-3.5-flash-lite') {
+  if (
+    candidate.engineId === 'gemini-4-hydrogen' ||
+    candidate.engineId === 'gemini-helium' ||
+    candidate.engineId === 'gemini-3.5-flash-lite'
+  ) {
     const hasKey = Boolean(resolveGeminiApiKey().length > 5);
     credentialsSatisfied = hasKey;
     if (!hasKey) {
@@ -466,7 +482,11 @@ export async function verifyModelCandidate(
         : 'Local tool dispatch failed verification.';
       reasoningSample = `Identity manifest verified (${chain.entriesCount} changelog entries, head ${chain.headHash.slice(0, 10)})`;
       reasoningOk = connectionOk && Boolean(reasoningSample);
-    } else if (candidate.engineId === 'gemini-4-hydrogen' || candidate.engineId === 'gemini-3.5-flash-lite') {
+    } else if (
+      candidate.engineId === 'gemini-4-hydrogen' ||
+      candidate.engineId === 'gemini-helium' ||
+      candidate.engineId === 'gemini-3.5-flash-lite'
+    ) {
       const ai = createGeminiClient(options.geminiClient);
       if (!ai) {
         throw new Error('Server GEMINI_API_KEY is missing.');
@@ -479,8 +499,10 @@ export async function verifyModelCandidate(
         systemInstruction: 'Verification probe: reply cleanly and honor tool declarations.',
         abortSignal: AbortSignal.timeout(15000)
       };
-      if (candidate.modelName.startsWith('gemini-4-')) {
-        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      if (isGemini4Family(candidate.modelName)) {
+        config.thinkingConfig = {
+          thinkingLevel: normalizeGeminiThinkingLevel(candidate.modelName, ThinkingLevel.LOW)
+        };
       }
 
       // Live reasoning check
@@ -818,7 +840,11 @@ export async function runConnectionHealthCheck(options: {
         chain.valid ? 'Offline manifest & 6-tier open memory ready' : 'Manifest chain verification issue',
         Date.now() - t0
       );
-    } else if (engineId === 'gemini-4-hydrogen' || engineId === 'gemini-3.5-flash-lite') {
+    } else if (
+      engineId === 'gemini-4-hydrogen' ||
+      engineId === 'gemini-helium' ||
+      engineId === 'gemini-3.5-flash-lite'
+    ) {
       const probeModel =
         engineId === state.activeEngineId &&
         state.activeModelName &&
@@ -930,6 +956,7 @@ export async function autoBootstrapConnectedLlm(options: {
   if (currentEngine === 'deterministic-manifest-engine' || currentHealth?.status !== 'connected') {
     const preferredOrder: ReasoningEngineId[] = [
       'gemini-3.5-flash-lite',
+      'gemini-helium',
       'gemini-4-hydrogen'
     ];
     for (const candidateEngine of preferredOrder) {

@@ -8,3 +8,5 @@ export * from './conversationalOrchestrator.js';
 export * from './functionalSelfModel.js';
 export * from './agentReplication.js';
 export * from './recursiveEvolution.js';
+export * from './unifiedCognitiveLoop.js';
+export * from './autonomousObjectiveRunner.js';

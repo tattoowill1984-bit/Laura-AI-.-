@@ -33,9 +33,56 @@ import {
 
 export const VALID_REASONING_ENGINES: ReasoningEngineId[] = [
   'gemini-3.5-flash-lite',
+  'gemini-helium',
   'gemini-4-hydrogen',
   'deterministic-manifest-engine'
 ];
+
+export function isGemini4Family(model: string): boolean {
+  const clean = String(model || '').trim().toLowerCase();
+  return clean.startsWith('gemini-4-') || clean === 'gemini-helium';
+}
+
+export function normalizeGeminiThinkingLevel(
+  model: string,
+  requested?: ThinkingLevel | string
+): ThinkingLevel {
+  const raw = String(requested || 'LOW').toUpperCase();
+  const cleanModel = String(model || '').trim().toLowerCase();
+  const mapped: ThinkingLevel =
+    raw === 'XHIGH'
+      ? ThinkingLevel.XHIGH
+      : raw === 'HIGH'
+      ? ThinkingLevel.HIGH
+      : raw === 'MEDIUM'
+      ? ThinkingLevel.MEDIUM
+      : raw === 'MINIMAL'
+      ? ThinkingLevel.MINIMAL
+      : ThinkingLevel.LOW;
+  // gemini-4-* (including gemini-4-hydrogen) returns HTTP 400 on MINIMAL; clamp to LOW.
+  if (cleanModel.startsWith('gemini-4-') && mapped === ThinkingLevel.MINIMAL) {
+    return ThinkingLevel.LOW;
+  }
+  return mapped;
+}
+
+function toInteractionThinkingLevel(
+  level: ThinkingLevel
+): 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' {
+  switch (level) {
+    case ThinkingLevel.MINIMAL:
+      return 'minimal';
+    case ThinkingLevel.MEDIUM:
+      return 'medium';
+    case ThinkingLevel.HIGH:
+      return 'high';
+    case ThinkingLevel.XHIGH:
+      return 'xhigh';
+    case ThinkingLevel.LOW:
+    default:
+      return 'low';
+  }
+}
 
 export function normalizeLegacyEngineId(raw: unknown): ReasoningEngineId | undefined {
   if (raw === 'gemini-3.1-flash-lite') return 'gemini-3.5-flash-lite';
@@ -148,8 +195,16 @@ export function listReasoningEngines(): ReasoningEngineDescriptor[] {
       availabilityReason: geminiAvailabilityReason
     },
     {
+      id: 'gemini-helium',
+      label: 'Gemini Helium (Fast Coding & Agentic Intelligence)',
+      providerType: 'cloud_gemini',
+      modelName: 'gemini-helium',
+      available: hasGeminiKey && !geminiQuotaExhausted,
+      availabilityReason: geminiAvailabilityReason
+    },
+    {
       id: 'gemini-4-hydrogen',
-      label: 'Gemini 4 Hydrogen (Cloud Fallback)',
+      label: 'Gemini 4 Hydrogen (Cloud Engineering & Fallback)',
       providerType: 'cloud_gemini',
       modelName: 'gemini-4-hydrogen',
       available: hasGeminiKey && !geminiQuotaExhausted,
@@ -365,7 +420,8 @@ export function resolveGeminiCandidateModels(options: {
     'gemini-3.5-flash-lite',
     'gemini-4-hydrogen',
     'gemini-3.5-flash',
-    'gemini-3.6-flash'
+    'gemini-3.6-flash',
+    'gemini-helium'
   ];
   const isValidGeminiModel = (m?: string): m is string =>
     Boolean(
@@ -377,22 +433,36 @@ export function resolveGeminiCandidateModels(options: {
 
   const normalizedRequested = normalizeLegacyEngineId(options.requestedEngineId);
   const normalizedActiveModel = normalizeLegacyModelName(options.activeModelName);
+  const complexity = options.prompt
+    ? classifyTaskComplexity({
+        prompt: options.prompt,
+        specialistId: options.specialistId,
+        hasAttachments: options.hasAttachments,
+        toolCount: options.toolCount,
+        contradictionActive: options.contradictionActive,
+        developmentTask: options.developmentTask
+      })
+    : null;
   const isDevelopmentTurn =
     typeof options.developmentTask === 'boolean'
       ? options.developmentTask
       : typeof options.complexReasoning === 'boolean'
       ? options.complexReasoning
-      : options.prompt
-      ? classifyTaskComplexity({
-          prompt: options.prompt,
-          specialistId: options.specialistId,
-          hasAttachments: options.hasAttachments
-        }).taskRole === 'development'
+      : complexity
+      ? complexity.taskRole === 'development'
       : false;
+  const isFastCodingOrAgentic =
+    !isDevelopmentTurn &&
+    Boolean(
+      complexity &&
+        (complexity.workflowProfile === 'everyday_coding' ||
+          complexity.workflowProfile === 'agentic_workflow')
+    );
 
   const primaryList: string[] = [];
   if (
     normalizedRequested === 'gemini-3.5-flash-lite' ||
+    normalizedRequested === 'gemini-helium' ||
     normalizedRequested === 'gemini-4-hydrogen'
   ) {
     primaryList.push(normalizedRequested);
@@ -400,20 +470,33 @@ export function resolveGeminiCandidateModels(options: {
     isDevelopmentTurn &&
     options.autoFallbackEnabled !== false &&
     (options.activeEngineProfile === 'gemini-3.5-flash-lite' ||
+      options.activeEngineProfile === 'gemini-helium' ||
       options.activeEngineProfile === 'gemini-4-hydrogen')
   ) {
     primaryList.push('gemini-4-hydrogen');
+    if (options.activeEngineProfile === 'gemini-helium') {
+      primaryList.push('gemini-helium');
+    }
     if (isValidGeminiModel(normalizedActiveModel) && normalizedActiveModel !== 'gemini-4-hydrogen') {
       primaryList.push(normalizedActiveModel);
     }
   } else if (
+    isFastCodingOrAgentic &&
+    options.autoFallbackEnabled !== false &&
+    options.activeEngineProfile === 'gemini-3.5-flash-lite' &&
+    (!normalizedActiveModel || normalizedActiveModel === 'gemini-3.5-flash-lite')
+  ) {
+    primaryList.push('gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite');
+  } else if (
     (options.activeEngineProfile === 'gemini-4-hydrogen' ||
+      options.activeEngineProfile === 'gemini-helium' ||
       options.activeEngineProfile === 'gemini-3.5-flash-lite') &&
     isValidGeminiModel(normalizedActiveModel)
   ) {
     primaryList.push(normalizedActiveModel);
   } else if (
     options.activeEngineProfile === 'gemini-4-hydrogen' ||
+    options.activeEngineProfile === 'gemini-helium' ||
     options.activeEngineProfile === 'gemini-3.5-flash-lite'
   ) {
     primaryList.push(options.activeEngineProfile);
@@ -426,8 +509,8 @@ export function resolveGeminiCandidateModels(options: {
   const configuredGeminiFallbacks = (options.fallbackOrder || [])
     .map((id) => normalizeLegacyEngineId(id))
     .filter(
-      (id): id is 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite' =>
-        id === 'gemini-4-hydrogen' || id === 'gemini-3.5-flash-lite'
+      (id): id is 'gemini-4-hydrogen' | 'gemini-helium' | 'gemini-3.5-flash-lite' =>
+        id === 'gemini-4-hydrogen' || id === 'gemini-helium' || id === 'gemini-3.5-flash-lite'
     );
   const validDiscovered = Array.isArray(options.discoveredModels)
     ? options.discoveredModels.map((m) => normalizeLegacyModelName(m)).filter((m): m is string => isValidGeminiModel(m))
@@ -478,6 +561,72 @@ function isInlineMediaRejectionError(classified: ClassifiedProviderError, rawErr
   const is400 = status === 400 || msg.includes('http 400') || msg.includes('invalid_argument') || msg.includes('code":400') || msg.includes('"code": 400');
   if (!is400) return false;
   return /unable to process input|empty, corrupted, or malformed|document has no pages|invalid.*(?:pdf|media|file|image|audio|video)|unsupported.*mime/i.test(msg);
+}
+
+function buildInteractionsInput(contents: any[]): Array<{ role: 'user' | 'model'; content: string }> | string {
+  if (!Array.isArray(contents) || contents.length === 0) return '';
+  const turns: Array<{ role: 'user' | 'model'; content: string }> = [];
+  for (const item of contents) {
+    const role: 'user' | 'model' = item?.role === 'model' || item?.role === 'assistant' ? 'model' : 'user';
+    const text = Array.isArray(item?.parts)
+      ? item.parts
+          .filter((p: any) => typeof p?.text === 'string' && p.text.length > 0)
+          .map((p: any) => p.text)
+          .join('\n')
+      : typeof item?.content === 'string'
+      ? item.content
+      : '';
+    if (text) {
+      turns.push({ role, content: text });
+    }
+  }
+  if (turns.length === 1 && turns[0].role === 'user') {
+    return turns[0].content;
+  }
+  return turns;
+}
+
+function extractTextFromInteraction(interaction: any): string {
+  if (typeof interaction?.output_text === 'string' && interaction.output_text.trim()) {
+    return interaction.output_text.trim();
+  }
+  const chunks: string[] = [];
+  const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+  for (const step of steps) {
+    const blocks = Array.isArray(step?.content) ? step.content : [];
+    for (const block of blocks) {
+      if (block?.type === 'text' && typeof block.text === 'string' && block.text) {
+        chunks.push(block.text);
+      }
+    }
+  }
+  if (chunks.length === 0 && Array.isArray(interaction?.outputs)) {
+    for (const out of interaction.outputs) {
+      if (out?.type === 'text' && typeof out.text === 'string' && out.text) {
+        chunks.push(out.text);
+      }
+    }
+  }
+  return chunks.join('').trim();
+}
+
+function extractCitationsFromInteraction(interaction: any): Array<{ title: string; url: string }> {
+  const seen = new Set<string>();
+  const citations: Array<{ title: string; url: string }> = [];
+  const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+  for (const step of steps) {
+    const blocks = Array.isArray(step?.content) ? step.content : [];
+    for (const block of blocks) {
+      const anns = Array.isArray(block?.annotations) ? block.annotations : [];
+      for (const ann of anns) {
+        if (ann?.type === 'url_citation' && typeof ann.url === 'string' && ann.url && !seen.has(ann.url)) {
+          seen.add(ann.url);
+          citations.push({ title: String(ann.title || 'Web Reference'), url: ann.url });
+        }
+      }
+    }
+  }
+  return citations;
 }
 
 export interface GeminiStreamingTurnOptions {
@@ -572,8 +721,9 @@ export async function executeGeminiStreamingTurn(
 
     const model = modelsToRun[i];
     const stepStart = Date.now();
-    const useModelConfig: Record<string, any> = model.startsWith('gemini-4-')
-      ? { thinkingConfig: { thinkingLevel } }
+    const effectiveThinkingLevel = normalizeGeminiThinkingLevel(model, thinkingLevel);
+    const useModelConfig: Record<string, any> = isGemini4Family(model)
+      ? { thinkingConfig: { thinkingLevel: effectiveThinkingLevel } }
       : { temperature };
     const nextFallbackTarget = modelsToRun[i + 1] || 'Larua Local Core';
 
@@ -596,59 +746,153 @@ export async function executeGeminiStreamingTurn(
           'larua_analyze_page_media'
         ].includes(d.name)
     );
+    const interactionsClient = (ai as any).interactions;
+    const canUseInteractionsTextPath =
+      typeof interactionsClient?.create === 'function' &&
+      !contentsHaveInlineData(effectiveBaseContents);
+
     if (isSearchInquiry && !hasActionTools) {
-      try {
-        const responseStream = await ai.models.generateContentStream({
-          model,
-          contents: cloneGeminiContents(effectiveBaseContents),
-          config: {
-            systemInstruction,
-            ...useModelConfig,
-            tools: [{ googleSearch: {} }],
-            abortSignal: AbortSignal.timeout(30000)
-          }
-        });
-
-        for await (const chunk of responseStream) {
-          if (isClientDisconnected?.()) break;
-
-          const textChunk = chunk.text;
-          if (textChunk) {
-            const keepGoing = onText?.(textChunk, {
-              engine: model,
-              mode: 'Google Search Grounding'
-            });
-            if (keepGoing === false) break;
-            accumulatedResponseText += textChunk;
-            streamedSuccessfully = true;
-            successfulEngine = model;
-          }
-
-          const groundingChunks = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
-          if (Array.isArray(groundingChunks) && groundingChunks.length > 0) {
-            const citations = groundingChunks
-              .map((gc: any) => ({
-                title: gc.web?.title || 'Web Reference',
-                url: gc.web?.uri || ''
-              }))
-              .filter((c: any) => Boolean(c.url));
-            if (citations.length > 0) {
-              accumulatedCitations.push(...citations);
-              onCitations?.(citations);
+      if (canUseInteractionsTextPath) {
+        try {
+          const interactionInput = buildInteractionsInput(effectiveBaseContents);
+          const interactionStream = await interactionsClient.create({
+            model,
+            input: interactionInput,
+            system_instruction: systemInstruction,
+            tools: [{ type: 'google_search' }],
+            ...(isGemini4Family(model)
+              ? { generation_config: { thinking_level: toInteractionThinkingLevel(effectiveThinkingLevel) } }
+              : {}),
+            store: false,
+            stream: true
+          });
+          let emittedAny = false;
+          for await (const ev of interactionStream as AsyncIterable<any>) {
+            if (isClientDisconnected?.()) break;
+            if ((ev?.event_type === 'step.delta' || ev?.event_type === 'content.delta') && ev?.delta?.type === 'text' && ev.delta.text) {
+              const keepGoing = onText?.(ev.delta.text, {
+                engine: model,
+                mode: 'Google Search Grounding (Interactions)'
+              });
+              if (keepGoing === false) break;
+              accumulatedResponseText += ev.delta.text;
+              streamedSuccessfully = true;
+              successfulEngine = model;
+              emittedAny = true;
+            } else if (ev?.event_type === 'interaction.completed' && ev?.interaction) {
+              if (!emittedAny) {
+                const fullText = extractTextFromInteraction(ev.interaction);
+                if (fullText) {
+                  const keepGoing = onText?.(fullText, {
+                    engine: model,
+                    mode: 'Google Search Grounding (Interactions)'
+                  });
+                  if (keepGoing !== false) {
+                    accumulatedResponseText += fullText;
+                    streamedSuccessfully = true;
+                    successfulEngine = model;
+                  }
+                }
+              }
+              const citations = extractCitationsFromInteraction(ev.interaction);
+              if (citations.length > 0) {
+                accumulatedCitations.push(...citations);
+                onCitations?.(citations);
+              }
             }
           }
+          if (streamedSuccessfully) {
+            recordGeminiProviderStatus(true, model);
+            onModelSuccess?.({
+              model,
+              latencyMs: Date.now() - stepStart,
+              mode: 'Google Search Grounding (Interactions)'
+            });
+            break;
+          }
+        } catch (interSearchErr: any) {
+          const classifiedInter = classifyProviderError(interSearchErr, 'Google Gemini', model);
+          if (classifiedInter.category === 'quota_exhausted') {
+            recordGeminiProviderStatus(false, model, interSearchErr);
+            failures.push(classifiedInter);
+            skipDirectAttempt = true;
+            quotaFailedModels.add(model);
+            lastQuotaErr = interSearchErr;
+            turnBlocked.push(`Gemini (${model}) quota rate-limit: ${classifiedInter.summary}`);
+            onFailover?.({
+              from: model,
+              to: nextFallbackTarget,
+              reason: 'Quota rate-limit: engaging next tier'
+            });
+          } else if (classifiedInter.category === 'auth_failure') {
+            recordGeminiProviderStatus(false, model, interSearchErr);
+            failures.push(classifiedInter);
+            skipDirectAttempt = true;
+            abortAllGeminiModels = true;
+            turnBlocked.push(`Gemini (${model}) authentication failure: ${classifiedInter.summary}`);
+            onFailover?.({
+              from: model,
+              to: 'Larua Local Core',
+              reason: 'Provider authentication failure'
+            });
+          }
+          // Otherwise cleanly fall through to generateContentStream search grounding below
         }
+      }
 
-        if (streamedSuccessfully) {
-          recordGeminiProviderStatus(true, model);
-          onModelSuccess?.({
+      if (!skipDirectAttempt && !abortAllGeminiModels && !streamedSuccessfully && !isClientDisconnected?.()) {
+        try {
+          const responseStream = await ai.models.generateContentStream({
             model,
-            latencyMs: Date.now() - stepStart,
-            mode: 'Google Search Grounding'
+            contents: cloneGeminiContents(effectiveBaseContents),
+            config: {
+              systemInstruction,
+              ...useModelConfig,
+              tools: [{ googleSearch: {} }],
+              abortSignal: AbortSignal.timeout(30000)
+            }
           });
-          break;
-        }
-      } catch (searchErr: any) {
+
+          for await (const chunk of responseStream) {
+            if (isClientDisconnected?.()) break;
+
+            const textChunk = chunk.text;
+            if (textChunk) {
+              const keepGoing = onText?.(textChunk, {
+                engine: model,
+                mode: 'Google Search Grounding'
+              });
+              if (keepGoing === false) break;
+              accumulatedResponseText += textChunk;
+              streamedSuccessfully = true;
+              successfulEngine = model;
+            }
+
+            const groundingChunks = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
+            if (Array.isArray(groundingChunks) && groundingChunks.length > 0) {
+              const citations = groundingChunks
+                .map((gc: any) => ({
+                  title: gc.web?.title || 'Web Reference',
+                  url: gc.web?.uri || ''
+                }))
+                .filter((c: any) => Boolean(c.url));
+              if (citations.length > 0) {
+                accumulatedCitations.push(...citations);
+                onCitations?.(citations);
+              }
+            }
+          }
+
+          if (streamedSuccessfully) {
+            recordGeminiProviderStatus(true, model);
+            onModelSuccess?.({
+              model,
+              latencyMs: Date.now() - stepStart,
+              mode: 'Google Search Grounding'
+            });
+            break;
+          }
+        } catch (searchErr: any) {
         recordGeminiProviderStatus(false, model, searchErr);
         const classified = classifyProviderError(searchErr, 'Google Gemini', model);
         failures.push(classified);
@@ -695,12 +939,87 @@ export async function executeGeminiStreamingTurn(
             reason: 'Service unavailable / high demand: engaging next tier'
           });
         }
+        }
       }
     }
 
     if (abortAllGeminiModels) break;
     if (skipDirectAttempt) continue;
     if (isClientDisconnected?.() || streamedSuccessfully) break;
+
+    // Step B0: Fast Interactions API streaming path for zero-tool text & everyday coding turns
+    if (canUseInteractionsTextPath && tools.length === 0) {
+      let interAbortOrSkip = false;
+      try {
+        const interactionInput = buildInteractionsInput(effectiveBaseContents);
+        const modeLabel = specialistName !== 'Larua Core' ? specialistName : promptStrategyName;
+        const interactionStream = await interactionsClient.create({
+          model,
+          input: interactionInput,
+          system_instruction: systemInstruction,
+          ...(isGemini4Family(model)
+            ? { generation_config: { thinking_level: toInteractionThinkingLevel(effectiveThinkingLevel) } }
+            : {}),
+          store: false,
+          stream: true
+        });
+        let emittedDelta = false;
+        for await (const ev of interactionStream as AsyncIterable<any>) {
+          if (isClientDisconnected?.()) break;
+          if ((ev?.event_type === 'step.delta' || ev?.event_type === 'content.delta') && ev?.delta?.type === 'text' && ev.delta.text) {
+            const keepGoing = onText?.(ev.delta.text, { engine: model, mode: `${modeLabel} (Interactions)` });
+            if (keepGoing === false) break;
+            accumulatedResponseText += ev.delta.text;
+            streamedSuccessfully = true;
+            successfulEngine = model;
+            emittedDelta = true;
+          } else if (ev?.event_type === 'interaction.completed' && ev?.interaction && !emittedDelta) {
+            const fullText = extractTextFromInteraction(ev.interaction);
+            if (fullText) {
+              const keepGoing = onText?.(fullText, { engine: model, mode: `${modeLabel} (Interactions)` });
+              if (keepGoing !== false) {
+                accumulatedResponseText += fullText;
+                streamedSuccessfully = true;
+                successfulEngine = model;
+              }
+            }
+          }
+        }
+        if (streamedSuccessfully) {
+          recordGeminiProviderStatus(true, model);
+          onModelSuccess?.({
+            model,
+            latencyMs: Date.now() - stepStart,
+            mode: 'Interactions Fast Stream'
+          });
+          break;
+        }
+      } catch (interErr: any) {
+        const classifiedInter = classifyProviderError(interErr, 'Google Gemini', model);
+        if (classifiedInter.category === 'quota_exhausted' || classifiedInter.category === 'auth_failure') {
+          recordGeminiProviderStatus(false, model, interErr);
+          failures.push(classifiedInter);
+          interAbortOrSkip = true;
+          if (classifiedInter.category === 'quota_exhausted') {
+            quotaFailedModels.add(model);
+            lastQuotaErr = interErr;
+            turnBlocked.push(`Gemini (${model}) quota rate-limit: ${classifiedInter.summary}`);
+          } else {
+            turnBlocked.push(`Gemini (${model}) authentication failure: ${classifiedInter.summary}`);
+          }
+          onFailover?.({
+            from: model,
+            to: classifiedInter.category === 'auth_failure' ? 'Larua Local Core' : nextFallbackTarget,
+            reason:
+              classifiedInter.category === 'auth_failure'
+                ? 'Provider authentication failure'
+                : 'Quota rate-limit: engaging resilient fallback'
+          });
+          if (classifiedInter.category === 'auth_failure') break;
+        }
+      }
+      if (interAbortOrSkip) continue;
+    }
 
     // Step B: Direct model generation with standing autonomous INSPECT & OPERATE tools
     try {
@@ -904,6 +1223,7 @@ export async function executeGeminiStreamingTurn(
         classified.retryAfterSec <= 3;
       const isTransient503 = classified.category === 'temporary_outage';
       const canRetryToolFree =
+        (tools.length > 0 || !hasMoreCapableFallback) &&
         (isTransient503 ||
           isShortBurst429 ||
           (classified.category !== 'quota_exhausted' &&
@@ -1137,14 +1457,56 @@ async function callGeminiWithFallback(
     }
   }
 
+  const interactionsClient = (ai as any).interactions;
+  const canUseInteractionsText =
+    typeof interactionsClient?.create === 'function' &&
+    userParts.every((p) => typeof p?.text === 'string');
+
   for (const model of runnable) {
+    if (canUseInteractionsText) {
+      try {
+        const interInput = Array.isArray(contents)
+          ? buildInteractionsInput(contents)
+          : String(contents || prompt);
+        const interThinking = normalizeGeminiThinkingLevel(model, ThinkingLevel.LOW);
+        const interaction = await interactionsClient.create({
+          model,
+          input: interInput,
+          system_instruction: systemInstruction,
+          ...(isGemini4Family(model)
+            ? { generation_config: { thinking_level: toInteractionThinkingLevel(interThinking) } }
+            : {}),
+          store: false
+        });
+        const interText = extractTextFromInteraction(interaction);
+        if (interText) {
+          recordGeminiProviderStatus(true, model);
+          return { result: { modelUsed: model, text: interText }, failures };
+        }
+      } catch (interErr: any) {
+        const classifiedInter = classifyProviderError(interErr, 'Google Gemini', model);
+        if (classifiedInter.category === 'quota_exhausted' || classifiedInter.category === 'auth_failure') {
+          recordGeminiProviderStatus(false, model, interErr);
+          failures.push(classifiedInter);
+          if (classifiedInter.category === 'quota_exhausted') {
+            quotaFailures.push(interErr);
+            continue;
+          }
+          break;
+        }
+        // Other Interactions edge errors fall cleanly through to generateContent below
+      }
+    }
+
     try {
       const config: Record<string, any> = {
         systemInstruction,
         abortSignal: AbortSignal.timeout(30000)
       };
-      if (model.startsWith('gemini-4-')) {
-        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      if (isGemini4Family(model)) {
+        config.thinkingConfig = {
+          thinkingLevel: normalizeGeminiThinkingLevel(model, ThinkingLevel.LOW)
+        };
       }
       const resp = await ai.models.generateContent({
         model,
@@ -1280,7 +1642,17 @@ export async function executeSwappableReasoningTurn(
       };
     }
 
-    if (engineCandidate === 'gemini-4-hydrogen' || engineCandidate === 'gemini-3.5-flash-lite') {
+    const escalateToFastCoding =
+      !input.engineId &&
+      allowFallback &&
+      targetEngine === 'gemini-3.5-flash-lite' &&
+      (turnComplexity.workflowProfile === 'everyday_coding' ||
+        turnComplexity.workflowProfile === 'agentic_workflow');
+    if (
+      engineCandidate === 'gemini-4-hydrogen' ||
+      engineCandidate === 'gemini-helium' ||
+      engineCandidate === 'gemini-3.5-flash-lite'
+    ) {
       const preferredModel =
         engineCandidate === prefs.activeEngineId &&
         prefs.activeModelName &&
@@ -1288,17 +1660,20 @@ export async function executeSwappableReasoningTurn(
         !isCredentialLikeModelValue(prefs.activeModelName)
           ? prefs.activeModelName
           : engineCandidate;
-      const geminiModels: string[] =
-        preferredModel !== engineCandidate ? [preferredModel, engineCandidate] : [engineCandidate];
+      const geminiModels: string[] = escalateToFastCoding && engineCandidate === 'gemini-3.5-flash-lite'
+        ? ['gemini-helium', 'gemini-4-hydrogen', preferredModel]
+        : preferredModel !== engineCandidate
+        ? [preferredModel, engineCandidate]
+        : [engineCandidate];
       if (allowFallback && engineCandidate === 'gemini-3.5-flash-lite') {
-        for (const extraModel of ['gemini-3.5-flash', 'gemini-3.6-flash']) {
+        for (const extraModel of ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-helium']) {
           if (!geminiModels.includes(extraModel)) {
             geminiModels.push(extraModel);
           }
         }
       }
       const gemAttempt = await callGeminiWithFallback(
-        geminiModels,
+        Array.from(new Set(geminiModels)),
         input.prompt,
         systemInstruction,
         input.geminiClient,
@@ -1313,6 +1688,8 @@ export async function executeSwappableReasoningTurn(
         const resolvedEngineId: ReasoningEngineId =
           gemRes.modelUsed === 'gemini-3.5-flash-lite' || gemRes.modelUsed.startsWith('gemini-3.5')
             ? 'gemini-3.5-flash-lite'
+            : gemRes.modelUsed === 'gemini-helium'
+            ? 'gemini-helium'
             : 'gemini-4-hydrogen';
         if (resolvedEngineId !== targetEngine) fallbackChain.push(resolvedEngineId);
         return {

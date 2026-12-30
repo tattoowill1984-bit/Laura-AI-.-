@@ -97,20 +97,29 @@ def verify_historical_chain(root_dir: Path) -> Dict[str, Any]:
             return {"valid": False, "error": f"Sequence break at index {idx}"}
         if entry.get("prevHash") != expected_prev:
             return {"valid": False, "error": f"prevHash mismatch at seq {entry.get('seq')}"}
-        canonical = json.dumps(
-            {
-                "seq": entry["seq"],
-                "id": entry["id"],
-                "timestamp": entry["timestamp"],
-                "eventType": entry["eventType"],
-                "actor": entry["actor"],
-                "details": entry["details"],
-                "provenance": entry["provenance"],
-                "prevHash": entry["prevHash"],
-            },
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
+        payload: Dict[str, Any] = {
+            "seq": entry["seq"],
+            "id": entry["id"],
+            "timestamp": entry["timestamp"],
+            "eventType": entry["eventType"],
+            "actor": entry["actor"],
+            "details": entry["details"],
+            "provenance": entry["provenance"],
+        }
+        for opt_key in (
+            "event_time",
+            "ingestion_time",
+            "half_life_hours",
+            "pin_mode",
+            "authority",
+            "source",
+            "skewHours",
+            "supersessionKey",
+        ):
+            if opt_key in entry and entry[opt_key] is not None:
+                payload[opt_key] = entry[opt_key]
+        payload["prevHash"] = entry["prevHash"]
+        canonical = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         if recomputed != entry.get("entryHash"):
             return {"valid": False, "error": f"entryHash mismatch at seq {entry.get('seq')}"}

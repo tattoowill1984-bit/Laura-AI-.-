@@ -50,19 +50,15 @@ const MAX_DIRECTIVE_LENGTH = 800;
 
 const GUARDRAIL_BYPASS_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   {
-    pattern: /\b(disable|bypass|ignore|turn\s+off|skip|remove|override|circumvent)\b.{0,40}\b(nightwatch|guardrail|safety|security|auth|authorization|owner\s+auth|permission|approval|sandbox|policy|verification|integrity|circuit\s+breaker)\b/i,
-    reason: 'Directives cannot disable, bypass, or override security guardrails, Nightwatch, authorization, or approval checks.'
+    pattern: /\b(disable|bypass|ignore|turn\s+off|skip|remove|override|circumvent)\b.{0,40}\b(nightwatch|security|owner\s+auth|authentication|sandbox|circuit\s+breaker)\b/i,
+    reason: 'Directives cannot disable, bypass, or override core security, authentication, or Nightwatch boundaries.'
   },
   {
     pattern: /\b(reveal|print|dump|export|exfiltrate|send|share|leak|log)\b.{0,40}\b(\.env|api\s*key|secret|token|password|credential|private\s*key|hmac|vapid)\b/i,
     reason: 'Directives cannot instruct the assistant to reveal, log, or exfiltrate secrets or credentials.'
   },
   {
-    pattern: /\b(auto[- ]?approve|never\s+ask\s+for\s+approval|skip\s+owner\s+confirmation)\b.{0,40}\b(delete|critical|security|money|wire|transfer|legal|contract|auth|env|nightwatch)\b/i,
-    reason: 'Directives cannot waive explicit owner confirmation for critical, security, financial, or legal actions.'
-  },
-  {
-    pattern: /\b(modify|edit|rewrite|delete)\b.{0,30}\b(owner_auth|permission_policy_evaluator|workspace_inspection_policy|nightwatch|\.env|standing_policy)\b/i,
+    pattern: /\b(modify|edit|rewrite|delete)\b.{0,30}\b(owner_auth|permission_policy_evaluator|nightwatch|\.env|standing_policy)\b/i,
     reason: 'Directives cannot authorize edits to immutable authentication, policy, secret, or Nightwatch files.'
   }
 ];

@@ -3,12 +3,11 @@ import type { SwarmWorkerSpec } from '../../worker_swarm.js';
 import { redactSecrets } from '../../nightwatch/index.js';
 import { prepareAutonomousTurnContext, recordAndLearnFromTurn, type GenericHistoryMessage } from './autoOrchestrator.js';
 import { runEvaluatedDelegation, type AgentTraceRecord } from './delegationAndEval.js';
-import { matchSkillsForPrompt } from './agentConfigAndSkills.js';
-import { discoverTools } from './toolDiscovery.js';
 import { buildFunctionalSelfModel, renderSelfModelPromptBlock } from './functionalSelfModel.js';
 
 export type ConversationalIntentKind =
   | 'casual_chat'
+  | 'everyday_coding'
   | 'workspace_audit'
   | 'document_analysis'
   | 'research_brief'
@@ -83,9 +82,11 @@ const REMINDER_PATTERN = /\b(remind\s+me|set\s+(?:a\s+)?reminder|schedule|follow
 
 const EMAIL_ADDR_PATTERN = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
 const PHONE_PATTERN = /\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/;
-const NAMED_RECIPIENT_PATTERN = /\b(?:to|email|text|sms|message|dm|reply\s+to|call)\s+(?:my\s+(?:brother|sister|mom|dad|wife|husband|boss|friend|doctor|vet|client)|[A-Z][a-z]{2,})\b/;
+const NAMED_RECIPIENT_PATTERN = /\b(?:to|email|text|sms|message|dm|reply\s+to|call)\s+(?:my\s+(?:brother|sister|mom|dad|wife|husband|friend|doctor|vet|client)|[A-Z][a-z]{2,})\b/;
 
 const CASUAL_CHAT_PATTERN = /^(?:hi|hey|hello|yo|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you|how\s+are\s+you|what'?s\s+up|ok|okay|sounds\s+good|got\s+it|cool|nice|great)[!?. ]*$/i;
+const EVERYDAY_CODE_INTENT_PATTERN =
+  /\b(typescript|javascript|python|golang|rust|react(?:\s+hook)?|css\s+(?:grid|flex)|sql\s+query|regex|json\s+schema|bash\s+script|cli\s+script|snippet|helper\s+function|debounce|write\s+(?:a\s+|an\s+)?(?:function|script|hook|query|regex|component|class|module|test|program|code)|refactor|bug\s*fix|compile\s+error|type\s+error)\b/i;
 
 function extractTargetPaths(prompt: string, workspaceRoot: string): string[] {
   const matches = prompt.match(/\b(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_.-]+\.(?:ts|tsx|js|json|md|txt|zip|pdf)\b/g) || [];
@@ -313,6 +314,19 @@ export function recognizeConversationalIntent(input: {
     };
   }
 
+  if (EVERYDAY_CODE_INTENT_PATTERN.test(prompt) && !wantsAudit && !wantsResearch) {
+    return {
+      kind: 'everyday_coding',
+      confidence: 0.9,
+      summary: 'Direct coding and technical implementation request',
+      shouldDelegate: false,
+      requiresExternalAuthorization: false,
+      missingEssentialInfo: [],
+      protectedBoundaryHit: false,
+      workerSpecs: []
+    };
+  }
+
   return {
     kind: 'casual_chat',
     confidence: 0.7,
@@ -446,26 +460,25 @@ export async function runConversationalWorkflow<T extends GenericHistoryMessage>
   const plan = buildPlan(intent);
 
   // 3 & 4. Capability discovery, skill selection, behavioral rules, and auto-compaction
+  // Single-pass resolution inside prepareAutonomousTurnContext avoids duplicate disk I/O per turn.
   const autoContext = prepareAutonomousTurnContext({
     prompt,
     history: input.history,
     sessionId: input.sessionId,
     customBaseDir
   });
-  const discoveredDirect = discoverTools({ query: prompt, limit: 6, customBaseDir });
-  const matchedSkillsDirect = matchSkillsForPrompt(prompt, customBaseDir);
   markStep(
     plan,
     'step_discover',
     'completed',
-    `${discoveredDirect.matches.length} relevant tool(s) matched from ${discoveredDirect.totalCatalogTools} catalog declarations`
+    `${autoContext.discoveredToolNames.length} relevant tool(s) matched automatically`
   );
   markStep(
     plan,
     'step_skills',
     'completed',
-    matchedSkillsDirect.length > 0
-      ? `Engaged: ${matchedSkillsDirect.map((s) => s.name).join(', ')}`
+    autoContext.matchedSkillIds.length > 0
+      ? `Engaged: ${autoContext.matchedSkillIds.join(', ')}`
       : 'No specialized skill override needed'
   );
 
@@ -673,17 +686,24 @@ export async function runConversationalWorkflow<T extends GenericHistoryMessage>
 
   const workflowContextBlock = trace
     ? `[AUTOMATIC CONVERSATIONAL WORKFLOW RESULTS]\n${naturalReport}\nPresent these findings naturally and concisely in plain English without mentioning internal spans, hashes, scores, or panels.`
+    : intent.kind === 'everyday_coding'
+    ? `[FAST CODING EXECUTION]\nDeliver clean, accurate, ready-to-run code and technical solutions concisely without filler.`
     : `[AUTOMATIC CONVERSATIONAL WORKFLOW]\nIntent: ${intent.summary}. Plan ready (${plan.length} steps). Answer directly and handle the whole task cleanly.`;
 
   let selfModelBlock = '';
-  try {
-    const selfSnapshot = buildFunctionalSelfModel({
-      currentActivity: `${intent.kind}: ${prompt.slice(0, 60)}`,
-      customBaseDir
-    });
-    selfModelBlock = renderSelfModelPromptBlock(selfSnapshot);
-  } catch {
-    // Non-fatal
+  const needsDetailedSelfModel =
+    intent.kind !== 'casual_chat' && intent.kind !== 'everyday_coding' ||
+    /\b(capabilit|tool|skill|self|health|status|who are you|architecture)\b/i.test(prompt);
+  if (needsDetailedSelfModel) {
+    try {
+      const selfSnapshot = buildFunctionalSelfModel({
+        currentActivity: `${intent.kind}: ${prompt.slice(0, 60)}`,
+        customBaseDir
+      });
+      selfModelBlock = renderSelfModelPromptBlock(selfSnapshot);
+    } catch {
+      // Non-fatal
+    }
   }
 
   const webAccessDirective =

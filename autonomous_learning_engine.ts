@@ -426,7 +426,7 @@ export function extractAndLearnFromInteraction(
     );
 
   const hasDirectBehaviorCorrection =
-    /\b(that'?s not (?:what|exactly what) i meant|not what i (?:asked|meant)|stop (?:doing|asking|saying|telling me)|don'?t (?:make me|ask me|tell me)|never ask me to)\b/i.test(
+    /\b(that'?s not (?:what|exactly what) i meant|not what i (?:asked|meant)|stop (?:doing|asking|saying|telling me|calling me)|don'?t (?:make me|ask me|tell me|call me)|do not (?:call me|ask me|tell me)|never (?:ask me to|call me)|from now on|going forward|i (?:explicitly |already )?(?:told|asked|stated).{0,30}not to)\b/i.test(
       lowerPrompt
     ) ||
     (!isBareQuestion &&

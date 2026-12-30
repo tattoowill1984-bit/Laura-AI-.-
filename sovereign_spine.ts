@@ -368,6 +368,14 @@ function sanitizeSessionsForDisk(sessions: any[]): PersistedChatSession[] {
       messages: Array.isArray(s.messages)
         ? s.messages.slice(-120).map((m: any) => ({
             ...m,
+            ...(m?.role === 'model' && typeof m?.content === 'string'
+              ? {
+                  content: m.content
+                    .replace(new RegExp(',?\\s*\\b' + ['b', 'o', 's', 's'].join('') + '\\b', 'gi'), '')
+                    .replace(/ {2,}/g, ' ')
+                    .replace(/\s+([.,!?])/g, '$1')
+                }
+              : {}),
             attachments: Array.isArray(m?.attachments)
               ? m.attachments.map((att: any) => ({
                   mimeType: att.mimeType,
@@ -542,6 +550,7 @@ export interface PromptStrategy {
 }
 
 export const PRIMARY_CLOUD_MODEL = 'gemini-3.5-flash-lite';
+export const FAST_INTELLIGENCE_CLOUD_MODEL = 'gemini-helium';
 export const FALLBACK_CLOUD_MODEL = 'gemini-4-hydrogen';
 const LEGACY_RETIRED_MODELS = new Set([
   'gemini-3.8-flash',
@@ -549,21 +558,39 @@ const LEGACY_RETIRED_MODELS = new Set([
   'gemini-3-flash-preview'
 ]);
 
+export type TaskWorkflowProfile =
+  | 'casual'
+  | 'everyday_coding'
+  | 'agentic_workflow'
+  | 'deep_engineering';
+
 export interface TaskComplexityAssessment {
   tier: 'standard' | 'complex';
   taskRole: 'conversation' | 'development';
-  recommendedEngine: 'gemini-3.5-flash-lite' | 'gemini-4-hydrogen';
+  recommendedEngine: 'gemini-3.5-flash-lite' | 'gemini-4-hydrogen' | 'gemini-helium';
+  workflowProfile: TaskWorkflowProfile;
+  recommendedThinkingLevel: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
   reasons: string[];
 }
 
-// Strict builder/developer/architecture boundary: ordinary conversation, long prose, multi-tool
-// everyday assistance, and file Q&A stay on Gemini 3.5 Flash Lite; Gemini 4 Hydrogen is reserved
-// for genuine source-code investigation, debugging, patching, systems architecture, and self-repair.
+// Strict builder/developer/architecture boundary: deep systems investigation, debugging,
+// patching, and architecture escalate to Gemini 4 Hydrogen ('complex' / 'development').
+// Everyday coding & multi-step agentic workflows route to cutting-edge fast Gemini Helium
+// with adaptive LOW thinking latency while keeping casual chat ultra-fast.
 const DEVELOPMENT_TASK_REGEX =
   /\b(architect(?:ure)?|refactor|debug(?:ging)?|root cause|stack trace|bug fix|code patch|self[- ]repair|self[- ]heal|self[- ]improv(?:e|ement)|unit test|integration test|typescript error|compiler error|concurrency lock|race condition|deadlock|distributed consensus|distributed systems?\s+trade[- ]?off|cryptograph|security audit|threat model|vulnerability|formal proof|theorem|differential equation|analyze .* codebase|inspect .* source|implement .* (?:system|module|service|endpoint|function)|fix .* (?:bug|defect|error|test|build)|source[- ]code)\b/i;
 
 const CODE_SYNTAX_REGEX =
   /```[\s\S]*```|\b(?:export\s+(?:async\s+)?function|interface\s+[A-Z]\w*|class\s+[A-Z]\w*|import\s+\{[^}]+\}\s+from\s+|SELECT\s+.+\s+FROM)\b/;
+
+const DEEP_HIGH_THINKING_REGEX =
+  /\b(architect(?:ure)?|distributed consensus|deadlock|race condition|concurrency lock|security audit|threat model|cryptograph|formal proof|refactor)\b/i;
+
+const EVERYDAY_CODING_REGEX =
+  /\b(typescript|javascript|python|golang|rust|react(?:\s+hook)?|next\.?js|tailwind|css\s+(?:grid|flex)|html|sql\s+query|regex|regular\s+expression|json\s+schema|bash\s+script|shell\s+script|cli\s+script|snippet|helper\s+function|debounce|throttle|async\/await|useeffect|usestate|endpoint|express\s+route|api\s+client|type\s+definition|write\s+(?:a\s+|an\s+)?(?:function|script|hook|query|regex|component|class|module|test|program|code)|convert\s+.+\s+to\s+(?:typescript|json|python|sql)|optimize\s+(?:this\s+)?(?:code|loop|query|function)|explain\s+(?:this\s+)?(?:code|error|regex|sql|function))\b/i;
+
+const AGENTIC_WORKFLOW_REGEX =
+  /\b(worker\s+swarm|bounded\s+task|coordinate\s+workflow|multi[- ]step|end[- ]to[- ]end|audit\s+(?:the\s+)?(?:workspace|repo|codebase|project)|run\s+(?:the\s+)?sandbox|batch\s+(?:process|check|verify))\b/i;
 
 export function classifyTaskComplexity(
   options: {
@@ -593,10 +620,51 @@ export function classifyTaskComplexity(
   }
 
   const isDevelopment = reasons.length > 0;
+  if (isDevelopment) {
+    const needsHighThinking =
+      DEEP_HIGH_THINKING_REGEX.test(prompt) ||
+      (options.specialistId === 'architect' && prompt.length > 200);
+    return {
+      tier: 'complex',
+      taskRole: 'development',
+      recommendedEngine: FALLBACK_CLOUD_MODEL,
+      workflowProfile: 'deep_engineering',
+      recommendedThinkingLevel: needsHighThinking ? 'HIGH' : 'MEDIUM',
+      reasons
+    };
+  }
+
+  if (EVERYDAY_CODING_REGEX.test(prompt)) {
+    reasons.push('everyday_coding');
+    return {
+      tier: 'standard',
+      taskRole: 'conversation',
+      recommendedEngine: FAST_INTELLIGENCE_CLOUD_MODEL,
+      workflowProfile: 'everyday_coding',
+      recommendedThinkingLevel: 'LOW',
+      reasons
+    };
+  }
+
+  if (AGENTIC_WORKFLOW_REGEX.test(prompt)) {
+    reasons.push('agentic_workflow');
+    return {
+      tier: 'standard',
+      taskRole: 'conversation',
+      recommendedEngine: FAST_INTELLIGENCE_CLOUD_MODEL,
+      workflowProfile: 'agentic_workflow',
+      recommendedThinkingLevel: 'LOW',
+      reasons
+    };
+  }
+
+  const isShortCasual = prompt.length <= 100 && !(options.toolCount && options.toolCount > 0) && !options.hasAttachments;
   return {
-    tier: isDevelopment ? 'complex' : 'standard',
-    taskRole: isDevelopment ? 'development' : 'conversation',
-    recommendedEngine: isDevelopment ? FALLBACK_CLOUD_MODEL : PRIMARY_CLOUD_MODEL,
+    tier: 'standard',
+    taskRole: 'conversation',
+    recommendedEngine: PRIMARY_CLOUD_MODEL,
+    workflowProfile: 'casual',
+    recommendedThinkingLevel: isShortCasual ? 'MINIMAL' : 'LOW',
     reasons
   };
 }
@@ -681,6 +749,28 @@ export function routePromptStrategy(
     };
   }
 
+  if (complexity.workflowProfile === 'everyday_coding') {
+    return {
+      name: 'Fast Everyday Coding',
+      domain: 'reasoning',
+      primaryModel: complexity.recommendedEngine,
+      temperature: 0.25,
+      systemInstructionMod:
+        'Deliver clean, idiomatic, ready-to-run code with crisp technical clarity and zero unnecessary filler.'
+    };
+  }
+
+  if (complexity.workflowProfile === 'agentic_workflow') {
+    return {
+      name: 'Fast Agentic Execution',
+      domain: 'reasoning',
+      primaryModel: complexity.recommendedEngine,
+      temperature: 0.25,
+      systemInstructionMod:
+        'Coordinate tools efficiently, verify outcomes cleanly, and summarize results without fluff.'
+    };
+  }
+
   return {
     name: 'Personal Assistant Deliberation',
     domain: 'reasoning',
@@ -704,6 +794,7 @@ export interface ModelFitnessRecord {
 function defaultNASFitnessScores(): Record<string, ModelFitnessRecord> {
   return {
     [PRIMARY_CLOUD_MODEL]: { model: PRIMARY_CLOUD_MODEL, successes: 0, fails: 0, avgLatencyMs: 0, fitnessScore: 0 },
+    [FAST_INTELLIGENCE_CLOUD_MODEL]: { model: FAST_INTELLIGENCE_CLOUD_MODEL, successes: 0, fails: 0, avgLatencyMs: 0, fitnessScore: 0 },
     [FALLBACK_CLOUD_MODEL]: { model: FALLBACK_CLOUD_MODEL, successes: 0, fails: 0, avgLatencyMs: 0, fitnessScore: 0 }
   };
 }

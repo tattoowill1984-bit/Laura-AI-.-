@@ -13,6 +13,13 @@ import {
 import { withCenturyMemory, nowUtcTs, type LayerName } from './century_memory.js';
 import { recordActionReceipt } from './action_receipts.js';
 import { atomicWriteJsonSync, ensureDir } from './server/core/stateStore.js';
+import {
+  buildDualTimestamps,
+  evaluateMemoryDecay,
+  type MemoryPinMode,
+  type MemoryTierNumber,
+  type MemoryWriteSource
+} from './server/core/memoryDecay.js';
 
 // ==========================================
 // 1. STORAGE PATHS & CONSTANTS
@@ -592,20 +599,39 @@ export function searchMemories(options: MemorySearchOptions = {}): MemorySearchR
       relevanceScore += 15;
     }
 
-    // Tiered recency & staleness calibration
-    if (Number.isFinite(itemMs)) {
-      const ageHours = Math.max(0, (nowMs - itemMs) / (1000 * 3600));
+    // Tiered exponential half-life decay calibration (respects event_time vs ingestion_time, floor, and retrieval reinforcement)
+    const tierForItem: MemoryTierNumber =
+      item.pin_mode === 'invariant'
+        ? 6
+        : item.pinned
+        ? 5
+        : item.type === 'UNFINISHED_TASK'
+        ? 3
+        : item.type === 'INFERENCE' || item.type === 'UNCERTAIN'
+        ? 2
+        : 4;
+    const decayEval = evaluateMemoryDecay(
+      {
+        tier: tierForItem,
+        event_time: item.event_time || item.createdAt || item.updatedAt,
+        ingestion_time: item.ingestion_time || item.updatedAt || item.createdAt,
+        half_life_hours: item.half_life_hours,
+        pin_mode: item.pin_mode || (item.pinned ? 'pinned' : 'none'),
+        retrieval_count: item.retrieval_count ?? item.accessCount ?? 0
+      },
+      nowMs
+    );
+    item.decayWeight = decayEval.weight;
+    item.skewHours = decayEval.skewHours;
+    if (Number.isFinite(itemMs) || decayEval.isInvariant) {
       const recencyMultiplier = hasTemporalQueryCue ? 1.5 : 1.0;
-      if (ageHours <= 1) {
-        relevanceScore += Math.round(8 * recencyMultiplier);
-      } else if (ageHours <= 24) {
-        relevanceScore += Math.round(5 * recencyMultiplier);
-      } else if (ageHours <= 168) {
-        relevanceScore += Math.round(2 * recencyMultiplier);
-      } else if (!item.pinned && ageHours > 24 * 90) {
-        relevanceScore = Math.max(8, relevanceScore - 10);
-      } else if (!item.pinned && ageHours > 24 * 30) {
-        relevanceScore = Math.max(10, relevanceScore - 6);
+      const decayDelta = Math.round((decayEval.weight * 18 - 10) * recencyMultiplier);
+      if (decayEval.isInvariant) {
+        relevanceScore += 10;
+      } else if (decayDelta >= 0) {
+        relevanceScore += decayDelta;
+      } else if (!item.pinned) {
+        relevanceScore = Math.max(8, relevanceScore + decayDelta);
       }
     }
 
@@ -1096,6 +1122,15 @@ export interface RecordMemoryInput {
   pinned?: boolean;
   customBaseDir?: string;
   syncCentury?: boolean;
+  event_time?: string;
+  ingestion_time?: string;
+  half_life_hours?: number;
+  pin_mode?: MemoryPinMode;
+  authority?: string;
+  source?: MemoryWriteSource;
+  timezone?: string;
+  utcOffsetMinutes?: number;
+  nowMs?: number;
 }
 
 export function recordUnifiedMemory(input: RecordMemoryInput): {
@@ -1137,11 +1172,47 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
       note: `Updated via ${input.provenance.source}`
     };
 
-    existing.content = cleanContent;
-    existing.type = input.type;
-    existing.epistemicStatus = epistemicStatus;
-    existing.confidence = confidence;
-    existing.updatedAt = now;
+    const dual = buildDualTimestamps({
+      text: cleanContent,
+      eventTime: input.event_time,
+      ingestionTime: input.ingestion_time,
+      existingEventTime: existing.event_time || existing.createdAt,
+      existingIngestionTime: existing.ingestion_time || existing.updatedAt,
+      source: input.source || 'live',
+      nowMs: input.nowMs ?? Date.parse(now),
+      timezone: input.timezone,
+      utcOffsetMinutes: input.utcOffsetMinutes
+    });
+
+    // Failure Mode 2 guard on same-key updates: don't let an older retrospective observation overwrite a newer verified fact
+    const existingEventMs = Date.parse(existing.event_time || existing.createdAt || existing.updatedAt || '');
+    const incomingEventMs = Date.parse(dual.event_time);
+    const incomingIsOlderRetrospective =
+      Number.isFinite(existingEventMs) &&
+      Number.isFinite(incomingEventMs) &&
+      incomingEventMs + 60_000 < existingEventMs &&
+      input.source !== 'backfill' &&
+      !input.event_time;
+
+    existing.content = incomingIsOlderRetrospective ? existing.content : cleanContent;
+    existing.type = incomingIsOlderRetrospective ? existing.type : input.type;
+    existing.epistemicStatus = incomingIsOlderRetrospective ? existing.epistemicStatus : epistemicStatus;
+    existing.confidence = incomingIsOlderRetrospective ? existing.confidence : confidence;
+    // Failure Mode 3 guard: backfill re-index preserves ingestion_time / updatedAt
+    existing.updatedAt = dual.backfillPreservedIngest ? existing.updatedAt : dual.ingestion_time;
+    existing.event_time = incomingIsOlderRetrospective ? (existing.event_time || existing.createdAt) : dual.event_time;
+    existing.ingestion_time = dual.ingestion_time;
+    existing.skewHours = dual.skewHours;
+    if (typeof input.half_life_hours === 'number' && input.half_life_hours > 0) {
+      existing.half_life_hours = input.half_life_hours;
+    }
+    if (input.pin_mode) {
+      existing.pin_mode = input.pin_mode;
+    }
+    if (input.authority) {
+      existing.authority = input.authority;
+    }
+    existing.source = input.source || existing.source || 'live';
     existing.version = (existing.version || 1) + 1;
     existing.provenance = input.provenance;
     existing.outdated = false;
@@ -1288,6 +1359,16 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
     }
   }
 
+  const dualNew = buildDualTimestamps({
+    text: cleanContent,
+    eventTime: input.event_time,
+    ingestionTime: input.ingestion_time,
+    source: input.source || 'live',
+    nowMs: input.nowMs ?? Date.parse(now),
+    timezone: input.timezone,
+    utcOffsetMinutes: input.utcOffsetMinutes
+  });
+
   const newItem: UnifiedMemoryItem = {
     id: newItemId,
     type: input.type,
@@ -1304,9 +1385,19 @@ export function recordUnifiedMemory(input: RecordMemoryInput): {
       : {}),
     status: 'active',
     pinned: Boolean(input.pinned),
-    createdAt: now,
-    updatedAt: now,
+    createdAt: dualNew.event_time,
+    updatedAt: dualNew.ingestion_time,
     accessCount: 1,
+    event_time: dualNew.event_time,
+    ingestion_time: dualNew.ingestion_time,
+    ...(typeof input.half_life_hours === 'number' && input.half_life_hours > 0
+      ? { half_life_hours: input.half_life_hours }
+      : {}),
+    pin_mode: input.pin_mode || (input.pinned ? 'pinned' : 'none'),
+    authority: input.authority || epistemicStatus,
+    retrieval_count: 0,
+    source: input.source || 'live',
+    skewHours: dualNew.skewHours,
     history: [
       {
         timestamp: now,

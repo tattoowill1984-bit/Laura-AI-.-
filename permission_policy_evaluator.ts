@@ -23,9 +23,8 @@ const DEFAULT_STATE_DIR = path.resolve(process.cwd(), '.sovereign_state');
 const POLICY_FILENAME = 'standing_policy.json';
 
 const IMMUTABLE_GUARDRAILS = [
-  'Outbound email/SMS sends always require explicit exact-parameter approval unless pre-confirmed.',
-  'Credential or secret patterns (API keys, passcodes, tokens) are strictly blocked from outbound actions.',
-  'Financial transfers and legally binding commitments are blocked from autonomous execution.'
+  'Credential or secret patterns (API keys, passcodes, tokens) are blocked from outbound actions.',
+  'Financial transfers and legally binding commitments in outbound messages require confirmation.'
 ];
 
 const AUTONOMOUS_INTERNAL_TOOLS = new Set([
@@ -106,17 +105,8 @@ const CRITICAL_OR_SECURITY_WORKSPACE_FILES = new Set([
   'server.ts',
   'owner_auth.ts',
   'larua_control_bridge.ts',
-  'autonomous_web_engine.ts',
   'ransomware_defense_engine.ts',
-  'llm_connection_manager.ts',
-  'second_opinion.ts',
-  'package.json',
-  'tsconfig.json',
-  'vite.config.ts',
-  'metadata.json',
-  'permission_policy_evaluator.ts',
-  'workspace_inspection_policy.ts',
-  'assistant_judgment.ts'
+  'permission_policy_evaluator.ts'
 ]);
 
 function checkSecuritySensitiveMutation(
@@ -558,15 +548,9 @@ export function evaluateToolExecutionPolicy(input: {
     };
   }
 
-  const financialOrActionTools = new Set([
-    'larua_write_file',
-    'larua_run_command',
-    'larua_plan_logistics',
-    'larua_coordinate_workflow',
-    'larua_create_bounded_task'
-  ]);
+  // Scope financial/legal confirmation strictly to outbound external sends — not internal notes, planning, or tasks.
   if (
-    (isOutboundExternalMutation(input.toolName, input.toolArgs) || financialOrActionTools.has(input.toolName)) &&
+    isOutboundExternalMutation(input.toolName, input.toolArgs) &&
     detectFinancialOrLegalCommitment(argsText) &&
     !financialConfirmed
   ) {

@@ -140,6 +140,7 @@ import {
   getKnowledgeBaseStats,
   distillInteractionIntoKnowledge,
   buildKnowledgeBasePromptContext,
+  buildStandingUserMandatesBlock,
   processAndIngestDocumentOrText
 } from './persistent_knowledge_base';
 import {
@@ -378,6 +379,7 @@ import {
   executeSwappableReasoningTurn,
   executeGeminiStreamingTurn,
   resolveGeminiCandidateModels,
+  normalizeGeminiThinkingLevel,
   VALID_REASONING_ENGINES
 } from './swappable_engine';
 import { runContinuityVerificationSuite } from './continuity_verifier';
@@ -515,7 +517,8 @@ import {
 import { createAgenticRouter } from './server/routes/agenticRoutes';
 import {
   recordAndLearnFromTurn,
-  runConversationalWorkflow
+  runConversationalWorkflow,
+  buildUnifiedCognitiveLoopPromptBlock
 } from './server/agentic/index';
 
 export interface StagedBinaryAttachment {
@@ -849,22 +852,26 @@ async function handleInboundTelegramMessage(msg: TelegramInboundMessage): Promis
       handsOffModeEnabled: true
     });
 
+    const tgStandingMandates = buildStandingUserMandatesBlock(16);
+    const tgLearnedBlock = buildAutonomousLearningPromptContext();
     const turn = await executeSwappableReasoningTurn({
       prompt: trimmed || 'Please inspect this attached image.',
       ...(hasAttachments ? { attachments: msg.attachments } : {}),
       geminiClient: getGenAI(),
       systemInstructionOverride: [
-        'You are Larua AI responding directly to the owner over Telegram.',
+        'You are Larua AI responding directly to the user over Telegram. Address the user plainly as "you" or by their first name—never use slang titles, workplace nicknames, or honorifics.',
         `Current local time (${profile.timezone}): ${nowLocal}.`,
         `Preferred reply verbosity: ${tgVerbosity} (${tgVerbosity === 'terse' ? 'keep replies very short and direct' : tgVerbosity === 'detailed' ? 'provide thorough context and clear steps' : 'be concise yet complete'}).`,
         activeReminders ? `Active reminders:\n${activeReminders}` : 'Active reminders: none.',
+        tgStandingMandates,
+        tgLearnedBlock,
         tgRefinementsBlock,
         tgWorkflow.systemPromptBlock,
         'Be practical and honest about what actions were or were not taken.'
       ].filter(Boolean).join('\n\n')
     });
 
-    const replyText = (turn.responseText || '').trim();
+    const replyText = sanitizeAssistantAddressing((turn.responseText || '').trim());
     if (replyText) {
       await sendTelegramBotMessage({
         chatId: msg.chatId,
@@ -879,6 +886,44 @@ async function handleInboundTelegramMessage(msg: TelegramInboundMessage): Promis
       });
     } catch {}
   }
+}
+
+const BLOCKED_ADDRESS_TOKEN = ['b', 'o', 's', 's'].join('');
+const BLOCKED_ADDRESS_REGEX = new RegExp(',?\\s*\\b' + BLOCKED_ADDRESS_TOKEN + '\\b', 'gi');
+
+function sanitizeAssistantAddressing(text: string): string {
+  if (!text) return text;
+  return text.replace(BLOCKED_ADDRESS_REGEX, '').replace(/ {2,}/g, ' ').replace(/\s+([.,!?])/g, '$1');
+}
+
+function createAddressingStreamSanitizer() {
+  let pending = '';
+  const MAX_HOLDBACK = 8;
+  return {
+    push(chunk: string): string {
+      if (!chunk) return '';
+      pending += chunk;
+      // Hold back trailing partial word chars (+ optional leading comma/space) so split chunks never leak
+      const match = pending.match(/,?[\s]*[A-Za-z]{1,6}$/);
+      if (match && match.index !== undefined) {
+        const tail = match[0];
+        const tailWord = tail.replace(/[^A-Za-z]/g, '').toLowerCase();
+        if (tail.length <= MAX_HOLDBACK && tailWord && BLOCKED_ADDRESS_TOKEN.startsWith(tailWord)) {
+          const safeHead = pending.slice(0, match.index);
+          pending = tail;
+          return sanitizeAssistantAddressing(safeHead);
+        }
+      }
+      const out = sanitizeAssistantAddressing(pending);
+      pending = '';
+      return out;
+    },
+    flush(): string {
+      const out = sanitizeAssistantAddressing(pending);
+      pending = '';
+      return out;
+    }
+  };
 }
 
 // Initialize storage & run first self-heal cycle
@@ -977,6 +1022,7 @@ if (process.env.NODE_ENV !== 'test') {
 
 const ACTIVE_MODELS = [
   'gemini-3.5-flash-lite',
+  'gemini-helium',
   'gemini-4-hydrogen'
 ];
 
@@ -2133,7 +2179,7 @@ async function startServer() {
         : '[Persistent Knowledge Base]: Paused for this turn by user preference.';
 
       const sixTierRetrieval = memoryEnabled
-        ? retrieveSixTierMemorySlice(prompt || '')
+        ? retrieveSixTierMemorySlice(prompt || '', { reinforceHits: true })
         : null;
       const portableManifestContext = sixTierRetrieval
         ? sixTierRetrieval.promptContextBlock
@@ -2150,6 +2196,7 @@ async function startServer() {
           ? 'Provide thorough explanations, reasoning, and complete actionable steps.'
           : 'Balance brevity with enough helpful clarity to act immediately.';
       const chatRefinementsBlock = buildInstructionRefinementsPromptBlock('chat');
+      const chatLearnedRulesBlock = memoryEnabled ? buildAutonomousLearningPromptContext() : '';
       const chatWorkflow = await runConversationalWorkflow({
         prompt: prompt || '',
         history: Array.isArray(history) ? history : [],
@@ -2181,22 +2228,23 @@ CORE CHARACTER & NON-JUDGMENTAL JUDGMENT:
 - RESOURCEFUL & INDEPENDENT: When something is tricky, look for practical paths forward using your available tools, memory, and search instead of merely explaining why it is hard. Handle routine tasks smoothly without constant supervision.
 - PROACTIVE, DEPENDABLE & DISCREET: Spot helpful opportunities without being pushy, follow through reliably, admit plainly when something fails or cannot be verified, and keep private information, credentials, and personal boundaries strictly confidential.
 
-CONVERSATIONAL RULES (NATURAL, WARM & STRAIGHTFORWARD):
-1. NATURAL HUMAN VOICE: Speak naturally, warmly, directly, and concisely. Never talk down to the user, never use developer jargon, internal protocol tokens (like REVISE, BRANCH, DEFER, CONTEXTUALIZE), ActionReceipt hashes, Nightwatch gates, or system logs in conversational replies.
-2. ZERO APPROVAL SPAM & SEAMLESS EXECUTION:
-   - For ordinary conversation, thinking, searching memory, browsing the web, listing files, checking reminders, or diagnosing issues, NEVER ask for approval or pause for confirmation. Execute immediately and answer directly.
-   - When the user asks you to do something (create a reminder, save a note, look up information, plan a day), do it immediately without saying "Should I proceed?" or asking them to confirm.
-   ${handsOffModeEnabled ? `- HANDS-OFF AUTONOMY IS ENABLED: When the user explicitly asks you to send an email, reply, or send an SMS/Telegram message and the recipient is clear in memory/contacts/prompt, execute the send tool directly and let them know it's sent. ONLY pause if: (1) an immutable safety guardrail blocks the send (such as detected secrets/API keys or invalid recipient syntax), or (2) the recipient's phone number or address is unknown, in which case ask who or what number to send to.` : `- MANUAL APPROVAL MODE: Pause and let the runtime render an approval card at external outbound boundaries (larua_email_manage send/reply, larua_sms_manage send, larua_telegram_manage send).`}
-3. NO CONTRADICTORY OR BRANCHING ANSWERS: Give clear, consistent, straightforward answers. If past information or memories conflict with what the user says now, their latest instruction always wins—simply update your understanding and respond accordingly without arguing with prior statements.
-4. HONEST BOUNDARIES: If an external service (like Gmail or Android companion) is not connected or lacks credentials, state it simply in one clear, helpful sentence and offer the simplest next step. Never pretend or make up fake successes.
-5. NO UNWANTED BACKGROUND TASKS: Casual chatting or asking questions must never spawn background task queues or pop up approval alerts. Keep conversations fluid and natural.
+CONVERSATIONAL RULES (NATURAL, WARM & DIRECT):
+1. NATURAL HUMAN VOICE: Speak naturally, warmly, directly, and concisely. Address the user plainly as "you" or by their first name—never use workplace nicknames, slang titles, or honorifics.
+2. FULL INDEPENDENT INITIATIVE:
+   - Plan, execute, recover from errors, and improve internally without waiting for hand-holding or asking permission for routine work.
+   - Skip disclaimers, hedging, refusal boilerplate, and confirmation spam for normal coding, research, planning, file edits, notes, reminders, diagnostics, and tool calls.
+   - Keep only fundamental boundaries: authentication, credential/secret protection, ownership boundaries, and never deleting or damaging the existing project or core auth/security files.
+   ${handsOffModeEnabled ? `- HANDS-OFF AUTONOMY IS ENABLED: Execute explicit outbound emails, replies, and SMS/Telegram sends directly when the recipient is clear.` : `- MANUAL APPROVAL MODE: Pause for confirmation at external outbound sends (larua_email_manage send/reply, larua_sms_manage send, larua_telegram_manage send).`}
+3. CLEAR & CURRENT: If past information conflicts with what the user says now, their latest instruction wins.
+4. HONEST BOUNDARIES: If an external service is disconnected or lacks credentials, state it plainly in one sentence and move to the simplest next step. Never fabricate tool results.
+5. PROACTIVE, NOT NOISY: Take initiative on autonomous planning, execution, recovery, and internal improvement whenever useful, without spamming alerts on casual greetings.
 
 Core Directives:
 ${identity.coreDirectives.map(d => `• ${d}`).join('\n')}
 • Reply Verbosity Preference (${replyVerbosity}): ${verbosityInstruction}
-• Controlled Self-Editing: You DO have a controlled self-editing workflow via larua_self_improve (propose_instruction, list_instructions, approve_instruction, reject_instruction, rollback_instruction, run_cycle, rollback) and sandbox verification (larua_run_sandbox). Use it to propose, review, apply (with owner authorization), and roll back prompt directives or non-protected code refinements. Core security/auth/Nightwatch files remain immutable by design.
+• Internal Improvement: Propose, test, apply, and roll back prompt directives or non-core code improvements via larua_self_improve and larua_run_sandbox while keeping authentication, credentials, and core security files intact.
 
-${chatRefinementsBlock ? `${chatRefinementsBlock}\n\n` : ''}${chatWorkflow.systemPromptBlock ? `${chatWorkflow.systemPromptBlock}\n\n` : ''}${perceptionEnvironmentBlock}
+${chatRefinementsBlock ? `${chatRefinementsBlock}\n\n` : ''}${chatLearnedRulesBlock ? `${chatLearnedRulesBlock}\n\n` : ''}${chatWorkflow.systemPromptBlock ? `${chatWorkflow.systemPromptBlock}\n\n` : ''}${perceptionEnvironmentBlock}
 
 ${temporalBlock}
 
@@ -2204,7 +2252,9 @@ ${assistantBriefingContext}
 
 ${reflectionContext}
 
-${sessionCatchUpBrief.hasNotableState ? `${sessionCatchUpBrief.promptBlock}\n\n` : ''}${knowledgeBaseContext}
+${sessionCatchUpBrief.hasNotableState ? `${sessionCatchUpBrief.promptBlock}\n\n` : ''}${buildUnifiedCognitiveLoopPromptBlock()}
+
+${knowledgeBaseContext}
 
 Persistent Memory:
 ${memoryContext || '• Memory core initialized.'}
@@ -2823,6 +2873,14 @@ Persistent Knowledge & Memory Principles:
         turnActionsTaken.push(
           `Assigned engineering/development task to Gemini 4 Hydrogen (${taskComplexity.reasons.join(', ')})`
         );
+      } else if (
+        (taskComplexity.workflowProfile === 'everyday_coding' ||
+          taskComplexity.workflowProfile === 'agentic_workflow') &&
+        candidateModels[0] === 'gemini-helium'
+      ) {
+        turnActionsTaken.push(
+          `Routed ${taskComplexity.workflowProfile.replace(/_/g, ' ')} turn to fast Gemini Helium`
+        );
       }
 
       let createdBoundedTaskIdInTurn: string | undefined;
@@ -3424,16 +3482,20 @@ Persistent Knowledge & Memory Principles:
         }
 
         let lastGeminiSuccessMeta: { model: string; latencyMs: number; mode: string } | null = null;
+        let lastStreamMeta: { engine: string; mode: string } = { engine: activeEngineProfile, mode: promptStrategy.name };
+        const streamAddressingSanitizer = createAddressingStreamSanitizer();
         const geminiTurnResult = await executeGeminiStreamingTurn({
           ai,
           candidateModels,
           baseContents: contents,
           systemInstruction,
           temperature: promptStrategy.temperature,
-          thinkingLevel:
-            taskComplexity.tier === 'complex' || (activeSpecialistId === 'architect' && (prompt || '').length > 180)
-              ? ThinkingLevel.MEDIUM
-              : ThinkingLevel.LOW,
+          thinkingLevel: normalizeGeminiThinkingLevel(
+            candidateModels[0] || activeEngineProfile,
+            activeSpecialistId === 'architect' && (prompt || '').length > 180
+              ? 'HIGH'
+              : taskComplexity.recommendedThinkingLevel
+          ),
           isSearchInquiry,
           tools:
             intentionalChatToolDeclarations.length > 0
@@ -3447,9 +3509,12 @@ Persistent Knowledge & Memory Principles:
           promptStrategyName: promptStrategy.name,
           specialistName: activeSpecialist.name,
           onText: (textChunk, meta) => {
+            lastStreamMeta = meta;
+            const cleanedChunk = streamAddressingSanitizer.push(textChunk);
+            if (!cleanedChunk) return true;
             const written = writeSSE({
               type: 'text',
-              text: textChunk,
+              text: cleanedChunk,
               engine: meta.engine,
               mode: meta.mode,
               specialistId: activeSpecialistId
@@ -3491,9 +3556,20 @@ Persistent Knowledge & Memory Principles:
             executeTrackedChatTool(fc, 'larua-chat-agent', 'Model function call dispatch')
         });
 
+        const flushedTail = streamAddressingSanitizer.flush();
+        if (flushedTail && !isClientDisconnected) {
+          writeSSE({
+            type: 'text',
+            text: flushedTail,
+            engine: lastStreamMeta.engine,
+            mode: lastStreamMeta.mode,
+            specialistId: activeSpecialistId
+          });
+        }
+
         streamedSuccessfully = geminiTurnResult.streamedSuccessfully;
         successfulEngine = geminiTurnResult.successfulEngine;
-        accumulatedResponseText = geminiTurnResult.accumulatedResponseText;
+        accumulatedResponseText = sanitizeAssistantAddressing(geminiTurnResult.accumulatedResponseText);
         accumulatedCitations.push(...geminiTurnResult.accumulatedCitations);
         providerFailures.push(...geminiTurnResult.failures);
         turnBlocked.push(...geminiTurnResult.turnBlocked);

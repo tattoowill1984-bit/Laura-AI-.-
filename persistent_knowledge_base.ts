@@ -925,21 +925,43 @@ export function distillInteractionIntoKnowledge(
   if (!userPrompt) return;
   const trimmed = userPrompt.trim();
   const lower = trimmed.toLowerCase();
+  const isBareInfoQuestion =
+    /^(what|who|where|when|why|how|do you|did you|are you|is )\b/i.test(lower) &&
+    !/\b(remember|don't call|do not call|never call|stop calling|from now on|always |never )\b/i.test(lower);
+  const isPoliteDirectiveQuestion =
+    /^(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:remember|never|always|stop|not\s+call|avoid\s+calling|call\s+me|keep\s+in\s+mind|make\s+sure)\b/i.test(
+      lower
+    );
   const isQuestion =
-    trimmed.endsWith('?') ||
-    /^(what|who|where|when|why|how|do you|did you|can you|could you|would you|will you|are you|is )\b/i.test(lower);
+    !isPoliteDirectiveQuestion &&
+    (trimmed.endsWith('?') ||
+      /^(what|who|where|when|why|how|do you|did you|can you|could you|would you|will you|are you|is )\b/i.test(lower));
 
-  // 1. Explicit Remember Mandates (never capture questions like "What do you remember about me?")
-  const rememberMatch = !isQuestion
-    ? trimmed.match(/(?:remember(?:\s+that)?|keep in mind(?:\s+that)?|note(?:\s+that)?|don't forget(?:\s+that)?)\s*[:,\s]\s*(.+)/i)
-    : null;
+  // 1. Explicit Remember & Standing Rule Mandates (never capture bare info questions like "What do you remember about me?")
+  const rememberMatch =
+    !isBareInfoQuestion && (!isQuestion || isPoliteDirectiveQuestion)
+      ? trimmed.match(/(?:remember(?:\s+that|\s+to)?|keep in mind(?:\s+that)?|note(?:\s+that)?|don't forget(?:\s+that|\s+to)?|from now on|going forward|new rule\s*[:,-]|rule\s*[:,-])\s*[:,\s]*\s*(.+)/i)
+      : null;
   if (rememberMatch && rememberMatch[1]) {
-    const memoryStatement = rememberMatch[1].trim();
+    const memoryStatement = rememberMatch[1].replace(/\?+$/, '').trim();
     if (memoryStatement.length >= 6 && !/^about me\??$/i.test(memoryStatement)) {
-      const slug = memoryStatement.slice(0, 30).toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/^_+|_+$/g, '');
-      setUserPreferenceMemory(`user_directive_${slug || 'directive'}`, memoryStatement);
+      const slug = memoryStatement.slice(0, 32).toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/^_+|_+$/g, '');
+      setUserPreferenceMemory(`user_directive_${slug || 'directive'}`, memoryStatement.slice(0, 240));
     }
     return;
+  }
+
+  // 1b. Direct addressing / always / never / stop-doing standing rules (even without "remember that")
+  const standingRuleMatch =
+    !isBareInfoQuestion && (!isQuestion || isPoliteDirectiveQuestion)
+      ? trimmed.match(
+          /\b(?:don'?t\s+(?:ever\s+)?call\s+me|do\s+not\s+(?:ever\s+)?call\s+me|never\s+call\s+me|stop\s+calling\s+me|call\s+me|address\s+me\s+as|never\s+(?:say|use|ask|do|call|assume|add|include|mention)|always\s+(?:say|use|ask|do|address|include|keep|respond|answer|be|start|end|check|verify))\b.{2,}/i
+        )
+      : null;
+  if (standingRuleMatch) {
+    const cleanRule = trimmed.replace(/\?+$/, '').slice(0, 240).trim();
+    const slug = cleanRule.slice(0, 32).toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/^_+|_+$/g, '');
+    setUserPreferenceMemory(`user_rule_${slug || 'standing'}`, cleanRule);
   }
 
   // 2. User Preferences (never capture questions)
@@ -957,7 +979,7 @@ export function distillInteractionIntoKnowledge(
 
   // 3. Behavioral correction -> Persist operational guidance in KB
   const isBehaviorCorrection =
-    /\b(that'?s not (?:what|exactly what) i meant|not what i (?:asked|meant)|stop (?:doing|asking|saying)|don'?t (?:make me|ask me|tell me)|an assistant (?:that|should|you have to)|why did you (?:ask|say|tell|make|fail)|why are you still|fix your)\b/i.test(
+    /\b(that'?s not (?:what|exactly what) i meant|not what i (?:asked|meant)|stop (?:doing|asking|saying|calling)|don'?t (?:make me|ask me|tell me|call me)|do not (?:call me|ask me|tell me)|never call me|i (?:explicitly |already )?(?:told|asked|stated).{0,30}not to|an assistant (?:that|should|you have to)|why did you (?:ask|say|tell|make|fail|call)|why are you still|fix your)\b/i.test(
       lower
     );
   if (isBehaviorCorrection && trimmed.length >= 12) {
@@ -1001,21 +1023,52 @@ export function distillInteractionIntoKnowledge(
 // -------------------------------------------------------------
 // CONTEXT BUILDER FOR MODEL PROMPT INJECTION
 // -------------------------------------------------------------
+/**
+ * Returns all active Level-4 standing user mandates/rules sorted newest-first,
+ * independent of keyword overlap so explicit user rules are NEVER dropped on unrelated turns.
+ */
+export function buildStandingUserMandatesBlock(limit = 16): string {
+  const store = loadKnowledgeBase();
+  const seen = new Set<string>();
+  const mandates = store.items
+    .filter((i): i is KnowledgeUserMemoryItem => i.category === 'user' && Boolean(i.traitOrPreference?.trim()))
+    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt || '') - Date.parse(a.updatedAt || a.createdAt || ''))
+    .filter((m) => {
+      const norm = m.traitOrPreference.toLowerCase().replace(/\s+/g, ' ').trim();
+      if (seen.has(norm)) return false;
+      seen.add(norm);
+      return true;
+    })
+    .slice(0, limit);
+
+  if (mandates.length === 0) return '';
+  return [
+    'STANDING USER RULES & MANDATES (LEVEL 4 — ALWAYS OBEY ON EVERY TURN):',
+    ...mandates.map((m) => `• [${m.key}] ${m.traitOrPreference}`)
+  ].join('\n');
+}
+
 export function buildKnowledgeBasePromptContext(prompt: string): string {
+  const standingBlock = buildStandingUserMandatesBlock(16);
   const relevantResults = queryKnowledgeBase({
     query: prompt,
     limit: 8
   });
 
-  if (relevantResults.length === 0) {
+  if (relevantResults.length === 0 && !standingBlock) {
     return '• Persistent Knowledge Base active (0 direct keyword hits for current prompt; core mandates primed).';
   }
 
   const lines: string[] = [];
   lines.push('--- PERSISTENT KNOWLEDGE BASE & EPISTEMIC AUTHORITY CORE ---');
   lines.push('MEMORY VS. AUTHORITY RULE: Remembered information is evaluated before action. Obey Level 4 user mandates unconditionally. Apply Level 3 empirical facts. Use Level 2 procedures. Reference Level 1 experiences as helpful context, not authority.');
+  if (standingBlock) {
+    lines.push('');
+    lines.push(standingBlock);
+  }
   lines.push('');
 
+  const seenMandateKeys = new Set<string>();
   for (const res of relevantResults) {
     const item = res.item;
     const auth = res.authorityEvaluation;
@@ -1029,7 +1082,11 @@ export function buildKnowledgeBasePromptContext(prompt: string): string {
     } else if (item.category === 'experience') {
       lines.push(`• [EXPERIENCE | ${auth.authorityLevel}] ${item.title}: ${item.lessonsLearned[0] || item.context}`);
     } else if (item.category === 'user') {
-      lines.push(`• [USER MANDATE | ${auth.authorityLevel}] ${item.traitOrPreference}`);
+      if (standingBlock && seenMandateKeys.has(item.key)) continue;
+      seenMandateKeys.add(item.key);
+      if (!standingBlock) {
+        lines.push(`• [USER MANDATE | ${auth.authorityLevel}] ${item.traitOrPreference}`);
+      }
     }
   }
 

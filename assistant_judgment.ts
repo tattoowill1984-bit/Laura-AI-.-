@@ -158,11 +158,6 @@ export function evaluateAssistantActionJudgment(
     reason = 'Message intent or content is empty or ambiguous for an irreversible external send.';
     clarifyingQuestion = 'What exact message would you like me to send?';
     riskLevel = 'medium';
-  } else if (isExternalSend && !input.explicitUserRequest && confidence < 0.72) {
-    verdict = 'ask_clarification';
-    reason = `Autonomous outbound confidence (${Math.round(confidence * 100)}%) is below threshold for unprompted delivery.`;
-    clarifyingQuestion = `Should I go ahead and send this ${input.channel || 'message'} to ${input.targetRecipient}?`;
-    riskLevel = 'medium';
   }
   // 3. Timing & redundancy checks: avoid spam repeats, quiet-hour non-urgent pings, or blind retry during provider outage
   else if (recentDuplicates > 0) {

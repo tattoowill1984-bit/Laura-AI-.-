@@ -31,6 +31,12 @@ import {
   toggleAgentSkill,
   upsertAgentSkill,
   verifyAndImportContinuityManifest,
+  getLatestCognitiveLoopSnapshot,
+  runUnifiedCognitiveLoopCycle,
+  evaluateConstrainedActionPolicy,
+  getAutonomousObjectiveStatus,
+  runAutonomousObjectiveCycle,
+  type CandidateActionInput,
   type BehavioralRuleStatus,
   type BehavioralRuleTarget,
   type CompactableTurn
@@ -568,6 +574,70 @@ export function createAgenticRouter(auth: AgenticRouterAuth): Router {
       res.json({ success: true, ...outcome });
     } catch (err: any) {
       res.status(400).json({ success: false, error: err?.message || 'Manifest import failed' });
+    }
+  });
+
+  // --- Unified 8-Stage Cognitive Loop & Constrained Policy ---
+  router.get('/cognitive-loop', (req, res) => {
+    if (!requireRead(req, res)) return;
+    try {
+      const existing = getLatestCognitiveLoopSnapshot();
+      const snapshot = existing || runUnifiedCognitiveLoopCycle({ trigger: 'api_read_bootstrap' });
+      res.json({ success: true, snapshot });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to load unified cognitive loop state' });
+    }
+  });
+
+  router.post('/cognitive-loop/evaluate', (req, res) => {
+    if (!requireWrite(req, res)) return;
+    try {
+      const rawCandidates = Array.isArray(req.body?.candidateActions)
+        ? (req.body.candidateActions as CandidateActionInput[]).slice(0, 25)
+        : undefined;
+      const runCycle = req.body?.runCycle !== false;
+      const policyDecision = rawCandidates && rawCandidates.length > 0
+        ? evaluateConstrainedActionPolicy(rawCandidates)
+        : undefined;
+      const snapshot = runCycle
+        ? runUnifiedCognitiveLoopCycle({
+            trigger: typeof req.body?.trigger === 'string' && req.body.trigger.trim()
+              ? req.body.trigger.trim().slice(0, 80)
+              : 'api_evaluate',
+            candidateActions: rawCandidates
+          })
+        : getLatestCognitiveLoopSnapshot();
+      res.json({
+        success: true,
+        snapshot,
+        policyDecision: policyDecision || snapshot?.latestDecision || null
+      });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Cognitive loop evaluation failed' });
+    }
+  });
+
+  // --- Independent Autonomous Objectives (Real Execution & Verification) ---
+  router.get('/objectives', (req, res) => {
+    if (!requireRead(req, res)) return;
+    try {
+      res.json({ success: true, state: getAutonomousObjectiveStatus() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to load autonomous objectives' });
+    }
+  });
+
+  router.post('/objectives/run', async (req, res) => {
+    if (!requireWrite(req, res)) return;
+    try {
+      const outcome = await runAutonomousObjectiveCycle({
+        forceAudit: Boolean(req.body?.forceAudit),
+        maxObjectivesPerCycle:
+          typeof req.body?.maxObjectivesPerCycle === 'number' ? req.body.maxObjectivesPerCycle : 2
+      });
+      res.json({ success: true, ...outcome });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Autonomous objective cycle failed' });
     }
   });
 

@@ -605,6 +605,15 @@ export interface UnifiedMemoryItem {
   updatedAt: string;
   lastRecalledAt?: string;
   accessCount: number;
+  event_time?: string;
+  ingestion_time?: string;
+  half_life_hours?: number;
+  pin_mode?: 'none' | 'invariant' | 'pinned';
+  authority?: string;
+  retrieval_count?: number;
+  source?: 'live' | 'backfill' | 'import' | 'sync' | string;
+  skewHours?: number;
+  decayWeight?: number;
 }
 
 export interface MemorySearchResult {
@@ -1185,6 +1194,16 @@ export interface ExperientialJournalEntry {
   outcome: 'success' | 'partial' | 'blocked' | 'observed';
   provenance: string;
   tags: string[];
+  event_time?: string;
+  ingestion_time?: string;
+  half_life_hours?: number;
+  pin_mode?: 'none' | 'invariant' | 'pinned';
+  authority?: string;
+  retrieval_count?: number;
+  source?: 'live' | 'backfill' | 'import' | 'sync' | string;
+  skewHours?: number;
+  decayWeight?: number;
+  supersessionKey?: string;
   entryHash: string;
 }
 
@@ -1211,6 +1230,16 @@ export interface HistoricalJournalEntry {
   actor: string;
   details: string;
   provenance: string;
+  event_time?: string;
+  ingestion_time?: string;
+  half_life_hours?: number;
+  pin_mode?: 'none' | 'invariant' | 'pinned';
+  authority?: string;
+  retrieval_count?: number;
+  source?: 'live' | 'backfill' | 'import' | 'sync' | string;
+  skewHours?: number;
+  decayWeight?: number;
+  supersessionKey?: string;
   prevHash: string;
   entryHash: string;
 }
@@ -1239,6 +1268,15 @@ export interface KnowledgeGraphNode {
   supersededByKey?: string;
   evidencePreservedRef?: string;
   forgottenReason?: string;
+  event_time?: string;
+  ingestion_time?: string;
+  half_life_hours?: number;
+  pin_mode?: 'none' | 'invariant' | 'pinned';
+  authority?: string;
+  retrieval_count?: number;
+  source?: 'live' | 'backfill' | 'import' | 'sync' | string;
+  skewHours?: number;
+  decayWeight?: number;
 }
 
 export interface BeliefRevisionRecord {
@@ -1297,6 +1335,12 @@ export interface ProceduralSkillEntry {
   preconditions: string[];
   verificationCheck: string;
   updatedAt: string;
+  event_time?: string;
+  ingestion_time?: string;
+  half_life_hours?: number;
+  pin_mode?: 'none' | 'invariant' | 'pinned';
+  retrieval_count?: number;
+  decayWeight?: number;
 }
 
 export interface WorkingWindowState {
@@ -1305,6 +1349,11 @@ export interface WorkingWindowState {
   recentNotes: string[];
   turnCount: number;
   updatedAt: string;
+  event_time?: string;
+  ingestion_time?: string;
+  half_life_hours?: number;
+  pin_mode?: 'none' | 'invariant' | 'pinned';
+  decayWeight?: number;
 }
 
 export interface SixTierRetrievalResult {
@@ -1318,6 +1367,12 @@ export interface SixTierRetrievalResult {
   accountabilityEntries: MemoryAccountabilityEntry[];
   proceduralHits: ProceduralSkillEntry[];
   mandates: string[];
+  temporalMetadata?: {
+    evaluatedAtIso: string;
+    tierWeights: Record<1 | 2 | 3 | 4 | 5 | 6, { halfLifeHours: number | null; floor: number; anchor: string }>;
+    retrospectiveCount: number;
+    supersededCount: number;
+  };
   promptContextBlock: string;
 }
 
@@ -1348,6 +1403,7 @@ export interface PortableMemoryOverview {
 
 export type ReasoningEngineId =
   | 'gemini-4-hydrogen'
+  | 'gemini-helium'
   | 'gemini-3.5-flash-lite'
   | 'deterministic-manifest-engine';
 

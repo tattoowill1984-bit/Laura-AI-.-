@@ -505,7 +505,30 @@ export function resolveRelativeTemporalReferences(
     pushRef('next month', nowMs + 30 * 86_400_000, 'future');
   }
 
-  const agoRegex = /\b(\d+)\s+(minutes?|mins?|hours?|hrs?|days?|weeks?)\s+ago\b/gi;
+  if (/\blast\s+year\b/i.test(text)) {
+    pushRef('last year', nowMs - 365 * 86_400_000, 'past');
+  }
+  if (/\blast\s+night\b/i.test(text)) {
+    const targetMs = resolveLocalDayOffsetToUtcMs(nowMs, -1, 21, 0, timezone, utcOffsetMinutes);
+    pushRef('last night', targetMs, 'past');
+  }
+  if (/\bearlier\s+today\b/i.test(text)) {
+    pushRef('earlier today', nowMs - 4 * 3_600_000, 'past');
+  }
+  const historicalYearMatch = text.match(/\b(?:in|back\s+in|circa|during)\s+((?:19|20)\d{2})\b/i);
+  if (historicalYearMatch) {
+    const yr = parseInt(historicalYearMatch[1], 10);
+    if (yr >= 1900 && yr < nowParts.year) {
+      const targetMs = resolveLocalCalendarToUtcMs(
+        { year: yr, month: 6, day: 15, hour: 12, minute: 0 },
+        timezone,
+        utcOffsetMinutes
+      );
+      pushRef(historicalYearMatch[0], targetMs, 'past');
+    }
+  }
+
+  const agoRegex = /\b(\d+)\s+(minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|yrs?)\s+ago\b/gi;
   let agoMatch: RegExpExecArray | null;
   while ((agoMatch = agoRegex.exec(text)) !== null) {
     const qty = Math.max(1, parseInt(agoMatch[1], 10));
@@ -516,7 +539,11 @@ export function resolveRelativeTemporalReferences(
       ? 3_600_000
       : unit.startsWith('d')
       ? 86_400_000
-      : 7 * 86_400_000;
+      : unit.startsWith('w')
+      ? 7 * 86_400_000
+      : unit.startsWith('mo')
+      ? 30.4375 * 86_400_000
+      : 365.25 * 86_400_000;
     pushRef(agoMatch[0], nowMs - qty * mult, 'past');
   }
 
@@ -1503,6 +1530,9 @@ export function buildTemporalPromptBlock(options: {
     }
   }
 
+  lines.push(
+    '- Memory Time Discipline: Always distinguish event_time (when it happened) from ingestion_time (when recorded). Never flatten retrospective or old stories into "today", never treat multi-hour conversation gaps like seconds, and prefer newer verified updates over stale older facts.'
+  );
   lines.push('[END TEMPORAL ORIENTATION]');
   return lines.join('\n');
 }

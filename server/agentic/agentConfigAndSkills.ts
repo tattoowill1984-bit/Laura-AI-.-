@@ -111,6 +111,19 @@ function seedDefaultSkills(nowIso: string): AgentSkillRecord[] {
       builtIn: true,
       createdAt: nowIso,
       updatedAt: nowIso
+    },
+    {
+      id: 'skill_everyday_coding',
+      name: 'Fast Everyday Coding & Agentic Execution',
+      description: 'Produce clean, idiomatic, ready-to-run TypeScript/JavaScript/Python/SQL code and execute coding tasks quickly.',
+      enabled: true,
+      triggers: ['typescript', 'javascript', 'python', 'react', 'sql', 'regex', 'snippet', 'endpoint', 'function', 'script'],
+      recommendedTools: ['larua_inspect_file', 'larua_run_sandbox'],
+      instructions: 'Lead with clean, runnable code, concise edge-case handling, and direct answers without unnecessary boilerplate.',
+      riskTier: 'low',
+      builtIn: true,
+      createdAt: nowIso,
+      updatedAt: nowIso
     }
   ];
 }
